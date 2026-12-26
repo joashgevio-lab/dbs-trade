@@ -1,0 +1,18 @@
+# Keep Render / Docker build context minimal, fast, and secret-free
+.git
+.gitignore
+.env
+.env.*
+*.db
+*.sqlite3
+*.jks
+*.keystore
+android-app/
+branding/
+docs/
+mt5-ea/
+**/__pycache__/
+**/.pytest_cache/
+**/.mypy_cache/
+**/.ruff_cache/
+backend/tests/

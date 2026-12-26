@@ -1,0 +1,404 @@
+"""REST API router for Strategies, Strategy Builder, Backtesting, and Trading Mode Manager."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from datetime import UTC, datetime
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.audit.service import record_audit
+from app.auth.dependencies import get_current_user, get_owned_account
+from app.database.session import get_db
+from app.market_data.validator import Candle
+from app.models.entities import (
+    Strategy,
+    StrategyModeProfile,
+    StrategyVersion,
+    TradeCycle,
+    User,
+)
+from app.strategies.backtest.engine import BacktestBrokerSpec, run_backtest
+from app.strategies.modes import ModeConfig, default_mode_configs
+
+router = APIRouter(tags=["Strategies & Trading Modes"])
+
+
+class StrategyCreateRequest(BaseModel):
+    name: str = Field(min_length=2, max_length=120)
+    description: str | None = None
+    instrument: str = Field(default="XAUUSD", max_length=32)
+    modules_config: dict[str, Any] = Field(default_factory=dict)
+    weights: dict[str, float] = Field(default_factory=dict)
+    thresholds: dict[str, Any] = Field(default_factory=dict)
+
+
+class ModeProfileUpdateRequest(BaseModel):
+    mode: str = Field(pattern="^(SCALPING|INTRADAY|SWING)$")
+    account_id: str | None = None
+    activate_mode: bool = True
+    entry_timeframe: str | None = None
+    confirmation_timeframe: str | None = None
+    higher_timeframe: str | None = None
+    score_threshold: float | None = Field(default=None, ge=10.0, le=200.0)
+    confluence_threshold: int | None = Field(default=None, ge=1, le=10)
+    min_risk_reward: float | None = Field(default=None, ge=1.0, le=20.0)
+    max_spread_points: float | None = Field(default=None, ge=1.0, le=500.0)
+    max_holding_minutes: int | None = Field(default=None, ge=5, le=20160)
+    setup_expiry_minutes: int | None = Field(default=None, ge=5, le=1440)
+    pending_order_expiry_minutes: int | None = Field(default=None, ge=5, le=4320)
+    allow_overnight: bool | None = None
+    allow_weekend: bool | None = None
+    allowed_sessions: list[str] | None = None
+    active_modules: list[str] | None = None
+
+
+class BacktestCandleInput(BaseModel):
+    time_utc: datetime
+    open: float
+    high: float
+    low: float
+    close: float
+    tick_volume: int = 0
+    spread_points: float = 15.0
+    is_closed: bool = True
+
+
+class BacktestRunRequest(BaseModel):
+    mode: str = Field(default="INTRADAY", pattern="^(SCALPING|INTRADAY|SWING)$")
+    initial_balance: float = Field(default=10000.0, gt=0)
+    lot_size: float = Field(default=0.10, gt=0)
+    candles: list[BacktestCandleInput] = Field(min_length=25)
+
+
+@router.get("/strategies")
+async def list_strategies(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
+    res = await db.execute(
+        select(Strategy).where(Strategy.user_id == current_user.id).order_by(Strategy.created_at.desc())
+    )
+    items = res.scalars().all()
+    return [
+        {
+            "id": s.id,
+            "name": s.name,
+            "description": s.description,
+            "instrument": s.instrument,
+            "is_active": s.is_active,
+            "current_version_id": s.current_version_id,
+            "created_at": s.created_at.isoformat(),
+        }
+        for s in items
+    ]
+
+
+@router.post("/strategies", status_code=status.HTTP_201_CREATED)
+async def create_strategy(
+    payload: StrategyCreateRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    strat = Strategy(
+        user_id=current_user.id,
+        name=payload.name.strip(),
+        description=payload.description,
+        instrument=payload.instrument.upper(),
+        is_active=True,
+    )
+    db.add(strat)
+    await db.flush()
+
+    defaults = default_mode_configs()
+    cfg_payload = {
+        "modules": payload.modules_config or {"non_repainting": True},
+        "weights": payload.weights or defaults["INTRADAY"].module_weights,
+        "thresholds": payload.thresholds or {"score_threshold": 70.0, "confluence_threshold": 3},
+    }
+    cfg_hash = hashlib.sha256(json.dumps(cfg_payload, sort_keys=True).encode()).hexdigest()
+    ver = StrategyVersion(
+        strategy_id=strat.id,
+        version_number=1,
+        config_hash=cfg_hash,
+        modules_config_json=cfg_payload["modules"],
+        weights_json=cfg_payload["weights"],
+        thresholds_json=cfg_payload["thresholds"],
+        non_repainting_enforced=True,
+    )
+    db.add(ver)
+    await db.flush()
+    strat.current_version_id = ver.id
+
+    # Seed 3 independent mode profiles (SCALPING, INTRADAY, SWING)
+    for mode_name, mc in defaults.items():
+        db.add(
+            StrategyModeProfile(
+                strategy_id=strat.id,
+                mode=mode_name,
+                entry_timeframe=mc.entry_timeframe,
+                confirmation_timeframe=mc.confirmation_timeframe,
+                higher_timeframe=mc.higher_timeframe,
+                active_modules_json=mc.active_modules,
+                score_threshold=mc.score_threshold,
+                confluence_threshold=mc.confluence_threshold,
+                hard_filters_json=mc.hard_filters,
+                optional_filters_json=mc.optional_filters,
+                min_risk_reward=mc.min_risk_reward,
+                sl_method=mc.sl_method,
+                tp_method=mc.tp_method,
+                atr_period=mc.atr_period,
+                atr_multiplier=mc.atr_multiplier,
+                max_spread_points=mc.max_spread_points,
+                session_config_json={"allowed_sessions": mc.allowed_sessions},
+                max_holding_minutes=mc.max_holding_minutes,
+                setup_expiry_minutes=mc.setup_expiry_minutes,
+                pending_order_expiry_minutes=mc.pending_order_expiry_minutes,
+                allow_overnight=mc.allow_overnight,
+                allow_weekend=mc.allow_weekend,
+                ai_prompt_profile=mc.ai_prompt_profile,
+                ai_timeout_seconds=mc.ai_timeout_seconds,
+            )
+        )
+
+    await record_audit(
+        db,
+        event_type="STRATEGY_CREATED",
+        resource_type="strategy",
+        actor_type="USER",
+        user_id=current_user.id,
+        resource_id=strat.id,
+        details={"instrument": strat.instrument, "version": 1},
+    )
+    await db.commit()
+    return {
+        "id": strat.id,
+        "name": strat.name,
+        "instrument": strat.instrument,
+        "version_number": 1,
+        "config_hash": cfg_hash,
+    }
+
+
+@router.get("/strategies/{strategy_id}")
+async def get_strategy_detail(
+    strategy_id: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    res = await db.execute(
+        select(Strategy).where(Strategy.id == strategy_id, Strategy.user_id == current_user.id)
+    )
+    strat = res.scalar_one_or_none()
+    if strat is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Strategy not found")
+
+    prof_res = await db.execute(
+        select(StrategyModeProfile).where(StrategyModeProfile.strategy_id == strat.id)
+    )
+    profiles = prof_res.scalars().all()
+    return {
+        "id": strat.id,
+        "name": strat.name,
+        "description": strat.description,
+        "instrument": strat.instrument,
+        "current_version_id": strat.current_version_id,
+        "mode_profiles": {
+            p.mode: {
+                "entry_timeframe": p.entry_timeframe,
+                "confirmation_timeframe": p.confirmation_timeframe,
+                "higher_timeframe": p.higher_timeframe,
+                "active_modules": p.active_modules_json,
+                "score_threshold": p.score_threshold,
+                "confluence_threshold": p.confluence_threshold,
+                "min_risk_reward": p.min_risk_reward,
+                "max_spread_points": p.max_spread_points,
+                "max_holding_minutes": p.max_holding_minutes,
+                "setup_expiry_minutes": p.setup_expiry_minutes,
+                "pending_order_expiry_minutes": p.pending_order_expiry_minutes,
+                "allow_overnight": p.allow_overnight,
+                "allow_weekend": p.allow_weekend,
+                "session_config": p.session_config_json,
+            }
+            for p in profiles
+        },
+    }
+
+
+@router.post("/strategies/{strategy_id}/backtest")
+async def run_strategy_backtest(
+    strategy_id: str,
+    payload: BacktestRunRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    res = await db.execute(
+        select(Strategy).where(Strategy.id == strategy_id, Strategy.user_id == current_user.id)
+    )
+    strat = res.scalar_one_or_none()
+    if strat is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Strategy not found")
+
+    prof_res = await db.execute(
+        select(StrategyModeProfile).where(
+            StrategyModeProfile.strategy_id == strat.id,
+            StrategyModeProfile.mode == payload.mode,
+        )
+    )
+    profile = prof_res.scalar_one_or_none()
+    defaults = default_mode_configs()[payload.mode]
+    mc = ModeConfig(
+        mode=payload.mode,
+        entry_timeframe=profile.entry_timeframe if profile else defaults.entry_timeframe,
+        confirmation_timeframe=profile.confirmation_timeframe if profile else defaults.confirmation_timeframe,
+        higher_timeframe=profile.higher_timeframe if profile else defaults.higher_timeframe,
+        active_modules=profile.active_modules_json if profile else defaults.active_modules,
+        module_weights=defaults.module_weights,
+        score_threshold=profile.score_threshold if profile else defaults.score_threshold,
+        confluence_threshold=profile.confluence_threshold if profile else defaults.confluence_threshold,
+        min_risk_reward=profile.min_risk_reward if profile else defaults.min_risk_reward,
+        sl_method=profile.sl_method if profile else defaults.sl_method,
+        tp_method=profile.tp_method if profile else defaults.tp_method,
+        atr_period=profile.atr_period if profile else defaults.atr_period,
+        atr_multiplier=profile.atr_multiplier if profile else defaults.atr_multiplier,
+        max_spread_points=profile.max_spread_points if profile else defaults.max_spread_points,
+        allowed_sessions=(profile.session_config_json or {}).get("allowed_sessions", defaults.allowed_sessions)
+        if profile
+        else defaults.allowed_sessions,
+        max_holding_minutes=profile.max_holding_minutes if profile else defaults.max_holding_minutes,
+        setup_expiry_minutes=profile.setup_expiry_minutes if profile else defaults.setup_expiry_minutes,
+        pending_order_expiry_minutes=profile.pending_order_expiry_minutes
+        if profile
+        else defaults.pending_order_expiry_minutes,
+        allow_overnight=profile.allow_overnight if profile else defaults.allow_overnight,
+        allow_weekend=profile.allow_weekend if profile else defaults.allow_weekend,
+        ai_prompt_profile=profile.ai_prompt_profile if profile else defaults.ai_prompt_profile,
+        ai_timeout_seconds=profile.ai_timeout_seconds if profile else defaults.ai_timeout_seconds,
+    )
+
+    candles = [
+        Candle(
+            time_utc=c.time_utc if c.time_utc.tzinfo else c.time_utc.replace(tzinfo=UTC),
+            open=c.open,
+            high=c.high,
+            low=c.low,
+            close=c.close,
+            tick_volume=c.tick_volume,
+            spread_points=c.spread_points,
+            is_closed=c.is_closed,
+        )
+        for c in payload.candles
+    ]
+    result = run_backtest(
+        candles_raw=candles,
+        mode_config=mc,
+        broker_spec=BacktestBrokerSpec(symbol=strat.instrument),
+        initial_balance=payload.initial_balance,
+        lot_size=payload.lot_size,
+        strategy_version=strat.current_version_id or "v1",
+    )
+    return {
+        "mode": result.mode,
+        "symbol": result.symbol,
+        "strategy_version": result.strategy_version,
+        "initial_balance": result.initial_balance,
+        "final_balance": result.final_balance,
+        "net_profit": result.net_profit,
+        "total_trades": result.total_trades,
+        "wins": result.wins,
+        "losses": result.losses,
+        "win_rate_pct": result.win_rate_pct,
+        "profit_factor": result.profit_factor,
+        "expectancy": result.expectancy,
+        "average_r": result.average_r,
+        "max_drawdown_pct": result.max_drawdown_pct,
+        "pending_expired_count": result.pending_expired_count,
+        "trades": [t.__dict__ for t in result.trades],
+        "equity_curve": result.equity_curve,
+        "assumptions_and_limitations": result.assumptions_and_limitations,
+        "ai_replay_metadata": result.ai_replay_metadata,
+    }
+
+
+@router.get("/trading/mode")
+async def get_trading_mode(
+    account_id: str | None = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    account = await get_owned_account(db, user_id=current_user.id, account_id=account_id)
+    cyc_res = await db.execute(
+        select(TradeCycle).where(
+            TradeCycle.broker_account_id == account.id,
+            TradeCycle.is_active_lock.is_(True),
+        )
+    )
+    active_cycle = cyc_res.scalar_one_or_none()
+    defaults = default_mode_configs()
+    return {
+        "account_id": account.id,
+        "active_mode": account.active_mode,
+        "pending_next_mode": account.pending_next_mode,
+        "active_cycle_running": active_cycle is not None,
+        "active_cycle_state": active_cycle.state if active_cycle else "IDLE",
+        "warning": (
+            "Siklus trading sedang aktif. Perubahan mode hanya akan diterapkan pada siklus berikutnya."
+            if active_cycle
+            else None
+        ),
+        "modes": {k: vars(v) for k, v in defaults.items()},
+    }
+
+
+@router.put("/trading/mode")
+async def update_trading_mode(
+    payload: ModeProfileUpdateRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    account = await get_owned_account(db, user_id=current_user.id, account_id=payload.account_id)
+    cyc_res = await db.execute(
+        select(TradeCycle).where(
+            TradeCycle.broker_account_id == account.id,
+            TradeCycle.is_active_lock.is_(True),
+        )
+    )
+    active_cycle = cyc_res.scalar_one_or_none()
+
+    applied_immediately = False
+    if payload.activate_mode:
+        if active_cycle is not None:
+            # NEVER mutate an active trade cycle or silently cancel pending order!
+            account.pending_next_mode = payload.mode
+        else:
+            account.active_mode = payload.mode
+            account.pending_next_mode = None
+            applied_immediately = True
+
+    await record_audit(
+        db,
+        event_type="TRADING_MODE_UPDATED",
+        resource_type="broker_account",
+        actor_type="USER",
+        user_id=current_user.id,
+        broker_account_id=account.id,
+        resource_id=account.id,
+        details={
+            "requested_mode": payload.mode,
+            "applied_immediately": applied_immediately,
+            "active_cycle_locked": active_cycle is not None,
+        },
+    )
+    await db.commit()
+    return {
+        "account_id": account.id,
+        "active_mode": account.active_mode,
+        "pending_next_mode": account.pending_next_mode,
+        "applied_immediately": applied_immediately,
+        "active_cycle_unaffected": active_cycle is not None,
+    }

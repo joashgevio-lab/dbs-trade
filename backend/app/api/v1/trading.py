@@ -1,0 +1,860 @@
+"""REST API router for Dashboard, Accounts, Trading Controls, Risk, Lot, Orders, Positions, History & Trade Cycles."""
+
+from __future__ import annotations
+
+import uuid
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.audit.service import create_notification, record_audit
+from app.auth.dependencies import get_current_user, get_owned_account
+from app.database.session import get_db
+from app.lot.calculator import BrokerSymbolSpec, calculate_and_validate_lot
+from app.models.entities import (
+    AccountSnapshot,
+    AIActiveConfig,
+    AIProvider,
+    BrokerAccount,
+    Deal,
+    DetectedSetup,
+    LotSetting,
+    MT5Connection,
+    Notification,
+    PendingOrder,
+    Position,
+    RiskSetting,
+    TradeCommand,
+    TradeCycle,
+    User,
+)
+from app.trade_cycle.manager import CycleState, trade_cycle_manager
+
+router = APIRouter(tags=["Dashboard, Trading, Risk & Lot"])
+
+
+class BrokerAccountCreate(BaseModel):
+    label: str = Field(min_length=2, max_length=120)
+    broker_name: str = Field(min_length=2, max_length=120)
+    account_number: str = Field(min_length=2, max_length=64)
+    server_name: str = Field(min_length=2, max_length=120)
+    environment: str = Field(default="DEMO", pattern="^(DEMO|LIVE)$")
+    currency: str = Field(default="USD", max_length=16)
+    active_symbol: str = Field(default="XAUUSD", max_length=32)
+
+
+class LiveActivationRequest(BaseModel):
+    confirm_live_risk_acknowledgement: bool = False
+    confirmation_phrase: str = ""
+
+
+class RiskSettingsUpdate(BaseModel):
+    account_id: str | None = None
+    require_stop_loss: bool = True
+    min_risk_reward: float = Field(ge=1.0, le=20.0)
+    max_risk_per_trade_pct: float = Field(gt=0.0, le=10.0)
+    max_daily_loss_pct: float = Field(gt=0.0, le=25.0)
+    max_weekly_loss_pct: float = Field(gt=0.0, le=50.0)
+    max_drawdown_pct: float = Field(gt=0.0, le=60.0)
+    max_consecutive_losses: int = Field(ge=1, le=20)
+    max_spread_points: float = Field(gt=0.0, le=500.0)
+    max_slippage_points: float = Field(ge=0.0, le=200.0)
+    max_margin_usage_pct: float = Field(gt=0.0, le=80.0)
+    min_margin_level_pct: float = Field(ge=100.0, le=10000.0)
+    max_holding_minutes: int = Field(ge=5, le=20160)
+    allow_overnight: bool = False
+    allow_weekend: bool = False
+    news_filter_enabled: bool = False
+    emergency_close_positions_policy: str = Field(
+        default="MANUAL_CONFIRM", pattern="^(MANUAL_CONFIRM|AUTO_ON_EMERGENCY)$"
+    )
+    confirm_risk_parameters: bool = True
+
+
+class LotSettingsUpdate(BaseModel):
+    account_id: str | None = None
+    lot_mode: str = Field(pattern="^(MANUAL|AUTO)$")
+    manual_lot_size: float | None = Field(default=None, gt=0.0, le=100.0)
+    auto_lot_basis: str = Field(default="EQUITY", pattern="^(BALANCE|EQUITY)$")
+    auto_risk_percent: float | None = Field(default=None, gt=0.0, le=10.0)
+    confirm_lot_parameters: bool = True
+
+
+class TradingToggleRequest(BaseModel):
+    account_id: str | None = None
+
+
+class EmergencyStopRequest(BaseModel):
+    account_id: str | None = None
+    cancel_pending_orders: bool = False
+    confirm_close_open_positions: bool = False
+    reason: str = Field(default="User triggered emergency stop", max_length=255)
+
+
+@router.get("/accounts")
+async def list_accounts(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
+    res = await db.execute(
+        select(BrokerAccount)
+        .where(BrokerAccount.user_id == current_user.id)
+        .order_by(BrokerAccount.created_at.asc())
+    )
+    return [
+        {
+            "id": a.id,
+            "label": a.label,
+            "broker_name": a.broker_name,
+            "account_number": a.account_number,
+            "server_name": a.server_name,
+            "environment": a.environment,
+            "currency": a.currency,
+            "active_symbol": a.active_symbol,
+            "active_mode": a.active_mode,
+            "pending_next_mode": a.pending_next_mode,
+            "auto_trading_enabled": a.auto_trading_enabled,
+            "live_trading_enabled": a.live_trading_enabled,
+            "emergency_stop_active": a.emergency_stop_active,
+        }
+        for a in res.scalars().all()
+    ]
+
+
+@router.post("/accounts", status_code=status.HTTP_201_CREATED)
+async def create_account(
+    payload: BrokerAccountCreate,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    # Safe defaults: auto_trading OFF, live_trading OFF, risk/lot unconfigured until user explicitly confirms
+    acct = BrokerAccount(
+        user_id=current_user.id,
+        label=payload.label.strip(),
+        broker_name=payload.broker_name.strip(),
+        account_number=payload.account_number.strip(),
+        server_name=payload.server_name.strip(),
+        environment=payload.environment,
+        currency=payload.currency.upper(),
+        active_symbol=payload.active_symbol.upper(),
+        active_mode="INTRADAY",
+        auto_trading_enabled=False,
+        live_trading_enabled=False,
+        emergency_stop_active=False,
+    )
+    db.add(acct)
+    await db.flush()
+    db.add(RiskSetting(broker_account_id=acct.id, configured_by_user=False, max_open_positions=1, max_pending_orders=1))
+    db.add(LotSetting(broker_account_id=acct.id, lot_mode="MANUAL", manual_lot_size=None, configured_by_user=False))
+    await record_audit(
+        db,
+        event_type="BROKER_ACCOUNT_CREATED",
+        resource_type="broker_account",
+        actor_type="USER",
+        user_id=current_user.id,
+        broker_account_id=acct.id,
+        resource_id=acct.id,
+        details={"environment": acct.environment, "symbol": acct.active_symbol},
+    )
+    await db.commit()
+    return {
+        "id": acct.id,
+        "label": acct.label,
+        "environment": acct.environment,
+        "active_symbol": acct.active_symbol,
+        "active_mode": acct.active_mode,
+        "auto_trading_enabled": False,
+        "live_trading_enabled": False,
+    }
+
+
+@router.post("/accounts/{account_id}/activate-live")
+async def activate_live_trading(
+    account_id: str,
+    payload: LiveActivationRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    acct = await get_owned_account(db, user_id=current_user.id, account_id=account_id)
+    if not payload.confirm_live_risk_acknowledgement or payload.confirmation_phrase.strip().upper() != "ENABLE LIVE DBS TRADE":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Explicit risk confirmation and phrase 'ENABLE LIVE DBS TRADE' are required.",
+        )
+    acct.environment = "LIVE"
+    acct.live_trading_enabled = True
+    acct.live_risk_confirmed_at = datetime.now(UTC)
+    await record_audit(
+        db,
+        event_type="LIVE_TRADING_ENABLED",
+        resource_type="broker_account",
+        actor_type="USER",
+        user_id=current_user.id,
+        broker_account_id=acct.id,
+        resource_id=acct.id,
+        severity="WARNING",
+        details={"confirmed_at": acct.live_risk_confirmed_at.isoformat()},
+    )
+    await db.commit()
+    return {"account_id": acct.id, "live_trading_enabled": True, "confirmed_at": acct.live_risk_confirmed_at.isoformat()}
+
+
+@router.get("/dashboard")
+async def get_dashboard(
+    account_id: str | None = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    res = await db.execute(select(BrokerAccount).where(BrokerAccount.user_id == current_user.id))
+    acct = None
+    for candidate in res.scalars().all():
+        if account_id is None or candidate.id == account_id:
+            acct = candidate
+            break
+
+    ai_cfg_res = await db.execute(select(AIActiveConfig).where(AIActiveConfig.user_id == current_user.id))
+    ai_cfg = ai_cfg_res.scalar_one_or_none()
+    ai_provider_name = None
+    if ai_cfg and ai_cfg.provider_id:
+        p = await db.get(AIProvider, ai_cfg.provider_id)
+        ai_provider_name = p.display_name if p else None
+
+    if acct is None:
+        return {
+            "app_name": "DBS TRADE",
+            "has_account": False,
+            "active_mode": "INTRADAY",
+            "auto_trading_enabled": False,
+            "ai_provider": ai_provider_name,
+            "ai_model": ai_cfg.model_id if ai_cfg else None,
+            "message": "Belum ada akun broker MT5 yang terhubung.",
+        }
+
+    mt5_res = await db.execute(select(MT5Connection).where(MT5Connection.broker_account_id == acct.id))
+    mt5 = mt5_res.scalar_one_or_none()
+    snap_res = await db.execute(
+        select(AccountSnapshot)
+        .where(AccountSnapshot.broker_account_id == acct.id)
+        .order_by(AccountSnapshot.created_at.desc())
+        .limit(1)
+    )
+    snap = snap_res.scalar_one_or_none()
+    active_cycle = await trade_cycle_manager.get_active_cycle(db, acct.id)
+
+    pend_res = await db.execute(
+        select(PendingOrder)
+        .where(PendingOrder.broker_account_id == acct.id, PendingOrder.status == "PLACED")
+        .order_by(PendingOrder.created_at.desc())
+        .limit(1)
+    )
+    active_pending = pend_res.scalar_one_or_none()
+
+    pos_res = await db.execute(
+        select(Position)
+        .where(Position.broker_account_id == acct.id, Position.status.in_(["OPEN", "PARTIAL"]))
+        .order_by(Position.created_at.desc())
+        .limit(1)
+    )
+    active_pos = pos_res.scalar_one_or_none()
+
+    risk_res = await db.execute(select(RiskSetting).where(RiskSetting.broker_account_id == acct.id))
+    risk_cfg = risk_res.scalar_one_or_none()
+
+    notif_res = await db.execute(
+        select(Notification)
+        .where(Notification.user_id == current_user.id, Notification.severity.in_(["WARNING", "ERROR", "CRITICAL"]))
+        .order_by(Notification.created_at.desc())
+        .limit(5)
+    )
+    alerts = [
+        {"id": n.id, "severity": n.severity, "title": n.title, "message": n.message, "created_at": n.created_at.isoformat()}
+        for n in notif_res.scalars().all()
+    ]
+
+    return {
+        "app_name": "DBS TRADE",
+        "has_account": True,
+        "account_id": acct.id,
+        "environment": acct.environment,
+        "active_symbol": acct.active_symbol,
+        "active_mode": acct.active_mode,
+        "pending_next_mode": acct.pending_next_mode,
+        "auto_trading_enabled": acct.auto_trading_enabled,
+        "live_trading_enabled": acct.live_trading_enabled,
+        "emergency_stop_active": acct.emergency_stop_active,
+        "vps_ea_status": mt5.connection_status if mt5 else "DISCONNECTED",
+        "mt5_reconciliation_status": mt5.reconciliation_status if mt5 else "UNKNOWN",
+        "last_heartbeat_utc": mt5.last_heartbeat_at.isoformat() if mt5 and mt5.last_heartbeat_at else None,
+        "account_metrics": {
+            "balance": snap.balance if snap else None,
+            "equity": snap.equity if snap else None,
+            "free_margin": snap.free_margin if snap else None,
+            "floating_pl": snap.floating_pl if snap else None,
+            "current_spread_points": snap.current_spread_points if snap else None,
+        },
+        "trade_cycle": {
+            "state": active_cycle.state if active_cycle else "IDLE",
+            "is_locked": active_cycle is not None,
+            "setup_id": active_cycle.setup_id if active_cycle else None,
+            "locked_mode": active_cycle.trading_mode_locked if active_cycle else None,
+            "error_message": active_cycle.error_message if active_cycle else None,
+        },
+        "active_pending_order": (
+            {
+                "ticket": active_pending.broker_ticket,
+                "order_type": active_pending.order_type,
+                "volume": active_pending.volume,
+                "entry": active_pending.price_open,
+                "sl": active_pending.sl,
+                "tp": active_pending.tp,
+            }
+            if active_pending
+            else None
+        ),
+        "active_position": (
+            {
+                "ticket": active_pos.broker_position_ticket,
+                "direction": active_pos.direction,
+                "volume": active_pos.volume_current,
+                "entry": active_pos.price_open,
+                "sl": active_pos.sl,
+                "tp": active_pos.tp,
+                "floating_pl": active_pos.floating_profit,
+            }
+            if active_pos
+            else None
+        ),
+        "ai": {
+            "provider": ai_provider_name,
+            "model": ai_cfg.model_id if ai_cfg else None,
+            "monthly_budget_usd": ai_cfg.monthly_budget_usd if ai_cfg else 10.0,
+        },
+        "risk_status": {
+            "configured": bool(risk_cfg and risk_cfg.configured_by_user),
+            "single_active_cycle_enforced": True,
+            "market_order_disabled": True,
+        },
+        "alerts": alerts,
+    }
+
+
+@router.get("/risk/settings")
+async def get_risk_settings(
+    account_id: str | None = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    acct = await get_owned_account(db, user_id=current_user.id, account_id=account_id)
+    res = await db.execute(select(RiskSetting).where(RiskSetting.broker_account_id == acct.id))
+    cfg = res.scalar_one_or_none()
+    if cfg is None:
+        cfg = RiskSetting(broker_account_id=acct.id, configured_by_user=False)
+        db.add(cfg)
+        await db.commit()
+        await db.refresh(cfg)
+    return {
+        "account_id": acct.id,
+        "configured_by_user": cfg.configured_by_user,
+        "require_stop_loss": cfg.require_stop_loss,
+        "min_risk_reward": cfg.min_risk_reward,
+        "max_risk_per_trade_pct": cfg.max_risk_per_trade_pct,
+        "max_daily_loss_pct": cfg.max_daily_loss_pct,
+        "max_weekly_loss_pct": cfg.max_weekly_loss_pct,
+        "max_drawdown_pct": cfg.max_drawdown_pct,
+        "max_consecutive_losses": cfg.max_consecutive_losses,
+        "max_spread_points": cfg.max_spread_points,
+        "max_slippage_points": cfg.max_slippage_points,
+        "max_margin_usage_pct": cfg.max_margin_usage_pct,
+        "min_margin_level_pct": cfg.min_margin_level_pct,
+        "max_open_positions": 1,
+        "max_pending_orders": 1,
+        "max_holding_minutes": cfg.max_holding_minutes,
+        "allow_overnight": cfg.allow_overnight,
+        "allow_weekend": cfg.allow_weekend,
+        "news_filter_enabled": cfg.news_filter_enabled,
+        "emergency_close_positions_policy": cfg.emergency_close_positions_policy,
+    }
+
+
+@router.put("/risk/settings")
+async def update_risk_settings(
+    payload: RiskSettingsUpdate,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    acct = await get_owned_account(db, user_id=current_user.id, account_id=payload.account_id)
+    res = await db.execute(select(RiskSetting).where(RiskSetting.broker_account_id == acct.id))
+    cfg = res.scalar_one_or_none()
+    if cfg is None:
+        cfg = RiskSetting(broker_account_id=acct.id)
+        db.add(cfg)
+
+    cfg.require_stop_loss = True  # Mandatory Stop Loss cannot be disabled
+    cfg.min_risk_reward = payload.min_risk_reward
+    cfg.max_risk_per_trade_pct = payload.max_risk_per_trade_pct
+    cfg.max_daily_loss_pct = payload.max_daily_loss_pct
+    cfg.max_weekly_loss_pct = payload.max_weekly_loss_pct
+    cfg.max_drawdown_pct = payload.max_drawdown_pct
+    cfg.max_consecutive_losses = payload.max_consecutive_losses
+    cfg.max_spread_points = payload.max_spread_points
+    cfg.max_slippage_points = payload.max_slippage_points
+    cfg.max_margin_usage_pct = payload.max_margin_usage_pct
+    cfg.min_margin_level_pct = payload.min_margin_level_pct
+    cfg.max_open_positions = 1
+    cfg.max_pending_orders = 1
+    cfg.max_holding_minutes = payload.max_holding_minutes
+    cfg.allow_overnight = payload.allow_overnight
+    cfg.allow_weekend = payload.allow_weekend
+    cfg.news_filter_enabled = payload.news_filter_enabled
+    cfg.emergency_close_positions_policy = payload.emergency_close_positions_policy
+    cfg.configured_by_user = payload.confirm_risk_parameters
+
+    await record_audit(
+        db,
+        event_type="RISK_SETTINGS_UPDATED",
+        resource_type="risk_settings",
+        actor_type="USER",
+        user_id=current_user.id,
+        broker_account_id=acct.id,
+        details={"configured": cfg.configured_by_user, "max_risk_per_trade_pct": cfg.max_risk_per_trade_pct},
+    )
+    await db.commit()
+    return {"account_id": acct.id, "configured_by_user": cfg.configured_by_user, "status": "saved"}
+
+
+@router.get("/lot/settings")
+async def get_lot_settings(
+    account_id: str | None = Query(default=None),
+    preview_entry: float | None = Query(default=None),
+    preview_sl: float | None = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    acct = await get_owned_account(db, user_id=current_user.id, account_id=account_id)
+    res = await db.execute(select(LotSetting).where(LotSetting.broker_account_id == acct.id))
+    cfg = res.scalar_one_or_none()
+    if cfg is None:
+        cfg = LotSetting(broker_account_id=acct.id, lot_mode="MANUAL", manual_lot_size=None, configured_by_user=False)
+        db.add(cfg)
+        await db.commit()
+        await db.refresh(cfg)
+
+    preview: dict[str, Any] | None = None
+    if preview_entry and preview_sl:
+        snap_res = await db.execute(
+            select(AccountSnapshot)
+            .where(AccountSnapshot.broker_account_id == acct.id)
+            .order_by(AccountSnapshot.created_at.desc())
+            .limit(1)
+        )
+        snap = snap_res.scalar_one_or_none()
+        lot_eval = calculate_and_validate_lot(
+            lot_mode=cfg.lot_mode,
+            manual_lot_size=cfg.manual_lot_size,
+            auto_lot_basis=cfg.auto_lot_basis,
+            auto_risk_percent=cfg.auto_risk_percent,
+            balance=snap.balance if snap else 0.0,
+            equity=snap.equity if snap else 0.0,
+            free_margin=snap.free_margin if snap else 0.0,
+            entry_price=preview_entry,
+            stop_loss=preview_sl,
+            broker_spec=BrokerSymbolSpec.from_dict(acct.symbol_specs_json),
+        )
+        preview = lot_eval.__dict__
+
+    return {
+        "account_id": acct.id,
+        "lot_mode": cfg.lot_mode,
+        "manual_lot_size": cfg.manual_lot_size,
+        "auto_lot_basis": cfg.auto_lot_basis,
+        "auto_risk_percent": cfg.auto_risk_percent,
+        "configured_by_user": cfg.configured_by_user,
+        "manual_presets": [0.01, 0.02, 0.05, 0.10],
+        "preview": preview,
+    }
+
+
+@router.put("/lot/settings")
+async def update_lot_settings(
+    payload: LotSettingsUpdate,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    acct = await get_owned_account(db, user_id=current_user.id, account_id=payload.account_id)
+    if payload.lot_mode == "MANUAL":
+        if payload.manual_lot_size is None:
+            raise HTTPException(status_code=400, detail="manual_lot_size is required in MANUAL mode")
+        # Validate against broker specs if synced — NEVER silently round!
+        spec = BrokerSymbolSpec.from_dict(acct.symbol_specs_json)
+        if spec is not None:
+            check = calculate_and_validate_lot(
+                lot_mode="MANUAL",
+                manual_lot_size=payload.manual_lot_size,
+                auto_lot_basis=payload.auto_lot_basis,
+                auto_risk_percent=payload.auto_risk_percent,
+                balance=100_000.0,
+                equity=100_000.0,
+                free_margin=100_000.0,
+                entry_price=2650.0,
+                stop_loss=2645.0,
+                broker_spec=spec,
+            )
+            step_errs = [r for r in check.rejection_reasons if "MANUAL_LOT_" in r]
+            if step_errs:
+                raise HTTPException(status_code=400, detail="; ".join(step_errs))
+    elif payload.lot_mode == "AUTO" and payload.auto_risk_percent is None:
+        raise HTTPException(status_code=400, detail="auto_risk_percent is required in AUTO mode")
+
+    res = await db.execute(select(LotSetting).where(LotSetting.broker_account_id == acct.id))
+    cfg = res.scalar_one_or_none()
+    if cfg is None:
+        cfg = LotSetting(broker_account_id=acct.id)
+        db.add(cfg)
+
+    cfg.lot_mode = payload.lot_mode
+    cfg.manual_lot_size = payload.manual_lot_size
+    cfg.auto_lot_basis = payload.auto_lot_basis
+    cfg.auto_risk_percent = payload.auto_risk_percent
+    cfg.configured_by_user = payload.confirm_lot_parameters
+
+    await record_audit(
+        db,
+        event_type="LOT_SETTINGS_UPDATED",
+        resource_type="lot_settings",
+        actor_type="USER",
+        user_id=current_user.id,
+        broker_account_id=acct.id,
+        details={"lot_mode": cfg.lot_mode, "manual_lot_size": cfg.manual_lot_size, "auto_risk_percent": cfg.auto_risk_percent},
+    )
+    await db.commit()
+    return {"account_id": acct.id, "lot_mode": cfg.lot_mode, "configured_by_user": cfg.configured_by_user}
+
+
+@router.get("/trading/status")
+async def get_trading_status(
+    account_id: str | None = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    acct = await get_owned_account(db, user_id=current_user.id, account_id=account_id)
+    active_cycle = await trade_cycle_manager.get_active_cycle(db, acct.id)
+    return {
+        "account_id": acct.id,
+        "environment": acct.environment,
+        "active_symbol": acct.active_symbol,
+        "active_mode": acct.active_mode,
+        "pending_next_mode": acct.pending_next_mode,
+        "auto_trading_enabled": acct.auto_trading_enabled,
+        "live_trading_enabled": acct.live_trading_enabled,
+        "emergency_stop_active": acct.emergency_stop_active,
+        "cycle_state": active_cycle.state if active_cycle else "IDLE",
+        "cycle_locked": active_cycle is not None,
+        "allowed_order_types": ["BUY_LIMIT", "SELL_LIMIT"],
+        "market_orders_disabled": True,
+    }
+
+
+@router.post("/trading/start")
+async def start_trading(
+    payload: TradingToggleRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    acct = await get_owned_account(db, user_id=current_user.id, account_id=payload.account_id)
+    risk_res = await db.execute(select(RiskSetting).where(RiskSetting.broker_account_id == acct.id))
+    risk_cfg = risk_res.scalar_one_or_none()
+    lot_res = await db.execute(select(LotSetting).where(LotSetting.broker_account_id == acct.id))
+    lot_cfg = lot_res.scalar_one_or_none()
+
+    if not risk_cfg or not risk_cfg.configured_by_user:
+        raise HTTPException(status_code=400, detail="Konfigurasi Risk Engine wajib diisi dan dikonfirmasi sebelum Start.")
+    if not lot_cfg or not lot_cfg.configured_by_user:
+        raise HTTPException(status_code=400, detail="Konfigurasi Manual/Auto Lot wajib diisi dan dikonfirmasi sebelum Start.")
+    if acct.environment == "LIVE" and (not acct.live_trading_enabled or acct.live_risk_confirmed_at is None):
+        raise HTTPException(status_code=400, detail="Live trading belum diaktifkan secara eksplisit.")
+
+    acct.emergency_stop_active = False
+    acct.auto_trading_enabled = True
+    await record_audit(
+        db,
+        event_type="AUTO_TRADING_STARTED",
+        resource_type="broker_account",
+        actor_type="USER",
+        user_id=current_user.id,
+        broker_account_id=acct.id,
+    )
+    await db.commit()
+    return {"account_id": acct.id, "auto_trading_enabled": True}
+
+
+@router.post("/trading/stop")
+async def stop_trading(
+    payload: TradingToggleRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    acct = await get_owned_account(db, user_id=current_user.id, account_id=payload.account_id)
+    acct.auto_trading_enabled = False
+    await record_audit(
+        db,
+        event_type="AUTO_TRADING_STOPPED",
+        resource_type="broker_account",
+        actor_type="USER",
+        user_id=current_user.id,
+        broker_account_id=acct.id,
+    )
+    await db.commit()
+    return {
+        "account_id": acct.id,
+        "auto_trading_enabled": False,
+        "note": "Entry baru dihentikan. SL/TP broker pada posisi terbuka tetap aktif.",
+    }
+
+
+@router.post("/trading/emergency-stop")
+async def emergency_stop(
+    payload: EmergencyStopRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    acct = await get_owned_account(db, user_id=current_user.id, account_id=payload.account_id)
+    acct.auto_trading_enabled = False
+    acct.emergency_stop_active = True
+
+    active_cycle = await trade_cycle_manager.get_active_cycle(db, acct.id)
+    queued_commands: list[str] = []
+
+    if active_cycle is not None:
+        if payload.cancel_pending_orders and active_cycle.state == CycleState.ORDER_PENDING.value:
+            cmd = TradeCommand(
+                command_id=f"cmd_{uuid.uuid4().hex[:16]}",
+                idempotency_key=f"emg_cancel:{active_cycle.id}:{uuid.uuid4().hex[:8]}",
+                trade_cycle_id=active_cycle.id,
+                broker_account_id=acct.id,
+                setup_id=active_cycle.setup_id,
+                action="CANCEL_PENDING",
+                symbol=active_cycle.symbol,
+                expires_at=datetime.now(UTC) + timedelta(minutes=10),
+                status="CREATED",
+                comment="DBS EMERGENCY CANCEL",
+            )
+            db.add(cmd)
+            queued_commands.append(cmd.command_id)
+
+        if payload.confirm_close_open_positions and active_cycle.state == CycleState.POSITION_ACTIVE.value:
+            await trade_cycle_manager.transition(db, active_cycle, CycleState.CLOSING, reason="EMERGENCY_STOP_CLOSE_REQUESTED")
+            cmd = TradeCommand(
+                command_id=f"cmd_{uuid.uuid4().hex[:16]}",
+                idempotency_key=f"emg_close:{active_cycle.id}:{uuid.uuid4().hex[:8]}",
+                trade_cycle_id=active_cycle.id,
+                broker_account_id=acct.id,
+                setup_id=active_cycle.setup_id,
+                action="CLOSE_POSITION",
+                symbol=active_cycle.symbol,
+                expires_at=datetime.now(UTC) + timedelta(minutes=10),
+                status="CREATED",
+                comment="DBS EMERGENCY CLOSE",
+            )
+            db.add(cmd)
+            queued_commands.append(cmd.command_id)
+
+    await create_notification(
+        db,
+        user_id=current_user.id,
+        broker_account_id=acct.id,
+        category="EMERGENCY_STOP",
+        severity="CRITICAL",
+        title="DBS TRADE Emergency Stop Diaktifkan",
+        message=payload.reason,
+        metadata={"queued_commands": queued_commands},
+    )
+    await record_audit(
+        db,
+        event_type="EMERGENCY_STOP_TRIGGERED",
+        resource_type="broker_account",
+        actor_type="USER",
+        user_id=current_user.id,
+        broker_account_id=acct.id,
+        severity="CRITICAL",
+        details={
+            "cancel_pending_orders": payload.cancel_pending_orders,
+            "confirm_close_open_positions": payload.confirm_close_open_positions,
+            "queued_commands": queued_commands,
+        },
+    )
+    await db.commit()
+    return {
+        "account_id": acct.id,
+        "emergency_stop_active": True,
+        "auto_trading_enabled": False,
+        "queued_commands": queued_commands,
+        "broker_confirmed_closed": False,
+        "message": "Semua entry baru dihentikan. Posisi/pending hanya dinyatakan selesai setelah konfirmasi MT5.",
+    }
+
+
+@router.get("/signals")
+async def list_signals(
+    account_id: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
+    acct = await get_owned_account(db, user_id=current_user.id, account_id=account_id)
+    res = await db.execute(
+        select(DetectedSetup)
+        .where(DetectedSetup.broker_account_id == acct.id)
+        .order_by(DetectedSetup.created_at.desc())
+        .limit(limit)
+    )
+    return [
+        {
+            "setup_id": s.setup_id,
+            "mode": s.mode,
+            "symbol": s.symbol,
+            "direction": s.direction,
+            "order_type": s.order_type,
+            "entry_price": s.entry_price,
+            "stop_loss_price": s.stop_loss_price,
+            "take_profit_price": s.take_profit_price,
+            "risk_reward": s.risk_reward,
+            "confluence_score": s.confluence_score,
+            "modules_triggered": s.modules_triggered_json,
+            "rejection_reasons": s.rejection_reasons_json,
+            "status": s.status,
+            "created_at": s.created_at.isoformat(),
+        }
+        for s in res.scalars().all()
+    ]
+
+
+@router.get("/orders")
+async def list_orders(
+    account_id: str | None = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
+    acct = await get_owned_account(db, user_id=current_user.id, account_id=account_id)
+    res = await db.execute(
+        select(PendingOrder)
+        .where(PendingOrder.broker_account_id == acct.id)
+        .order_by(PendingOrder.created_at.desc())
+        .limit(100)
+    )
+    return [
+        {
+            "id": o.id,
+            "broker_ticket": o.broker_ticket,
+            "symbol": o.symbol,
+            "order_type": o.order_type,
+            "volume": o.volume,
+            "price_open": o.price_open,
+            "sl": o.sl,
+            "tp": o.tp,
+            "status": o.status,
+            "created_at": o.created_at.isoformat(),
+        }
+        for o in res.scalars().all()
+    ]
+
+
+@router.get("/positions")
+async def list_positions(
+    account_id: str | None = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
+    acct = await get_owned_account(db, user_id=current_user.id, account_id=account_id)
+    res = await db.execute(
+        select(Position)
+        .where(Position.broker_account_id == acct.id)
+        .order_by(Position.created_at.desc())
+        .limit(100)
+    )
+    return [
+        {
+            "id": p.id,
+            "broker_position_ticket": p.broker_position_ticket,
+            "symbol": p.symbol,
+            "direction": p.direction,
+            "volume_initial": p.volume_initial,
+            "volume_current": p.volume_current,
+            "price_open": p.price_open,
+            "sl": p.sl,
+            "tp": p.tp,
+            "floating_profit": p.floating_profit,
+            "realized_profit": p.realized_profit,
+            "status": p.status,
+            "opened_at_utc": p.opened_at_utc.isoformat(),
+            "closed_at_utc": p.closed_at_utc.isoformat() if p.closed_at_utc else None,
+        }
+        for p in res.scalars().all()
+    ]
+
+
+@router.get("/history")
+async def list_history(
+    account_id: str | None = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
+    acct = await get_owned_account(db, user_id=current_user.id, account_id=account_id)
+    res = await db.execute(
+        select(Deal)
+        .where(Deal.broker_account_id == acct.id)
+        .order_by(Deal.deal_time_utc.desc())
+        .limit(200)
+    )
+    return [
+        {
+            "broker_deal_ticket": d.broker_deal_ticket,
+            "symbol": d.symbol,
+            "entry_type": d.entry_type,
+            "direction": d.direction,
+            "volume": d.volume,
+            "price": d.price,
+            "commission": d.commission,
+            "swap": d.swap,
+            "profit": d.profit,
+            "deal_time_utc": d.deal_time_utc.isoformat(),
+        }
+        for d in res.scalars().all()
+    ]
+
+
+@router.get("/trade-cycles")
+async def list_trade_cycles(
+    account_id: str | None = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
+    acct = await get_owned_account(db, user_id=current_user.id, account_id=account_id)
+    res = await db.execute(
+        select(TradeCycle)
+        .where(TradeCycle.broker_account_id == acct.id)
+        .order_by(TradeCycle.created_at.desc())
+        .limit(100)
+    )
+    return [
+        {
+            "id": c.id,
+            "setup_id": c.setup_id,
+            "trading_mode_locked": c.trading_mode_locked,
+            "symbol": c.symbol,
+            "direction": c.direction,
+            "state": c.state,
+            "is_active_lock": c.is_active_lock,
+            "broker_verified_closed": c.broker_verified_closed,
+            "broker_order_ticket": c.broker_order_ticket,
+            "broker_position_ticket": c.broker_position_ticket,
+            "lock_reason": c.lock_reason,
+            "error_message": c.error_message,
+            "locked_at": c.locked_at.isoformat(),
+            "released_at": c.released_at.isoformat() if c.released_at else None,
+        }
+        for c in res.scalars().all()
+    ]

@@ -1,0 +1,28 @@
+# DBS TRADE Backend Production Dockerfile (Render / Railway / VPS Docker compatible)
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PORT=8000
+
+WORKDIR /app
+
+RUN useradd --create-home --shell /bin/bash dbstrade
+
+COPY backend/pyproject.toml /app/pyproject.toml
+COPY backend/alembic.ini /app/alembic.ini
+COPY backend/migrations /app/migrations
+COPY backend/app /app/app
+COPY infrastructure/docker/entrypoint.sh /app/entrypoint.sh
+
+RUN pip install --upgrade pip && pip install . && chmod +x /app/entrypoint.sh
+
+USER dbstrade
+
+EXPOSE 8000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+  CMD python3 -c "import os, urllib.request; p=os.environ.get('PORT','8000'); urllib.request.urlopen(f'http://127.0.0.1:{p}/api/v1/system/health', timeout=3)"
+
+CMD ["/app/entrypoint.sh"]

@@ -1,0 +1,195 @@
+"""Strict Pydantic schemas for AI Center and AI Decision Response."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from enum import StrEnum
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+
+class AIDecisionEnum(StrEnum):
+    APPROVE = "APPROVE"
+    REJECT = "REJECT"
+    WAIT = "WAIT"
+
+
+class AIDirectionEnum(StrEnum):
+    BUY = "BUY"
+    SELL = "SELL"
+    NONE = "NONE"
+
+
+class AIOrderTypeEnum(StrEnum):
+    BUY_LIMIT = "BUY_LIMIT"
+    SELL_LIMIT = "SELL_LIMIT"
+    NONE = "NONE"
+
+
+class AIEntryAssessment(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    order_type: AIOrderTypeEnum
+    entry_price: float | None = Field(default=None, gt=0)
+    reason: str = Field(default="", max_length=400)
+
+
+class AIPriceLevel(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    price: float | None = Field(default=None, gt=0)
+    reason: str = Field(default="", max_length=400)
+
+
+class AIDecisionResponse(BaseModel):
+    """Strict validated schema for AI trading setup confirmation.
+
+    Notice `extra='forbid'`: AI cannot inject volume/lot fields or bypass Risk Engine.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    setup_id: str = Field(min_length=4, max_length=64)
+    decision: AIDecisionEnum
+    direction: AIDirectionEnum
+    setup_valid: bool
+    confidence_score: float = Field(ge=0.0, le=100.0)
+    entry_assessment: AIEntryAssessment
+    stop_loss: AIPriceLevel
+    take_profit: AIPriceLevel
+    risk_reward: float | None = Field(default=None, ge=0.0, le=50.0)
+    invalidation: list[str] = Field(default_factory=list, max_length=10)
+    warnings: list[str] = Field(default_factory=list, max_length=10)
+    reasoning_summary: str = Field(default="", max_length=800)
+
+    @model_validator(mode="after")
+    def validate_cross_field_consistency(self) -> AIDecisionResponse:
+        if self.decision == AIDecisionEnum.APPROVE:
+            if not self.setup_valid:
+                raise ValueError("APPROVE decision requires setup_valid=true")
+            if self.direction == AIDirectionEnum.NONE:
+                raise ValueError("APPROVE decision requires BUY or SELL direction")
+            if self.direction == AIDirectionEnum.BUY and self.entry_assessment.order_type != AIOrderTypeEnum.BUY_LIMIT:
+                raise ValueError("BUY direction must use BUY_LIMIT order_type (no market orders)")
+            if self.direction == AIDirectionEnum.SELL and self.entry_assessment.order_type != AIOrderTypeEnum.SELL_LIMIT:
+                raise ValueError("SELL direction must use SELL_LIMIT order_type (no market orders)")
+            if (
+                self.entry_assessment.entry_price is None
+                or self.stop_loss.price is None
+                or self.take_profit.price is None
+            ):
+                raise ValueError("APPROVE decision cannot have null entry, stop_loss, or take_profit prices")
+
+            entry = self.entry_assessment.entry_price
+            sl = self.stop_loss.price
+            tp = self.take_profit.price
+            if self.direction == AIDirectionEnum.BUY and not (sl < entry < tp):
+                raise ValueError("BUY_LIMIT requires stop_loss < entry_price < take_profit")
+            if self.direction == AIDirectionEnum.SELL and not (tp < entry < sl):
+                raise ValueError("SELL_LIMIT requires take_profit < entry_price < stop_loss")
+
+            computed_rr = abs(tp - entry) / abs(entry - sl)
+            if self.risk_reward is None:
+                self.risk_reward = round(computed_rr, 3)
+            elif abs(self.risk_reward - computed_rr) > max(0.35, computed_rr * 0.25):
+                raise ValueError("Reported risk_reward is inconsistent with entry/SL/TP prices")
+        return self
+
+
+# --- AI Center REST API DTOs ---
+class AIProviderOut(BaseModel):
+    id: str
+    slug: str
+    display_name: str
+    base_url_default: str
+    supports_dynamic_catalog: bool
+    supports_structured_output: bool
+    docs_url: str | None
+
+
+class AICredentialCreate(BaseModel):
+    provider_slug: str = Field(min_length=2, max_length=32)
+    label: str = Field(min_length=2, max_length=120)
+    api_key: str = Field(min_length=8, max_length=512)
+    custom_base_url: str | None = Field(default=None, max_length=255)
+
+
+class AICredentialOut(BaseModel):
+    id: str
+    provider_slug: str
+    provider_name: str
+    label: str
+    key_masked_display: str
+    custom_base_url: str | None
+    is_valid: bool
+    last_tested_at: datetime | None
+    last_test_status: str | None
+    last_test_latency_ms: int | None
+
+
+class AITestConnectionRequest(BaseModel):
+    credential_id: str
+
+
+class AITestConnectionResponse(BaseModel):
+    credential_id: str
+    provider_slug: str
+    ok: bool
+    status: str
+    latency_ms: int
+    message: str
+
+
+class AIModelOut(BaseModel):
+    id: str
+    provider_slug: str
+    model_id: str
+    display_name: str
+    source_type: str
+    context_window: int | None
+    max_output_tokens: int | None
+    input_price_per_1m: float | None
+    output_price_per_1m: float | None
+    supports_structured_output: bool
+    supports_json_mode: bool
+    is_available: bool
+    last_synced_at: datetime
+
+
+class AIModelsRefreshRequest(BaseModel):
+    provider_slug: str
+    credential_id: str | None = None
+
+
+class AIActiveConfigUpdate(BaseModel):
+    provider_slug: str | None = None
+    credential_id: str | None = None
+    model_id: str | None = None
+    fallback_enabled: bool = False
+    fallback_provider_slug: str | None = None
+    fallback_model_id: str | None = None
+    max_input_tokens: int = Field(default=2000, ge=300, le=16000)
+    max_output_tokens: int = Field(default=350, ge=150, le=2000)
+    timeout_seconds: int = Field(default=15, ge=5, le=60)
+    daily_request_limit: int = Field(default=100, ge=1, le=5000)
+    daily_token_limit: int = Field(default=200000, ge=5000, le=50_000_000)
+    monthly_budget_usd: float = Field(default=10.0, ge=0.1, le=10000.0)
+    hard_stop_on_budget: bool = True
+    cache_ttl_seconds: int = Field(default=300, ge=0, le=3600)
+
+
+class AIActiveConfigOut(BaseModel):
+    provider_slug: str | None
+    credential_id: str | None
+    model_id: str | None
+    fallback_enabled: bool
+    max_input_tokens: int
+    max_output_tokens: int
+    timeout_seconds: int
+    daily_request_limit: int
+    daily_token_limit: int
+    monthly_budget_usd: float
+    hard_stop_on_budget: bool
+    cache_ttl_seconds: int
+    metadata: dict[str, Any] = Field(default_factory=dict)

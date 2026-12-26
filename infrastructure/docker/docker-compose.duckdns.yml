@@ -1,0 +1,86 @@
+# DBS TRADE — Production/Demo VPS Stack with Free DuckDNS + Automatic Let's Encrypt HTTPS (Caddy)
+# Usage:
+#   export DUCKDNS_DOMAIN="namaanda.duckdns.org"
+#   export POSTGRES_PASSWORD="STRONG_DB_PASSWORD"
+#   docker compose -f docker-compose.duckdns.yml up -d --build
+
+services:
+  caddy:
+    image: caddy:2-alpine
+    container_name: dbs-trade-caddy
+    restart: unless-stopped
+    environment:
+      DUCKDNS_DOMAIN: ${DUCKDNS_DOMAIN:?Set DUCKDNS_DOMAIN (e.g. mytrade.duckdns.org)}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - backend
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: dbs-trade-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: dbs_trade
+      POSTGRES_USER: dbs_trade
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dbs_trade -d dbs_trade"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: dbs-trade-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  backend:
+    build:
+      context: ../..
+      dockerfile: infrastructure/docker/Dockerfile.backend
+    container_name: dbs-trade-backend
+    restart: unless-stopped
+    env_file:
+      - ../../backend/.env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  worker:
+    build:
+      context: ../..
+      dockerfile: infrastructure/docker/Dockerfile.backend
+    container_name: dbs-trade-worker
+    restart: unless-stopped
+    env_file:
+      - ../../backend/.env
+    command: ["python3", "-m", "app.monitoring.worker"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+volumes:
+  pgdata:
+  redisdata:
+  caddy_data:
+  caddy_config:

@@ -1,0 +1,160 @@
+"""System health, audit logs, notifications, and WebSocket router."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from typing import Any
+
+import jwt
+from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect, status
+from sqlalchemy import select, text
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.auth.dependencies import get_current_user
+from app.core.config import get_settings
+from app.core.security import decode_access_token
+from app.database.session import get_db
+from app.models.entities import AuditLog, Notification, User
+from app.monitoring.ws_hub import ws_hub
+
+router = APIRouter(tags=["System & Monitoring"])
+
+
+@router.get("/system/health")
+async def system_health(db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    settings = get_settings()
+    db_ok = False
+    try:
+        await db.execute(text("SELECT 1"))
+        db_ok = True
+    except Exception:
+        db_ok = False
+
+    return {
+        "app_name": settings.app_name,
+        "version": settings.app_version,
+        "environment": settings.env,
+        "status": "healthy" if db_ok else "degraded",
+        "timestamp_utc": datetime.now(UTC).isoformat(),
+        "components": {
+            "database": "up" if db_ok else "down",
+            "websocket_connections": ws_hub.active_connections_count,
+            "single_active_trade_cycle_enforced": True,
+            "market_order_enabled": False,
+        },
+    }
+
+
+@router.get("/audit-logs")
+async def list_audit_logs(
+    event_type: str | None = Query(default=None),
+    severity: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
+    query = select(AuditLog).where(AuditLog.user_id == current_user.id)
+    if event_type:
+        query = query.where(AuditLog.event_type == event_type)
+    if severity:
+        query = query.where(AuditLog.severity == severity)
+    query = query.order_by(AuditLog.created_at.desc()).limit(limit)
+    res = await db.execute(query)
+    rows = res.scalars().all()
+    return [
+        {
+            "id": r.id,
+            "actor_type": r.actor_type,
+            "event_type": r.event_type,
+            "resource_type": r.resource_type,
+            "resource_id": r.resource_id,
+            "severity": r.severity,
+            "details": r.details_json,
+            "created_at": r.created_at.isoformat(),
+        }
+        for r in rows
+    ]
+
+
+@router.get("/notifications")
+async def list_notifications(
+    unread_only: bool = Query(default=False),
+    limit: int = Query(default=50, ge=1, le=200),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
+    query = select(Notification).where(Notification.user_id == current_user.id)
+    if unread_only:
+        query = query.where(Notification.is_read.is_(False))
+    query = query.order_by(Notification.created_at.desc()).limit(limit)
+    res = await db.execute(query)
+    rows = res.scalars().all()
+    return [
+        {
+            "id": n.id,
+            "broker_account_id": n.broker_account_id,
+            "category": n.category,
+            "severity": n.severity,
+            "title": n.title,
+            "message": n.message,
+            "metadata": n.metadata_json,
+            "is_read": n.is_read,
+            "created_at": n.created_at.isoformat(),
+        }
+        for n in rows
+    ]
+
+
+@router.post("/notifications/{notification_id}/read")
+async def mark_notification_read(
+    notification_id: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, str]:
+    res = await db.execute(
+        select(Notification).where(
+            Notification.id == notification_id,
+            Notification.user_id == current_user.id,
+        )
+    )
+    notif = res.scalar_one_or_none()
+    if notif is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Notification not found")
+    notif.is_read = True
+    notif.read_at = datetime.now(UTC)
+    await db.commit()
+    return {"status": "read"}
+
+
+@router.websocket("/ws")
+async def websocket_endpoint(websocket: WebSocket, token: str = Query(default="")) -> None:
+    auth_header = websocket.headers.get("authorization", "")
+    raw_token = token
+    if not raw_token and auth_header.lower().startswith("bearer "):
+        raw_token = auth_header[7:].strip()
+    if not raw_token:
+        await websocket.close(code=4401)
+        return
+    try:
+        claims = decode_access_token(raw_token)
+        user_id = claims["sub"]
+    except (jwt.PyJWTError, KeyError):
+        await websocket.close(code=4401)
+        return
+
+    await ws_hub.connect(user_id, websocket)
+    try:
+        await websocket.send_json(
+            {
+                "event": "system_health",
+                "timestamp_utc": datetime.now(UTC).isoformat(),
+                "account_id": None,
+                "payload": {"status": "connected", "app": "DBS TRADE"},
+            }
+        )
+        while True:
+            msg = await websocket.receive_text()
+            if msg == "ping":
+                await websocket.send_text("pong")
+    except WebSocketDisconnect:
+        ws_hub.disconnect(user_id, websocket)

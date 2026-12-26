@@ -1,0 +1,702 @@
+"""REST API router for MT5 Connection Management (User) and MT5 EA Bridge (HMAC Authenticated)."""
+
+from __future__ import annotations
+
+import uuid
+from datetime import UTC, datetime
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.audit.service import create_notification, record_audit
+from app.auth.dependencies import get_current_user, get_owned_account
+from app.core.security import SecretCipher, generate_secure_token
+from app.database.session import get_db
+from app.models.entities import (
+    AccountSnapshot,
+    Deal,
+    MarketData,
+    MT5Connection,
+    PendingOrder,
+    Position,
+    TradeCommand,
+    TradeCycle,
+    User,
+    VPSHeartbeat,
+)
+from app.monitoring.ws_hub import ws_hub
+from app.mt5_bridge.auth import EAAuthContext, verify_ea_request
+from app.mt5_bridge.reconciler import reconcile_mt5_snapshot
+from app.trade_cycle.manager import CycleState, trade_cycle_manager
+
+router = APIRouter(tags=["MT5 Bridge & EA"])
+
+# Track processed EA event idempotency keys in memory (and via DB constraints for deals/orders)
+_processed_ea_event_keys: set[str] = set()
+
+
+def clear_processed_event_keys() -> None:
+    _processed_ea_event_keys.clear()
+
+
+class MT5ConnectRequest(BaseModel):
+    account_id: str | None = None
+
+
+class EAHeartbeatPayload(BaseModel):
+    vps_hostname: str = Field(min_length=1, max_length=128)
+    ea_version: str = Field(default="1.0.0", max_length=32)
+    terminal_build: str = Field(default="", max_length=32)
+    cpu_percent: float | None = None
+    memory_percent: float | None = None
+    ping_ms: float | None = None
+    terminal_connected: bool = True
+    mt5_trade_allowed: bool = True
+    ea_loaded: bool = True
+    balance: float
+    equity: float
+    margin: float = 0.0
+    free_margin: float = 0.0
+    margin_level: float | None = None
+    floating_pl: float = 0.0
+    open_positions_count: int = 0
+    pending_orders_count: int = 0
+    current_spread_points: float | None = None
+    current_bid: float | None = None
+    current_ask: float | None = None
+    broker_server_time_utc: datetime | None = None
+
+
+class EASymbolSpecsPayload(BaseModel):
+    symbol: str
+    digits: int
+    point: float
+    tick_size: float
+    tick_value: float
+    contract_size: float
+    volume_min: float
+    volume_max: float
+    volume_step: float
+    leverage: int = 100
+    stops_level_points: int = 0
+    currency_conversion_rate: float = 1.0
+
+
+class EACandleItem(BaseModel):
+    timeframe: str
+    candle_time_utc: datetime
+    open: float
+    high: float
+    low: float
+    close: float
+    tick_volume: int = 0
+    spread_points: float = 0.0
+    is_closed: bool = True
+
+
+class EAMarketDataPayload(BaseModel):
+    symbol: str
+    candles: list[EACandleItem]
+
+
+class EACommandAckPayload(BaseModel):
+    status: str = Field(pattern="^(EXECUTED|REJECTED|EXPIRED|FAILED)$")
+    retcode: int
+    message: str = ""
+    broker_order_ticket: int | None = None
+    broker_position_ticket: int | None = None
+
+
+class EAEventPayload(BaseModel):
+    event_idempotency_key: str = Field(min_length=4, max_length=128)
+    event_type: str = Field(
+        pattern="^(ORDER_PLACED|ORDER_FILLED|ORDER_PARTIAL|ORDER_CANCELLED|ORDER_EXPIRED|POSITION_CLOSED|SL_HIT|TP_HIT|BROKER_ERROR)$"
+    )
+    setup_id: str | None = None
+    command_id: str | None = None
+    symbol: str = "XAUUSD"
+    order_type: str | None = None
+    direction: str | None = None
+    broker_order_ticket: int | None = None
+    broker_position_ticket: int | None = None
+    broker_deal_ticket: int | None = None
+    volume: float | None = None
+    price: float | None = None
+    sl: float | None = None
+    tp: float | None = None
+    profit: float = 0.0
+    commission: float = 0.0
+    swap: float = 0.0
+    retcode: int | None = None
+    message: str = ""
+    remaining_open_positions: int = 0
+    remaining_pending_orders: int = 0
+    broker_time_utc: datetime | None = None
+
+
+class EAReconcileSnapshotPayload(BaseModel):
+    terminal_connected: bool = True
+    pending_orders: list[dict[str, Any]] = Field(default_factory=list)
+    open_positions: list[dict[str, Any]] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# User-Facing MT5 Connection Management
+# ---------------------------------------------------------------------------
+@router.get("/mt5/status")
+async def get_mt5_status(
+    account_id: str | None = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    acct = await get_owned_account(db, user_id=current_user.id, account_id=account_id)
+    res = await db.execute(select(MT5Connection).where(MT5Connection.broker_account_id == acct.id))
+    conn = res.scalar_one_or_none()
+    hb_res = await db.execute(
+        select(VPSHeartbeat)
+        .where(VPSHeartbeat.broker_account_id == acct.id)
+        .order_by(VPSHeartbeat.received_at.desc())
+        .limit(1)
+    )
+    hb = hb_res.scalar_one_or_none()
+    return {
+        "account_id": acct.id,
+        "connected": bool(conn and conn.connection_status == "ONLINE"),
+        "connection_status": conn.connection_status if conn else "DISCONNECTED",
+        "reconciliation_status": conn.reconciliation_status if conn else "UNKNOWN",
+        "mt5_trade_allowed": conn.mt5_trade_allowed if conn else False,
+        "ea_client_id": conn.ea_client_id if conn else None,
+        "ea_version": conn.ea_version if conn else None,
+        "last_heartbeat_utc": conn.last_heartbeat_at.isoformat() if conn and conn.last_heartbeat_at else None,
+        "last_reconciliation_utc": conn.last_reconciliation_at.isoformat() if conn and conn.last_reconciliation_at else None,
+        "symbol_specs": acct.symbol_specs_json,
+        "vps": (
+            {
+                "hostname": hb.vps_hostname,
+                "cpu_percent": hb.cpu_percent,
+                "memory_percent": hb.memory_percent,
+                "ping_ms": hb.ping_ms,
+                "terminal_connected": hb.terminal_connected,
+            }
+            if hb
+            else None
+        ),
+    }
+
+
+@router.post("/mt5/connect")
+async def generate_mt5_ea_credentials(
+    payload: MT5ConnectRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    acct = await get_owned_account(db, user_id=current_user.id, account_id=payload.account_id)
+    res = await db.execute(select(MT5Connection).where(MT5Connection.broker_account_id == acct.id))
+    conn = res.scalar_one_or_none()
+
+    client_id = f"dbs_ea_{uuid.uuid4().hex[:16]}"
+    raw_secret = generate_secure_token(32)
+    enc_secret = SecretCipher().encrypt(raw_secret)
+
+    if conn is None:
+        conn = MT5Connection(
+            broker_account_id=acct.id,
+            ea_client_id=client_id,
+            ea_secret_encrypted=enc_secret,
+            ea_secret_prefix=raw_secret[:6],
+            connection_status="DISCONNECTED",
+            reconciliation_status="UNKNOWN",
+        )
+        db.add(conn)
+    else:
+        conn.ea_client_id = client_id
+        conn.ea_secret_encrypted = enc_secret
+        conn.ea_secret_prefix = raw_secret[:6]
+        conn.connection_status = "DISCONNECTED"
+
+    await record_audit(
+        db,
+        event_type="MT5_EA_CREDENTIALS_ROTATED",
+        resource_type="mt5_connection",
+        actor_type="USER",
+        user_id=current_user.id,
+        broker_account_id=acct.id,
+        details={"ea_client_id": client_id},
+    )
+    await db.commit()
+    return {
+        "account_id": acct.id,
+        "ea_client_id": client_id,
+        "ea_client_secret_once": raw_secret,
+        "warning": "Simpan ea_client_secret ini di parameter input DBS_TRADE.mq5 sekarang. Tidak akan ditampilkan lagi.",
+    }
+
+
+@router.post("/mt5/disconnect")
+async def disconnect_mt5_ea(
+    payload: MT5ConnectRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    acct = await get_owned_account(db, user_id=current_user.id, account_id=payload.account_id)
+    res = await db.execute(select(MT5Connection).where(MT5Connection.broker_account_id == acct.id))
+    conn = res.scalar_one_or_none()
+    acct.auto_trading_enabled = False
+    if conn:
+        conn.connection_status = "REVOKED"
+    await record_audit(
+        db,
+        event_type="MT5_EA_DISCONNECTED",
+        resource_type="mt5_connection",
+        actor_type="USER",
+        user_id=current_user.id,
+        broker_account_id=acct.id,
+    )
+    await db.commit()
+    return {
+        "account_id": acct.id,
+        "status": "disconnected",
+        "note": "Kredensial EA dicabut dan entry baru dihentikan. SL/TP broker pada posisi terbuka tidak dihapus.",
+    }
+
+
+@router.post("/trade-cycles/{cycle_id}/resolve-error-lock")
+async def resolve_error_lock(
+    cycle_id: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    cycle = await db.get(TradeCycle, cycle_id)
+    if cycle is None:
+        raise HTTPException(status_code=404, detail="Trade cycle not found")
+    acct = await get_owned_account(db, user_id=current_user.id, account_id=cycle.broker_account_id)
+    if cycle.state != CycleState.ERROR_LOCKED.value:
+        raise HTTPException(status_code=400, detail="Trade cycle is not in ERROR_LOCKED state")
+
+    mt5_res = await db.execute(select(MT5Connection).where(MT5Connection.broker_account_id == acct.id))
+    mt5 = mt5_res.scalar_one_or_none()
+    if mt5 is None or mt5.reconciliation_status != "OK":
+        raise HTTPException(
+            status_code=400,
+            detail="Cannot clear ERROR_LOCKED until MT5 reconciliation confirms OK with 0 exposure.",
+        )
+
+    await trade_cycle_manager.transition(
+        db,
+        cycle,
+        CycleState.CLOSED,
+        reason="OPERATOR_RESOLVED_AFTER_MT5_RECONCILIATION_OK",
+        broker_verified_closed=True,
+    )
+    await db.commit()
+    return {"cycle_id": cycle.id, "state": cycle.state, "is_active_lock": cycle.is_active_lock}
+
+
+# ---------------------------------------------------------------------------
+# EA Bridge Endpoints (HMAC-SHA256 Authenticated)
+# ---------------------------------------------------------------------------
+@router.post("/mt5/ea/heartbeat")
+async def ea_heartbeat(
+    payload: EAHeartbeatPayload,
+    ctx: EAAuthContext = Depends(verify_ea_request),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    now = datetime.now(UTC)
+    conn = ctx.connection
+    acct = ctx.account
+    conn.connection_status = "ONLINE" if payload.terminal_connected else "DEGRADED"
+    conn.mt5_trade_allowed = payload.mt5_trade_allowed
+    conn.ea_version = payload.ea_version
+    conn.terminal_build = payload.terminal_build
+    conn.last_heartbeat_at = now
+
+    db.add(
+        VPSHeartbeat(
+            broker_account_id=acct.id,
+            mt5_connection_id=conn.id,
+            vps_hostname=payload.vps_hostname,
+            cpu_percent=payload.cpu_percent,
+            memory_percent=payload.memory_percent,
+            ping_ms=payload.ping_ms,
+            terminal_connected=payload.terminal_connected,
+            ea_loaded=payload.ea_loaded,
+            broker_server_time_utc=payload.broker_server_time_utc,
+            received_at=now,
+        )
+    )
+    db.add(
+        AccountSnapshot(
+            broker_account_id=acct.id,
+            balance=payload.balance,
+            equity=payload.equity,
+            margin=payload.margin,
+            free_margin=payload.free_margin,
+            margin_level=payload.margin_level,
+            floating_pl=payload.floating_pl,
+            open_positions_count=payload.open_positions_count,
+            pending_orders_count=payload.pending_orders_count,
+            current_spread_points=payload.current_spread_points,
+            current_bid=payload.current_bid,
+            current_ask=payload.current_ask,
+            broker_time_utc=payload.broker_server_time_utc,
+        )
+    )
+    await db.commit()
+
+    await ws_hub.broadcast_to_user(
+        acct.user_id,
+        "ea_heartbeat",
+        {
+            "connection_status": conn.connection_status,
+            "vps_hostname": payload.vps_hostname,
+            "ping_ms": payload.ping_ms,
+            "balance": payload.balance,
+            "equity": payload.equity,
+            "spread_points": payload.current_spread_points,
+        },
+        account_id=acct.id,
+    )
+    return {"status": "ok", "server_time_utc": now.isoformat(), "auto_trading_enabled": acct.auto_trading_enabled}
+
+
+@router.post("/mt5/ea/symbol-specs")
+async def ea_symbol_specs(
+    payload: EASymbolSpecsPayload,
+    ctx: EAAuthContext = Depends(verify_ea_request),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    ctx.account.symbol_specs_json = payload.model_dump()
+    ctx.account.leverage = payload.leverage
+    await db.commit()
+    return {"status": "synced", "symbol": payload.symbol}
+
+
+@router.post("/mt5/ea/market-data")
+async def ea_market_data(
+    payload: EAMarketDataPayload,
+    ctx: EAAuthContext = Depends(verify_ea_request),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    inserted = 0
+    for c in payload.candles:
+        if not c.is_closed:
+            continue
+        ts = c.candle_time_utc if c.candle_time_utc.tzinfo else c.candle_time_utc.replace(tzinfo=UTC)
+        exists = await db.execute(
+            select(MarketData.id).where(
+                MarketData.symbol == payload.symbol.upper(),
+                MarketData.timeframe == c.timeframe.upper(),
+                MarketData.candle_time_utc == ts,
+                MarketData.data_source == "MT5_EA",
+            )
+        )
+        if exists.scalar_one_or_none() is None:
+            db.add(
+                MarketData(
+                    broker_account_id=ctx.account.id,
+                    symbol=payload.symbol.upper(),
+                    timeframe=c.timeframe.upper(),
+                    candle_time_utc=ts,
+                    open=c.open,
+                    high=c.high,
+                    low=c.low,
+                    close=c.close,
+                    tick_volume=c.tick_volume,
+                    spread_points=c.spread_points,
+                    is_closed=True,
+                    data_source="MT5_EA",
+                )
+            )
+            inserted += 1
+    await db.commit()
+    return {"status": "ok", "inserted_closed_candles": inserted}
+
+
+@router.get("/mt5/ea/commands")
+async def ea_poll_commands(
+    ctx: EAAuthContext = Depends(verify_ea_request),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
+    now = datetime.now(UTC)
+    res = await db.execute(
+        select(TradeCommand)
+        .where(
+            TradeCommand.broker_account_id == ctx.account.id,
+            TradeCommand.status.in_(["CREATED", "DISPATCHED"]),
+        )
+        .order_by(TradeCommand.created_at.asc())
+    )
+    cmds = res.scalars().all()
+    out: list[dict[str, Any]] = []
+    for cmd in cmds:
+        exp = cmd.expires_at if cmd.expires_at.tzinfo else cmd.expires_at.replace(tzinfo=UTC)
+        if exp <= now:
+            cmd.status = "EXPIRED"
+            continue
+        # Double-guard: NEVER dispatch a market order!
+        if cmd.action == "PLACE_PENDING_LIMIT" and cmd.order_type not in ("BUY_LIMIT", "SELL_LIMIT"):
+            cmd.status = "REJECTED"
+            cmd.ea_message = "Blocked non-limit order_type"
+            continue
+        cmd.status = "DISPATCHED"
+        cmd.dispatched_at = cmd.dispatched_at or now
+        out.append(
+            {
+                "command_id": cmd.command_id,
+                "idempotency_key": cmd.idempotency_key,
+                "setup_id": cmd.setup_id,
+                "action": cmd.action,
+                "symbol": cmd.symbol,
+                "order_type": cmd.order_type,
+                "volume": cmd.volume,
+                "entry_price": cmd.entry_price,
+                "stop_loss": cmd.stop_loss,
+                "take_profit": cmd.take_profit,
+                "deviation_points": cmd.deviation_points,
+                "magic_number": cmd.magic_number,
+                "comment": cmd.comment,
+                "expires_at_utc": exp.isoformat(),
+            }
+        )
+    await db.commit()
+    return out
+
+
+@router.post("/mt5/ea/commands/{command_id}/ack")
+async def ea_ack_command(
+    command_id: str,
+    payload: EACommandAckPayload,
+    ctx: EAAuthContext = Depends(verify_ea_request),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    res = await db.execute(
+        select(TradeCommand).where(
+            TradeCommand.command_id == command_id,
+            TradeCommand.broker_account_id == ctx.account.id,
+        )
+    )
+    cmd = res.scalar_one_or_none()
+    if cmd is None:
+        raise HTTPException(status_code=404, detail="Trade command not found")
+
+    # Idempotent ack: if already finalized, return cleanly
+    if cmd.status in ("EXECUTED", "REJECTED", "EXPIRED"):
+        return {"status": "deduplicated", "command_status": cmd.status}
+
+    now = datetime.now(UTC)
+    cmd.status = payload.status
+    cmd.ea_retcode = payload.retcode
+    cmd.ea_message = payload.message
+    cmd.acknowledged_at = now
+
+    cycle = await db.get(TradeCycle, cmd.trade_cycle_id)
+    if cycle is not None and cmd.action == "PLACE_PENDING_LIMIT":
+        if payload.status == "EXECUTED" and payload.broker_order_ticket:
+            cycle.broker_order_ticket = payload.broker_order_ticket
+            if cycle.state == CycleState.APPROVED.value:
+                await trade_cycle_manager.transition(
+                    db, cycle, CycleState.ORDER_PENDING, reason=f"EA_PLACED_TICKET_{payload.broker_order_ticket}"
+                )
+            db.add(
+                PendingOrder(
+                    trade_cycle_id=cycle.id,
+                    broker_account_id=ctx.account.id,
+                    command_id=cmd.command_id,
+                    broker_ticket=payload.broker_order_ticket,
+                    symbol=cmd.symbol,
+                    order_type=cmd.order_type or "BUY_LIMIT",
+                    volume=cmd.volume or 0.0,
+                    price_open=cmd.entry_price or 0.0,
+                    sl=cmd.stop_loss or 0.0,
+                    tp=cmd.take_profit or 0.0,
+                    expiration_utc=cmd.expires_at,
+                    status="PLACED",
+                )
+            )
+        elif payload.status in ("REJECTED", "EXPIRED"):
+            if cycle.state == CycleState.APPROVED.value:
+                next_st = CycleState.EXPIRED if payload.status == "EXPIRED" else CycleState.REJECTED
+                await trade_cycle_manager.transition(
+                    db,
+                    cycle,
+                    next_st,
+                    reason=f"EA_{payload.status}_RETCODE_{payload.retcode}",
+                    broker_verified_closed=True,
+                )
+        else:
+            # Uncertain FAILED outcome -> fail-closed ERROR_LOCKED until reconciliation!
+            await trade_cycle_manager.fail_closed_error_lock(
+                db, broker_account=ctx.account, reason=f"COMMAND_ACK_UNCERTAIN:{payload.message}", cycle=cycle
+            )
+
+    await db.commit()
+    return {"status": "acknowledged", "command_status": cmd.status, "cycle_state": cycle.state if cycle else None}
+
+
+@router.post("/mt5/ea/events")
+async def ea_ingest_event(
+    payload: EAEventPayload,
+    ctx: EAAuthContext = Depends(verify_ea_request),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    dedup_key = f"{ctx.account.id}:{payload.event_idempotency_key}"
+    if dedup_key in _processed_ea_event_keys:
+        return {"status": "deduplicated"}
+    _processed_ea_event_keys.add(dedup_key)
+
+    cycle = await trade_cycle_manager.get_active_cycle(db, ctx.account.id)
+    now = payload.broker_time_utc or datetime.now(UTC)
+
+    if payload.event_type in ("ORDER_FILLED", "ORDER_PARTIAL") and cycle is not None:
+        if payload.broker_position_ticket:
+            cycle.broker_position_ticket = payload.broker_position_ticket
+        if cycle.state == CycleState.ORDER_PENDING.value:
+            await trade_cycle_manager.transition(
+                db, cycle, CycleState.POSITION_ACTIVE, reason=f"MT5_{payload.event_type}"
+            )
+        # Update pending order & create Position
+        if payload.broker_order_ticket:
+            po_res = await db.execute(
+                select(PendingOrder).where(
+                    PendingOrder.broker_account_id == ctx.account.id,
+                    PendingOrder.broker_ticket == payload.broker_order_ticket,
+                )
+            )
+            po = po_res.scalar_one_or_none()
+            if po:
+                po.status = "PARTIAL_FILLED" if payload.event_type == "ORDER_PARTIAL" else "FILLED"
+        if payload.broker_position_ticket:
+            pos_res = await db.execute(
+                select(Position).where(
+                    Position.broker_account_id == ctx.account.id,
+                    Position.broker_position_ticket == payload.broker_position_ticket,
+                )
+            )
+            if pos_res.scalar_one_or_none() is None:
+                db.add(
+                    Position(
+                        trade_cycle_id=cycle.id,
+                        broker_account_id=ctx.account.id,
+                        broker_position_ticket=payload.broker_position_ticket,
+                        symbol=payload.symbol,
+                        direction=payload.direction or cycle.direction or "BUY",
+                        volume_initial=payload.volume or 0.0,
+                        volume_current=payload.volume or 0.0,
+                        price_open=payload.price or 0.0,
+                        sl=payload.sl or 0.0,
+                        tp=payload.tp or 0.0,
+                        status="PARTIAL" if payload.event_type == "ORDER_PARTIAL" else "OPEN",
+                        opened_at_utc=now,
+                    )
+                )
+
+    elif payload.event_type in ("ORDER_CANCELLED", "ORDER_EXPIRED") and cycle is not None:
+        if payload.broker_order_ticket:
+            po_res = await db.execute(
+                select(PendingOrder).where(
+                    PendingOrder.broker_account_id == ctx.account.id,
+                    PendingOrder.broker_ticket == payload.broker_order_ticket,
+                )
+            )
+            po = po_res.scalar_one_or_none()
+            if po:
+                po.status = "CANCELLED" if payload.event_type == "ORDER_CANCELLED" else "EXPIRED"
+
+        # CRITICAL SAFETY RULE: If pending cancelled/expired BUT a related position exists (partial fill),
+        # lock MUST STAY ACTIVE in POSITION_ACTIVE!
+        if payload.remaining_open_positions > 0:
+            if cycle.state == CycleState.ORDER_PENDING.value:
+                await trade_cycle_manager.transition(
+                    db, cycle, CycleState.POSITION_ACTIVE, reason="PENDING_CANCELLED_BUT_POSITION_OPEN"
+                )
+        elif payload.remaining_pending_orders == 0 and cycle.state == CycleState.ORDER_PENDING.value:
+            target = CycleState.CANCELLED if payload.event_type == "ORDER_CANCELLED" else CycleState.EXPIRED
+            await trade_cycle_manager.transition(
+                db, cycle, target, reason=f"MT5_VERIFIED_{payload.event_type}", broker_verified_closed=True
+            )
+
+    elif payload.event_type in ("POSITION_CLOSED", "SL_HIT", "TP_HIT") and cycle is not None:
+        if payload.broker_deal_ticket:
+            d_exists = await db.execute(
+                select(Deal.id).where(
+                    Deal.broker_account_id == ctx.account.id,
+                    Deal.broker_deal_ticket == payload.broker_deal_ticket,
+                )
+            )
+            if d_exists.scalar_one_or_none() is None:
+                db.add(
+                    Deal(
+                        trade_cycle_id=cycle.id,
+                        broker_account_id=ctx.account.id,
+                        broker_deal_ticket=payload.broker_deal_ticket,
+                        broker_order_ticket=payload.broker_order_ticket,
+                        broker_position_ticket=payload.broker_position_ticket,
+                        symbol=payload.symbol,
+                        entry_type="OUT",
+                        direction=payload.direction or cycle.direction or "BUY",
+                        volume=payload.volume or 0.0,
+                        price=payload.price or 0.0,
+                        commission=payload.commission,
+                        swap=payload.swap,
+                        profit=payload.profit,
+                        deal_time_utc=now,
+                        comment=payload.event_type,
+                    )
+                )
+
+        if payload.remaining_open_positions == 0 and payload.remaining_pending_orders == 0:
+            if payload.broker_position_ticket:
+                pos_res = await db.execute(
+                    select(Position).where(
+                        Position.broker_account_id == ctx.account.id,
+                        Position.broker_position_ticket == payload.broker_position_ticket,
+                    )
+                )
+                pos_row = pos_res.scalar_one_or_none()
+                if pos_row:
+                    pos_row.status = "CLOSED"
+                    pos_row.realized_profit = payload.profit
+                    pos_row.closed_at_utc = now
+                    pos_row.close_reason = payload.event_type
+            if cycle.state in (CycleState.POSITION_ACTIVE.value, CycleState.CLOSING.value):
+                await trade_cycle_manager.transition(
+                    db,
+                    cycle,
+                    CycleState.CLOSED,
+                    reason=f"MT5_VERIFIED_{payload.event_type}",
+                    broker_verified_closed=True,
+                )
+
+    elif payload.event_type == "BROKER_ERROR":
+        await create_notification(
+            db,
+            user_id=ctx.account.user_id,
+            broker_account_id=ctx.account.id,
+            category="BROKER_ERROR",
+            severity="ERROR",
+            title=f"MT5 Broker Error (retcode={payload.retcode})",
+            message=payload.message,
+        )
+
+    await db.commit()
+    return {"status": "processed", "cycle_state": cycle.state if cycle else "IDLE"}
+
+
+@router.post("/mt5/ea/reconcile-snapshot")
+async def ea_reconcile_snapshot(
+    payload: EAReconcileSnapshotPayload,
+    ctx: EAAuthContext = Depends(verify_ea_request),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    result = await reconcile_mt5_snapshot(
+        db,
+        account=ctx.account,
+        connection=ctx.connection,
+        terminal_connected=payload.terminal_connected,
+        mt5_pending_orders=payload.pending_orders,
+        mt5_open_positions=payload.open_positions,
+    )
+    return result

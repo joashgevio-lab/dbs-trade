@@ -1,0 +1,79 @@
+"""DBS TRADE FastAPI Application Entrypoint."""
+
+from __future__ import annotations
+
+import uuid
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, Request, Response
+from fastapi.middleware.cors import CORSMiddleware
+
+from app.api.v1 import auth as auth_router
+from app.api.v1 import system as system_router
+from app.core.config import get_settings
+from app.core.logging import configure_logging
+from app.database.seed import seed_ai_providers
+from app.database.session import AsyncSessionLocal, Base, engine
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    configure_logging()
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    async with AsyncSessionLocal() as db:
+        await seed_ai_providers(db)
+    yield
+
+
+def create_app() -> FastAPI:
+    settings = get_settings()
+    app = FastAPI(
+        title="DBS TRADE API",
+        description=(
+            "DBS TRADE Automated Trading Control Center Backend — "
+            "Strict Risk Engine, BYOK AI Decision Service, Single Active Trade Cycle Lock, "
+            "and MT5 Expert Advisor Bridge."
+        ),
+        version=settings.app_version,
+        openapi_url=f"{settings.api_prefix}/openapi.json",
+        docs_url=f"{settings.api_prefix}/docs",
+        redoc_url=f"{settings.api_prefix}/redoc",
+        lifespan=lifespan,
+    )
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings.cors_origins_list,
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type", "X-Request-Id"],
+    )
+
+    @app.middleware("http")
+    async def security_headers_middleware(request: Request, call_next) -> Response:
+        req_id = request.headers.get("X-Request-Id") or f"req_{uuid.uuid4().hex[:16]}"
+        response: Response = await call_next(request)
+        response.headers["X-Request-Id"] = req_id
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
+        return response
+
+    app.include_router(auth_router.router, prefix=settings.api_prefix)
+    app.include_router(system_router.router, prefix=settings.api_prefix)
+
+    # Optional phase routers registered dynamically as modules are added
+    for mod_name in ("ai", "strategies", "trading", "mt5_bridge"):
+        try:
+            mod = __import__(f"app.api.v1.{mod_name}", fromlist=["router"])
+            app.include_router(mod.router, prefix=settings.api_prefix)
+        except ImportError:
+            pass
+
+    return app
+
+
+app = create_app()

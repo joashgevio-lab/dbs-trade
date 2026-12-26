@@ -1,0 +1,16 @@
+# DBS TRADE — Automatic HTTPS (Let's Encrypt) Reverse Proxy via Caddy 2
+# Set DUCKDNS_DOMAIN in environment, e.g. DUCKDNS_DOMAIN=dbstrade-anda.duckdns.org
+
+{$DUCKDNS_DOMAIN} {
+    encode zstd gzip
+
+    header {
+        Strict-Transport-Security "max-age=63072000; includeSubDomains"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "no-referrer"
+        -Server
+    }
+
+    reverse_proxy backend:8000
+}

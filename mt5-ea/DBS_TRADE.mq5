@@ -1,0 +1,323 @@
+//+------------------------------------------------------------------+
+//| DBS_TRADE.mq5 — Official DBS TRADE MetaTrader 5 Expert Advisor   |
+//| Copyright 2026 DBS TRADE                                         |
+//|                                                                  |
+//| Core Safety Guarantees:                                          |
+//| 1. Sole component that interacts with the MT5 broker terminal.   |
+//| 2. HMAC-SHA256 + Timestamp + Nonce signed Backend communication. |
+//| 3. NEVER stores AI API keys or hardcoded broker passwords.       |
+//| 4. ONLY places BUY_LIMIT and SELL_LIMIT (NO market fallback).    |
+//| 5. Re-validates volume/SL/TP/margin/single-cycle locally.        |
+//| 6. Preserves broker SL/TP protection when backend disconnects.   |
+//+------------------------------------------------------------------+
+#property copyright "DBS TRADE"
+#property version   "1.00"
+#property strict
+
+#include "Include/Config.mqh"
+#include "Include/CryptoHMAC.mqh"
+#include "Include/HttpClient.mqh"
+#include "Include/StateStore.mqh"
+#include "Include/BrokerValidator.mqh"
+#include "Include/OrderExecutor.mqh"
+#include "Include/Reconciler.mqh"
+
+CDbsHttpClient    g_http;
+CDbsStateStore    g_store;
+CDbsOrderExecutor g_executor;
+
+datetime g_last_heartbeat  = 0;
+datetime g_last_poll       = 0;
+datetime g_last_reconcile  = 0;
+
+//+------------------------------------------------------------------+
+//| Minimal JSON String/Double Extractors for Backend Command DTO    |
+//+------------------------------------------------------------------+
+string JsonGetString(const string json, const string key)
+{
+   string pattern = "\"" + key + "\":\"";
+   int start = StringFind(json, pattern);
+   if(start < 0) return "";
+   start += StringLen(pattern);
+   int end = StringFind(json, "\"", start);
+   if(end < 0) return "";
+   return StringSubstr(json, start, end - start);
+}
+
+double JsonGetDouble(const string json, const string key)
+{
+   string pattern = "\"" + key + "\":";
+   int start = StringFind(json, pattern);
+   if(start < 0) return 0.0;
+   start += StringLen(pattern);
+   int end = start;
+   int len = StringLen(json);
+   while(end < len)
+   {
+      ushort ch = StringGetCharacter(json, end);
+      if(ch == ',' || ch == '}' || ch == ']' || ch == ' ')
+         break;
+      end++;
+   }
+   string token = StringSubstr(json, start, end - start);
+   if(token == "null" || StringLen(token) == 0) return 0.0;
+   return StringToDouble(token);
+}
+
+//+------------------------------------------------------------------+
+//| Sync Actual Broker Symbol Specifications to Backend              |
+//+------------------------------------------------------------------+
+void SyncSymbolSpecs()
+{
+   if(!SymbolSelect(InpSymbol, true)) return;
+   string body = StringFormat(
+      "{\"symbol\":\"%s\",\"digits\":%d,\"point\":%.8f,\"tick_size\":%.8f,\"tick_value\":%.5f,"
+      "\"contract_size\":%.2f,\"volume_min\":%.4f,\"volume_max\":%.4f,\"volume_step\":%.4f,"
+      "\"leverage\":%I64d,\"stops_level_points\":%I64d,\"currency_conversion_rate\":1.0}",
+      InpSymbol,
+      (int)SymbolInfoInteger(InpSymbol, SYMBOL_DIGITS),
+      SymbolInfoDouble(InpSymbol, SYMBOL_POINT),
+      SymbolInfoDouble(InpSymbol, SYMBOL_TRADE_TICK_SIZE),
+      SymbolInfoDouble(InpSymbol, SYMBOL_TRADE_TICK_VALUE),
+      SymbolInfoDouble(InpSymbol, SYMBOL_TRADE_CONTRACT_SIZE),
+      SymbolInfoDouble(InpSymbol, SYMBOL_VOLUME_MIN),
+      SymbolInfoDouble(InpSymbol, SYMBOL_VOLUME_MAX),
+      SymbolInfoDouble(InpSymbol, SYMBOL_VOLUME_STEP),
+      AccountInfoInteger(ACCOUNT_LEVERAGE),
+      SymbolInfoInteger(InpSymbol, SYMBOL_TRADE_STOPS_LEVEL)
+   );
+   string resp = "";
+   g_http.Request("POST", "/mt5/ea/symbol-specs", body, resp);
+}
+
+//+------------------------------------------------------------------+
+//| Send Periodic Heartbeat + Account Snapshot                       |
+//+------------------------------------------------------------------+
+void SendHeartbeat()
+{
+   double ask = SymbolInfoDouble(InpSymbol, SYMBOL_ASK);
+   double bid = SymbolInfoDouble(InpSymbol, SYMBOL_BID);
+   long spread_pts = SymbolInfoInteger(InpSymbol, SYMBOL_SPREAD);
+   double ping_ms = (double)TerminalInfoInteger(TERMINAL_PING_LAST) / 1000.0;
+
+   string body = StringFormat(
+      "{\"vps_hostname\":\"%s\",\"ea_version\":\"%s\",\"terminal_build\":\"%d\","
+      "\"ping_ms\":%.2f,\"terminal_connected\":%s,\"mt5_trade_allowed\":%s,\"ea_loaded\":true,"
+      "\"balance\":%.2f,\"equity\":%.2f,\"margin\":%.2f,\"free_margin\":%.2f,\"margin_level\":%.2f,"
+      "\"floating_pl\":%.2f,\"open_positions_count\":%d,\"pending_orders_count\":%d,"
+      "\"current_spread_points\":%I64d,\"current_bid\":%.5f,\"current_ask\":%.5f}",
+      InpVpsHostname,
+      DBS_EA_VERSION,
+      (int)TerminalInfoInteger(TERMINAL_BUILD),
+      ping_ms,
+      TerminalInfoInteger(TERMINAL_CONNECTED) ? "true" : "false",
+      TerminalInfoInteger(TERMINAL_TRADE_ALLOWED) ? "true" : "false",
+      AccountInfoDouble(ACCOUNT_BALANCE),
+      AccountInfoDouble(ACCOUNT_EQUITY),
+      AccountInfoDouble(ACCOUNT_MARGIN),
+      AccountInfoDouble(ACCOUNT_MARGIN_FREE),
+      AccountInfoDouble(ACCOUNT_MARGIN_LEVEL),
+      AccountInfoDouble(ACCOUNT_PROFIT),
+      CountDbsOpenPositions(InpSymbol),
+      CountDbsPendingOrders(InpSymbol),
+      spread_pts,
+      bid,
+      ask
+   );
+   string resp = "";
+   g_http.Request("POST", "/mt5/ea/heartbeat", body, resp);
+}
+
+//+------------------------------------------------------------------+
+//| Poll Approved Commands & Execute Strictly Pending Limits         |
+//+------------------------------------------------------------------+
+void PollAndProcessCommands()
+{
+   string resp = "";
+   int code = g_http.Request("GET", "/mt5/ea/commands", "", resp);
+   if(code != 200 || StringLen(resp) < 5) return;
+
+   // Process first command object in array (Single Active Cycle = at most 1 command)
+   int obj_start = StringFind(resp, "{");
+   int obj_end   = StringFind(resp, "}", obj_start);
+   if(obj_start < 0 || obj_end < 0) return;
+
+   string obj = StringSubstr(resp, obj_start, obj_end - obj_start + 1);
+   DbsTradeCommand cmd;
+   cmd.command_id       = JsonGetString(obj, "command_id");
+   cmd.setup_id         = JsonGetString(obj, "setup_id");
+   cmd.action           = JsonGetString(obj, "action");
+   cmd.symbol           = JsonGetString(obj, "symbol");
+   cmd.order_type       = JsonGetString(obj, "order_type");
+   cmd.volume           = JsonGetDouble(obj, "volume");
+   cmd.entry_price      = JsonGetDouble(obj, "entry_price");
+   cmd.stop_loss        = JsonGetDouble(obj, "stop_loss");
+   cmd.take_profit      = JsonGetDouble(obj, "take_profit");
+   cmd.deviation_points = (int)JsonGetDouble(obj, "deviation_points");
+   cmd.expires_at_utc   = TimeGMT() + 3600; // Default safety fallback if ISO parse unavailable
+
+   if(StringLen(cmd.command_id) == 0) return;
+
+   ulong ticket = 0;
+   uint retcode = 0;
+   string msg = "";
+   string ack_status = "REJECTED";
+
+   if(cmd.action == "PLACE_PENDING_LIMIT")
+   {
+      if(g_executor.ExecutePendingLimit(cmd, g_store, ticket, retcode, msg))
+         ack_status = "EXECUTED";
+      else
+         ack_status = "REJECTED";
+   }
+   else if(cmd.action == "CANCEL_PENDING")
+   {
+      if(g_executor.CancelPendingOrdersForSymbol(cmd.symbol, retcode, msg))
+         ack_status = "EXECUTED";
+      else
+         ack_status = "FAILED";
+   }
+   else if(cmd.action == "CLOSE_POSITION")
+   {
+      if(g_executor.CloseOpenPositionsForSymbol(cmd.symbol, retcode, msg))
+         ack_status = "EXECUTED";
+      else
+         ack_status = "FAILED";
+   }
+
+   string ack_body = StringFormat(
+      "{\"status\":\"%s\",\"retcode\":%u,\"message\":\"%s\",\"broker_order_ticket\":%I64u}",
+      ack_status,
+      retcode,
+      msg,
+      ticket
+   );
+   string ack_resp = "";
+   g_http.Request("POST", "/mt5/ea/commands/" + cmd.command_id + "/ack", ack_body, ack_resp);
+}
+
+//+------------------------------------------------------------------+
+//| Expert Initialization (Runs Reconciliation on Startup/Restart)   |
+//+------------------------------------------------------------------+
+int OnInit()
+{
+   Print("[DBS TRADE] Initializing DBS_TRADE.mq5 v", DBS_EA_VERSION);
+   g_store.LoadFromDisk();
+   g_executor.Init();
+   EventSetTimer(1);
+
+   SyncSymbolSpecs();
+   SendHeartbeat();
+   SendReconcileSnapshot(g_http, InpSymbol);
+   return(INIT_SUCCEEDED);
+}
+
+void OnDeinit(const int reason)
+{
+   EventKillTimer();
+   PrintFormat("[DBS TRADE] EA deinitialized (reason=%d). Existing broker SL/TP remain intact.", reason);
+}
+
+void OnTimer()
+{
+   if(g_http.IsBackoffActive())
+      return;
+
+   datetime now = TimeGMT();
+   if(now - g_last_heartbeat >= InpHeartbeatSec)
+   {
+      SendHeartbeat();
+      g_last_heartbeat = now;
+   }
+   if(now - g_last_poll >= InpCommandPollSec)
+   {
+      PollAndProcessCommands();
+      g_last_poll = now;
+   }
+   if(now - g_last_reconcile >= InpReconcileSec)
+   {
+      SendReconcileSnapshot(g_http, InpSymbol);
+      g_last_reconcile = now;
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Broker Transaction Callback (Idempotent Event Push to Backend)   |
+//+------------------------------------------------------------------+
+void OnTradeTransaction(
+   const MqlTradeTransaction &trans,
+   const MqlTradeRequest &request,
+   const MqlTradeResult &result
+)
+{
+   if(trans.symbol != InpSymbol) return;
+
+   string evt_type = "";
+   if(trans.type == TRADE_TRANSACTION_DEAL_ADD)
+   {
+      if(HistoryDealSelect(trans.deal))
+      {
+         long magic = HistoryDealGetInteger(trans.deal, DEAL_MAGIC);
+         if(magic != InpMagicNumber) return;
+         long entry = HistoryDealGetInteger(trans.deal, DEAL_ENTRY);
+         long reason = HistoryDealGetInteger(trans.deal, DEAL_REASON);
+         if(entry == DEAL_ENTRY_IN)
+            evt_type = "ORDER_FILLED";
+         else if(entry == DEAL_ENTRY_OUT || entry == DEAL_ENTRY_INOUT)
+         {
+            if(reason == DEAL_REASON_SL) evt_type = "SL_HIT";
+            else if(reason == DEAL_REASON_TP) evt_type = "TP_HIT";
+            else evt_type = "POSITION_CLOSED";
+         }
+
+         if(StringLen(evt_type) > 0)
+         {
+            string idem = StringFormat("deal_%I64u_%s", trans.deal, evt_type);
+            string body = StringFormat(
+               "{\"event_idempotency_key\":\"%s\",\"event_type\":\"%s\",\"symbol\":\"%s\","
+               "\"broker_order_ticket\":%I64u,\"broker_position_ticket\":%I64u,\"broker_deal_ticket\":%I64u,"
+               "\"volume\":%.4f,\"price\":%.5f,\"profit\":%.2f,\"commission\":%.2f,\"swap\":%.2f,"
+               "\"remaining_open_positions\":%d,\"remaining_pending_orders\":%d}",
+               idem,
+               evt_type,
+               InpSymbol,
+               trans.order,
+               trans.position,
+               trans.deal,
+               HistoryDealGetDouble(trans.deal, DEAL_VOLUME),
+               HistoryDealGetDouble(trans.deal, DEAL_PRICE),
+               HistoryDealGetDouble(trans.deal, DEAL_PROFIT),
+               HistoryDealGetDouble(trans.deal, DEAL_COMMISSION),
+               HistoryDealGetDouble(trans.deal, DEAL_SWAP),
+               CountDbsOpenPositions(InpSymbol),
+               CountDbsPendingOrders(InpSymbol)
+            );
+            string resp = "";
+            g_http.Request("POST", "/mt5/ea/events", body, resp);
+            // Trigger immediate reconciliation on close events
+            if(evt_type == "SL_HIT" || evt_type == "TP_HIT" || evt_type == "POSITION_CLOSED")
+               SendReconcileSnapshot(g_http, InpSymbol);
+         }
+      }
+   }
+   else if(trans.type == TRADE_TRANSACTION_ORDER_DELETE)
+   {
+      string idem = StringFormat("ord_del_%I64u_%d", trans.order, (int)trans.order_state);
+      string oevt = (trans.order_state == ORDER_STATE_EXPIRED) ? "ORDER_EXPIRED" : "ORDER_CANCELLED";
+      if(trans.order_state == ORDER_STATE_FILLED) return; // Handled by DEAL_ADD
+
+      string body = StringFormat(
+         "{\"event_idempotency_key\":\"%s\",\"event_type\":\"%s\",\"symbol\":\"%s\","
+         "\"broker_order_ticket\":%I64u,\"remaining_open_positions\":%d,\"remaining_pending_orders\":%d}",
+         idem,
+         oevt,
+         InpSymbol,
+         trans.order,
+         CountDbsOpenPositions(InpSymbol),
+         CountDbsPendingOrders(InpSymbol)
+      );
+      string resp = "";
+      g_http.Request("POST", "/mt5/ea/events", body, resp);
+   }
+}
+//+------------------------------------------------------------------+

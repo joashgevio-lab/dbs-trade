@@ -1,0 +1,2 @@
+-keep class com.dbstrade.app.data.remote.** { *; }
+-keep class com.dbstrade.app.domain.model.** { *; }

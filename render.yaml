@@ -1,0 +1,34 @@
+# DBS TRADE — Render Blueprint (Free HTTPS Deployment for Demo Forward Testing)
+# Push repo to GitHub -> Render Dashboard -> New + -> Blueprint -> Select repo.
+
+databases:
+  - name: dbs-trade-db
+    databaseName: dbs_trade
+    user: dbs_trade
+    plan: free
+
+services:
+  - type: web
+    name: dbs-trade-backend
+    runtime: docker
+    dockerfilePath: ./infrastructure/docker/Dockerfile.backend
+    dockerContext: .
+    plan: free
+    healthCheckPath: /api/v1/system/health
+    envVars:
+      - key: DBS_APP_NAME
+        value: "DBS TRADE"
+      - key: DBS_ENV
+        value: "production"
+      - key: DBS_DEBUG
+        value: "false"
+      - key: DBS_DATABASE_URL
+        fromDatabase:
+          name: dbs-trade-db
+          property: connectionString
+      - key: DBS_JWT_SECRET_KEY
+        generateValue: true
+      - key: DBS_SECRET_ENCRYPTION_KEY
+        generateValue: true
+      - key: DBS_ALLOWED_ORIGINS
+        value: "https://dbs-trade-backend.onrender.com"

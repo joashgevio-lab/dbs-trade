@@ -1,0 +1,276 @@
+"""Single Active Trade Cycle Manager with Persistent Database Lock & Fail-Closed Reconciliation."""
+
+from __future__ import annotations
+
+import uuid
+from datetime import UTC, datetime, timedelta
+from enum import StrEnum
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.audit.service import create_notification, record_audit
+from app.models.entities import BrokerAccount, TradeCommand, TradeCycle
+
+
+class CycleState(StrEnum):
+    IDLE = "IDLE"
+    CANDIDATE_DETECTED = "CANDIDATE_DETECTED"
+    AI_PENDING = "AI_PENDING"
+    APPROVED = "APPROVED"
+    ORDER_PENDING = "ORDER_PENDING"
+    POSITION_ACTIVE = "POSITION_ACTIVE"
+    CLOSING = "CLOSING"
+    CLOSED = "CLOSED"
+    CANCELLED = "CANCELLED"
+    EXPIRED = "EXPIRED"
+    REJECTED = "REJECTED"
+    ERROR_LOCKED = "ERROR_LOCKED"
+
+
+TERMINAL_STATES = {
+    CycleState.CLOSED,
+    CycleState.CANCELLED,
+    CycleState.EXPIRED,
+    CycleState.REJECTED,
+}
+
+ALLOWED_TRANSITIONS: dict[CycleState, set[CycleState]] = {
+    CycleState.CANDIDATE_DETECTED: {CycleState.AI_PENDING, CycleState.REJECTED, CycleState.EXPIRED, CycleState.ERROR_LOCKED},
+    CycleState.AI_PENDING: {CycleState.APPROVED, CycleState.REJECTED, CycleState.EXPIRED, CycleState.ERROR_LOCKED},
+    CycleState.APPROVED: {CycleState.ORDER_PENDING, CycleState.REJECTED, CycleState.EXPIRED, CycleState.ERROR_LOCKED},
+    CycleState.ORDER_PENDING: {CycleState.POSITION_ACTIVE, CycleState.CANCELLED, CycleState.EXPIRED, CycleState.ERROR_LOCKED},
+    CycleState.POSITION_ACTIVE: {CycleState.CLOSING, CycleState.CLOSED, CycleState.ERROR_LOCKED},
+    CycleState.CLOSING: {CycleState.CLOSED, CycleState.POSITION_ACTIVE, CycleState.ERROR_LOCKED},
+    CycleState.ERROR_LOCKED: {CycleState.ORDER_PENDING, CycleState.POSITION_ACTIVE, CycleState.CLOSED, CycleState.CANCELLED},
+}
+
+
+class SingleActiveTradeCycleManager:
+    """Enforces at most ONE active trade cycle per broker account at all times."""
+
+    async def get_active_cycle(self, db: AsyncSession, broker_account_id: str) -> TradeCycle | None:
+        res = await db.execute(
+            select(TradeCycle).where(
+                TradeCycle.broker_account_id == broker_account_id,
+                TradeCycle.is_active_lock.is_(True),
+            )
+        )
+        return res.scalar_one_or_none()
+
+    async def acquire_lock(
+        self,
+        db: AsyncSession,
+        *,
+        broker_account: BrokerAccount,
+        setup_id: str,
+        symbol: str,
+        direction: str,
+        locked_params: dict[str, Any] | None = None,
+    ) -> TradeCycle | None:
+        """Atomically acquire the persistent Single Active Trade Cycle Lock.
+
+        Returns None if a cycle is already active (or on DB partial unique index conflict).
+        """
+        existing = await self.get_active_cycle(db, broker_account.id)
+        if existing is not None:
+            return None
+
+        cycle = TradeCycle(
+            broker_account_id=broker_account.id,
+            setup_id=setup_id,
+            trading_mode_locked=broker_account.active_mode,
+            symbol=symbol,
+            direction=direction,
+            state=CycleState.CANDIDATE_DETECTED.value,
+            is_active_lock=True,
+            locked_at=datetime.now(UTC),
+            lock_reason="CANDIDATE_SETUP_LOCKED",
+            broker_verified_closed=False,
+            locked_params_json=locked_params or {},
+        )
+        try:
+            async with db.begin_nested():
+                db.add(cycle)
+                await db.flush()
+        except IntegrityError:
+            # Partial unique index `uq_trade_cycles_active_account` prevented concurrent double-lock!
+            return None
+
+        await record_audit(
+            db,
+            event_type="TRADE_CYCLE_LOCK_ACQUIRED",
+            resource_type="trade_cycle",
+            actor_type="SYSTEM",
+            user_id=broker_account.user_id,
+            broker_account_id=broker_account.id,
+            resource_id=cycle.id,
+            details={"setup_id": setup_id, "mode": cycle.trading_mode_locked},
+        )
+        return cycle
+
+    async def transition(
+        self,
+        db: AsyncSession,
+        cycle: TradeCycle,
+        next_state: CycleState,
+        *,
+        reason: str | None = None,
+        broker_verified_closed: bool = False,
+        error_message: str | None = None,
+    ) -> TradeCycle:
+        current = CycleState(cycle.state)
+        if next_state != current and next_state not in ALLOWED_TRANSITIONS.get(current, set()):
+            raise ValueError(f"Illegal TradeCycle transition: {current.value} -> {next_state.value}")
+
+        # Safety invariant: Cannot release lock from ORDER_PENDING / POSITION_ACTIVE / CLOSING / ERROR_LOCKED
+        # without explicit MT5 broker verification!
+        needs_mt5_verification = current in {
+            CycleState.ORDER_PENDING,
+            CycleState.POSITION_ACTIVE,
+            CycleState.CLOSING,
+            CycleState.ERROR_LOCKED,
+        }
+        if next_state in TERMINAL_STATES and needs_mt5_verification and not broker_verified_closed:
+            raise ValueError(
+                f"Cannot transition {current.value} -> {next_state.value} without MT5 broker verification"
+            )
+
+        cycle.state = next_state.value
+        if reason:
+            cycle.lock_reason = reason
+        if error_message is not None:
+            cycle.error_message = error_message
+
+        if next_state == CycleState.ERROR_LOCKED:
+            cycle.is_active_lock = True
+            cycle.broker_verified_closed = False
+        elif next_state in TERMINAL_STATES:
+            cycle.is_active_lock = False
+            cycle.broker_verified_closed = broker_verified_closed or not needs_mt5_verification
+            cycle.released_at = datetime.now(UTC)
+            # Apply queued mode change ONLY now that the cycle is verifiably finished
+            acct = await db.get(BrokerAccount, cycle.broker_account_id)
+            if acct and acct.pending_next_mode:
+                acct.active_mode = acct.pending_next_mode
+                acct.pending_next_mode = None
+
+        await record_audit(
+            db,
+            event_type="TRADE_CYCLE_STATE_CHANGED",
+            resource_type="trade_cycle",
+            actor_type="SYSTEM",
+            broker_account_id=cycle.broker_account_id,
+            resource_id=cycle.id,
+            severity="CRITICAL" if next_state == CycleState.ERROR_LOCKED else "INFO",
+            details={
+                "from": current.value,
+                "to": next_state.value,
+                "is_active_lock": cycle.is_active_lock,
+                "broker_verified_closed": cycle.broker_verified_closed,
+                "reason": reason,
+            },
+        )
+        await db.flush()
+        return cycle
+
+    async def create_idempotent_pending_limit_command(
+        self,
+        db: AsyncSession,
+        *,
+        cycle: TradeCycle,
+        order_type: str,
+        volume: float,
+        entry_price: float,
+        stop_loss: float,
+        take_profit: float,
+        expiry_minutes: int,
+        deviation_points: int = 20,
+    ) -> TradeCommand:
+        """Create at most ONE pending limit command (BUY_LIMIT or SELL_LIMIT) per trade cycle."""
+        if order_type not in ("BUY_LIMIT", "SELL_LIMIT"):
+            raise ValueError(f"Market orders are permanently disabled. Forbidden order_type: {order_type}")
+
+        idem_key = f"place_limit:{cycle.id}:{cycle.setup_id}"
+        existing_res = await db.execute(
+            select(TradeCommand).where(TradeCommand.idempotency_key == idem_key)
+        )
+        existing = existing_res.scalar_one_or_none()
+        if existing is not None:
+            return existing
+
+        cmd_id = f"cmd_{uuid.uuid4().hex[:16]}"
+        cmd = TradeCommand(
+            command_id=cmd_id,
+            idempotency_key=idem_key,
+            trade_cycle_id=cycle.id,
+            broker_account_id=cycle.broker_account_id,
+            setup_id=cycle.setup_id,
+            action="PLACE_PENDING_LIMIT",
+            symbol=cycle.symbol,
+            order_type=order_type,
+            volume=volume,
+            entry_price=entry_price,
+            stop_loss=stop_loss,
+            take_profit=take_profit,
+            deviation_points=deviation_points,
+            comment=f"DBS:{cycle.setup_id[:16]}",
+            expires_at=datetime.now(UTC) + timedelta(minutes=expiry_minutes),
+            status="CREATED",
+        )
+        db.add(cmd)
+        cycle.active_command_id = cmd_id
+        await db.flush()
+        return cmd
+
+    async def fail_closed_error_lock(
+        self,
+        db: AsyncSession,
+        *,
+        broker_account: BrokerAccount,
+        reason: str,
+        cycle: TradeCycle | None = None,
+    ) -> TradeCycle:
+        """Fail-closed: keep or create an ERROR_LOCKED cycle when broker state is uncertain."""
+        target = cycle or await self.get_active_cycle(db, broker_account.id)
+        if target is None:
+            target = TradeCycle(
+                broker_account_id=broker_account.id,
+                setup_id=f"err_{uuid.uuid4().hex[:16]}",
+                trading_mode_locked=broker_account.active_mode,
+                symbol=broker_account.active_symbol,
+                direction=None,
+                state=CycleState.ERROR_LOCKED.value,
+                is_active_lock=True,
+                locked_at=datetime.now(UTC),
+                lock_reason=reason,
+                error_message=reason,
+                broker_verified_closed=False,
+            )
+            db.add(target)
+            await db.flush()
+        else:
+            await self.transition(
+                db,
+                target,
+                CycleState.ERROR_LOCKED,
+                reason=reason,
+                error_message=reason,
+            )
+
+        await create_notification(
+            db,
+            user_id=broker_account.user_id,
+            broker_account_id=broker_account.id,
+            category="RECONCILIATION_MISMATCH",
+            severity="CRITICAL",
+            title="DBS TRADE Fail-Closed: ERROR_LOCKED",
+            message=f"Siklus dikunci (fail-closed) karena status broker tidak pasti: {reason}",
+            metadata={"cycle_id": target.id},
+        )
+        return target
+
+
+trade_cycle_manager = SingleActiveTradeCycleManager()
