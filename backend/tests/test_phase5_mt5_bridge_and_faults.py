@@ -257,3 +257,58 @@ def test_mql5_ea_static_safety_audit():
     # Must NOT store AI API keys
     assert "OPENAI_API_KEY" not in combined
     assert "sk-proj-" not in combined
+
+
+@pytest.mark.asyncio
+async def test_market_data_ingestion_and_live_chart_candles_endpoint(client: AsyncClient):
+    clear_processed_event_keys()
+    user_headers, account_id, ea_id, ea_secret = await _setup_user_account_and_ea(client)
+
+    # Push closed M15 candles from EA
+    md_path = "/api/v1/mt5/ea/market-data"
+    md_body = json.dumps(
+        {
+            "symbol": "XAUUSD",
+            "candles": [
+                {
+                    "timeframe": "M15",
+                    "candle_time_utc": "2026-12-26T10:00:00Z",
+                    "open": 2640.0,
+                    "high": 2645.0,
+                    "low": 2639.0,
+                    "close": 2644.0,
+                    "tick_volume": 500,
+                    "spread_points": 15.0,
+                    "is_closed": True,
+                },
+                {
+                    "timeframe": "M15",
+                    "candle_time_utc": "2026-12-26T10:15:00Z",
+                    "open": 2644.0,
+                    "high": 2648.0,
+                    "low": 2643.0,
+                    "close": 2647.5,
+                    "tick_volume": 620,
+                    "spread_points": 16.0,
+                    "is_closed": True,
+                },
+            ],
+        }
+    ).encode()
+    r_md = await client.post(
+        md_path, content=md_body, headers=_signed_headers(ea_id, ea_secret, "POST", md_path, md_body)
+    )
+    assert r_md.status_code == 200
+    assert r_md.json()["inserted_closed_candles"] == 2
+
+    # User fetches live chart candles for Android Candlestick Chart
+    r_chart = await client.get(
+        f"/api/v1/market-data/candles?symbol=XAUUSD&timeframe=M15&account_id={account_id}",
+        headers=user_headers,
+    )
+    assert r_chart.status_code == 200
+    data = r_chart.json()
+    assert data["symbol"] == "XAUUSD"
+    assert data["timeframe"] == "M15"
+    assert len(data["candles"]) == 2
+    assert data["candles"][-1]["close"] == 2647.5

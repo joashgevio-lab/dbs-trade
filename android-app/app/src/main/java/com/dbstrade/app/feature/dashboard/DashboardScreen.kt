@@ -12,7 +12,12 @@ import com.dbstrade.app.core.ui.theme.*
 import com.dbstrade.app.feature.AppUiState
 
 @Composable
-fun DashboardScreen(uiState: AppUiState, onRefresh: () -> Unit) {
+fun DashboardScreen(
+    uiState: AppUiState,
+    onRefresh: () -> Unit,
+    onSelectTimeframe: (String) -> Unit,
+    onRefreshChart: () -> Unit
+) {
     val d = uiState.dashboard
     Column(
         modifier = Modifier
@@ -37,6 +42,13 @@ fun DashboardScreen(uiState: AppUiState, onRefresh: () -> Unit) {
                 color = if (uiState.wsConnected) DbsEmeraldAccent else DbsTextSecondary
             )
         }
+
+        LiveChartCard(
+            chartData = uiState.chartData,
+            selectedTimeframe = uiState.selectedChartTimeframe,
+            onSelectTimeframe = onSelectTimeframe,
+            onRefreshChart = onRefreshChart
+        )
 
         DbsCard(title = "Status Sistem & Koneksi MT5 / VPS") {
             MetricRow("Instrumen Aktif", d.activeSymbol)

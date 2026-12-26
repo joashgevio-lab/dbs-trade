@@ -5,6 +5,7 @@ import retrofit2.http.GET
 import retrofit2.http.POST
 import retrofit2.http.PUT
 import retrofit2.http.Path
+import retrofit2.http.Query
 
 interface DbsTradeApi {
     @POST("auth/login")
@@ -30,6 +31,28 @@ interface DbsTradeApi {
 
     @POST("ai/credentials")
     suspend fun createAiCredential(@Body payload: AiCredentialCreatePayload): AiCredentialDto
+
+    @POST("ai/test-connection")
+    suspend fun testAiConnection(@Body payload: AiTestConnectionPayload): AiTestConnectionDto
+
+    @GET("ai/models")
+    suspend fun getAiModels(@Query("provider_slug") providerSlug: String? = null): List<AiModelDto>
+
+    @POST("ai/models/refresh")
+    suspend fun refreshAiModels(@Body payload: AiModelsRefreshPayload): AiModelsRefreshDto
+
+    @GET("ai/active-config")
+    suspend fun getAiActiveConfig(): AiActiveConfigDto
+
+    @PUT("ai/active-config")
+    suspend fun updateAiActiveConfig(@Body payload: AiActiveConfigUpdatePayload): AiActiveConfigDto
+
+    @GET("market-data/candles")
+    suspend fun getMarketCandles(
+        @Query("symbol") symbol: String? = null,
+        @Query("timeframe") timeframe: String = "M15",
+        @Query("limit") limit: Int = 60
+    ): MarketCandlesResponseDto
 
     @GET("ai/usage")
     suspend fun getAiUsage(): AiUsageDto

@@ -21,8 +21,12 @@ data class AppUiState(
     val infoBanner: String? = null,
     val apiBaseUrl: String = "",
     val dashboard: DashboardDto = DashboardDto(),
+    val selectedChartTimeframe: String = "M15",
+    val chartData: MarketCandlesResponseDto = MarketCandlesResponseDto(),
     val aiProviders: List<AiProviderDto> = emptyList(),
     val aiCredentials: List<AiCredentialDto> = emptyList(),
+    val aiModels: List<AiModelDto> = emptyList(),
+    val aiActiveConfig: AiActiveConfigDto = AiActiveConfigDto(),
     val aiUsage: AiUsageDto = AiUsageDto(),
     val aiCost: AiCostDto = AiCostDto(),
     val history: List<DealHistoryDto> = emptyList(),
@@ -49,7 +53,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             repo.wsClient.events.collect {
-                // On any real-time event from Backend/MT5, refresh authoritative dashboard state
                 refreshAll()
             }
         }
@@ -102,27 +105,60 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun selectChartTimeframe(tf: String) {
+        _state.update { it.copy(selectedChartTimeframe = tf) }
+        refreshChart()
+    }
+
+    fun refreshChart() {
+        viewModelScope.launch {
+            val tf = _state.value.selectedChartTimeframe
+            val sym = _state.value.dashboard.activeSymbol
+            repo.getMarketCandles(sym, tf).onSuccess { chart ->
+                _state.update { it.copy(chartData = chart) }
+            }
+        }
+    }
+
     fun refreshAll() {
         viewModelScope.launch {
             _state.update { it.copy(isLoading = true) }
+            val tokenBefore = repo.tokenStore.accessToken
             val dashRes = repo.fetchDashboard()
+
+            // If OkHttp auto-refreshed the access token during fetchDashboard, reconnect WebSocket with fresh token!
+            if (repo.tokenStore.isLoggedIn() && repo.tokenStore.accessToken != tokenBefore) {
+                repo.wsClient.connect()
+            } else if (!repo.tokenStore.isLoggedIn()) {
+                // Refresh token was also invalid/revoked -> gracefully return to login
+                _state.update { it.copy(isAuthenticated = false, isLoading = false, errorBanner = "Sesi berakhir. Silakan masuk kembali.") }
+                return@launch
+            }
+
             val providers = repo.getAiProviders().getOrDefault(_state.value.aiProviders)
             val creds = repo.getAiCredentials().getOrDefault(_state.value.aiCredentials)
+            val models = repo.getAiModels().getOrDefault(_state.value.aiModels)
+            val activeAiCfg = repo.getAiActiveConfig().getOrDefault(_state.value.aiActiveConfig)
             val usage = repo.getAiUsage().getOrDefault(_state.value.aiUsage)
             val cost = repo.getAiCost().getOrDefault(_state.value.aiCost)
             val hist = repo.getHistory().getOrDefault(_state.value.history)
             val cycles = repo.getTradeCycles().getOrDefault(_state.value.tradeCycles)
             val notifs = repo.getNotifications().getOrDefault(_state.value.notifications)
+            val activeSym = (dashRes.dashboard ?: _state.value.dashboard).activeSymbol
+            val chart = repo.getMarketCandles(activeSym, _state.value.selectedChartTimeframe).getOrDefault(_state.value.chartData)
 
             _state.update {
                 it.copy(
                     isLoading = false,
                     dashboard = dashRes.dashboard ?: it.dashboard,
+                    chartData = chart,
                     isOfflineOrStale = dashRes.isOfflineOrStale,
                     lastSyncedMs = dashRes.lastSyncedMs,
                     errorBanner = if (dashRes.isOfflineOrStale) dashRes.errorMessage else null,
                     aiProviders = providers,
                     aiCredentials = creds,
+                    aiModels = models,
+                    aiActiveConfig = activeAiCfg,
                     aiUsage = usage,
                     aiCost = cost,
                     history = hist,
@@ -173,6 +209,66 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             repo.saveAiCredential(providerSlug, label, apiKey, customUrl)
                 .onSuccess { _state.update { it.copy(infoBanner = "BYOK API Key tersimpan terenkripsi di Backend.") }; refreshAll() }
                 .onFailure { e -> _state.update { it.copy(errorBanner = e.message) } }
+        }
+    }
+
+    fun testAiConnection(credentialId: String) {
+        viewModelScope.launch {
+            _state.update { it.copy(isLoading = true, errorBanner = null, infoBanner = null) }
+            repo.testAiConnection(credentialId)
+                .onSuccess { res ->
+                    if (res.ok) {
+                        _state.update { it.copy(isLoading = false, infoBanner = "Koneksi ${res.providerSlug.uppercase()} OK (${res.latencyMs} ms)") }
+                    } else {
+                        _state.update { it.copy(isLoading = false, errorBanner = "Test gagal (${res.status}): ${res.message}") }
+                    }
+                    refreshAll()
+                }
+                .onFailure { e -> _state.update { it.copy(isLoading = false, errorBanner = e.message ?: "Gagal test koneksi AI") } }
+        }
+    }
+
+    fun refreshAiModels(providerSlug: String, credentialId: String?) {
+        viewModelScope.launch {
+            _state.update { it.copy(isLoading = true, errorBanner = null, infoBanner = null) }
+            repo.refreshAiModels(providerSlug, credentialId)
+                .onSuccess { res ->
+                    _state.update {
+                        it.copy(
+                            isLoading = false,
+                            infoBanner = "Katalog ${res.providerSlug.uppercase()} diperbarui: ${res.modelsSynced} model (${res.sourceType})"
+                        )
+                    }
+                    refreshAll()
+                }
+                .onFailure { e -> _state.update { it.copy(isLoading = false, errorBanner = e.message ?: "Gagal refresh katalog model") } }
+        }
+    }
+
+    fun activateAiModel(
+        providerSlug: String,
+        credentialId: String?,
+        modelId: String,
+        monthlyBudgetUsd: Double,
+        dailyRequestLimit: Int
+    ) {
+        viewModelScope.launch {
+            _state.update { it.copy(isLoading = true, errorBanner = null) }
+            repo.updateAiActiveConfig(
+                AiActiveConfigUpdatePayload(
+                    providerSlug = providerSlug,
+                    credentialId = credentialId,
+                    modelId = modelId,
+                    monthlyBudgetUsd = monthlyBudgetUsd,
+                    dailyRequestLimit = dailyRequestLimit,
+                    hardStopOnBudget = true
+                )
+            ).onSuccess {
+                _state.update { it.copy(isLoading = false, infoBanner = "AI Aktif: ${providerSlug.uppercase()} / $modelId") }
+                refreshAll()
+            }.onFailure { e ->
+                _state.update { it.copy(isLoading = false, errorBanner = e.message ?: "Gagal mengaktifkan model AI") }
+            }
         }
     }
 

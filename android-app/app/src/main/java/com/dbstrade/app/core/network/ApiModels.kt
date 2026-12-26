@@ -254,3 +254,104 @@ data class GenericStatusDto(
     val status: String = "ok",
     val message: String? = null
 )
+
+@Serializable
+data class AiTestConnectionPayload(
+    @SerialName("credential_id") val credentialId: String
+)
+
+@Serializable
+data class AiTestConnectionDto(
+    @SerialName("credential_id") val credentialId: String,
+    @SerialName("provider_slug") val providerSlug: String,
+    val ok: Boolean,
+    val status: String,
+    @SerialName("latency_ms") val latencyMs: Int = 0,
+    val message: String = ""
+)
+
+@Serializable
+data class AiModelDto(
+    val id: String,
+    @SerialName("provider_slug") val providerSlug: String,
+    @SerialName("model_id") val modelId: String,
+    @SerialName("display_name") val displayName: String,
+    @SerialName("source_type") val sourceType: String = "PROVIDER_API",
+    @SerialName("context_window") val contextWindow: Int? = null,
+    @SerialName("input_price_per_1m") val inputPricePer1m: Double? = null,
+    @SerialName("output_price_per_1m") val outputPricePer1m: Double? = null,
+    @SerialName("supports_structured_output") val supportsStructuredOutput: Boolean = false,
+    @SerialName("last_synced_at") val lastSyncedAt: String = ""
+)
+
+@Serializable
+data class AiModelsRefreshPayload(
+    @SerialName("provider_slug") val providerSlug: String,
+    @SerialName("credential_id") val credentialId: String? = null
+)
+
+@Serializable
+data class AiModelsRefreshDto(
+    @SerialName("provider_slug") val providerSlug: String,
+    @SerialName("source_type") val sourceType: String = "",
+    @SerialName("models_synced") val modelsSynced: Int = 0,
+    @SerialName("last_synced_at") val lastSyncedAt: String = ""
+)
+
+@Serializable
+data class AiActiveConfigUpdatePayload(
+    @SerialName("provider_slug") val providerSlug: String?,
+    @SerialName("credential_id") val credentialId: String?,
+    @SerialName("model_id") val modelId: String?,
+    @SerialName("fallback_enabled") val fallbackEnabled: Boolean = false,
+    @SerialName("max_input_tokens") val maxInputTokens: Int = 2000,
+    @SerialName("max_output_tokens") val maxOutputTokens: Int = 350,
+    @SerialName("timeout_seconds") val timeoutSeconds: Int = 15,
+    @SerialName("daily_request_limit") val dailyRequestLimit: Int = 100,
+    @SerialName("daily_token_limit") val dailyTokenLimit: Int = 200000,
+    @SerialName("monthly_budget_usd") val monthlyBudgetUsd: Double = 10.0,
+    @SerialName("hard_stop_on_budget") val hardStopOnBudget: Boolean = true,
+    @SerialName("cache_ttl_seconds") val cacheTtlSeconds: Int = 300
+)
+
+@Serializable
+data class AiActiveConfigDto(
+    @SerialName("provider_slug") val providerSlug: String? = null,
+    @SerialName("credential_id") val credentialId: String? = null,
+    @SerialName("model_id") val modelId: String? = null,
+    @SerialName("fallback_enabled") val fallbackEnabled: Boolean = false,
+    @SerialName("max_output_tokens") val maxOutputTokens: Int = 350,
+    @SerialName("daily_request_limit") val dailyRequestLimit: Int = 100,
+    @SerialName("monthly_budget_usd") val monthlyBudgetUsd: Double = 10.0,
+    @SerialName("hard_stop_on_budget") val hardStopOnBudget: Boolean = true
+)
+
+@Serializable
+data class MarketCandleDto(
+    @SerialName("time_utc") val timeUtc: String,
+    val open: Double,
+    val high: Double,
+    val low: Double,
+    val close: Double,
+    @SerialName("tick_volume") val tickVolume: Long = 0
+)
+
+@Serializable
+data class ActiveChartLevelsDto(
+    val kind: String = "",
+    val label: String = "",
+    val entry: Double = 0.0,
+    val sl: Double = 0.0,
+    val tp: Double = 0.0
+)
+
+@Serializable
+data class MarketCandlesResponseDto(
+    val symbol: String = "XAUUSD",
+    val timeframe: String = "M15",
+    @SerialName("current_bid") val currentBid: Double? = null,
+    @SerialName("current_ask") val currentAsk: Double? = null,
+    @SerialName("current_spread_points") val currentSpreadPoints: Double? = null,
+    @SerialName("active_levels") val activeLevels: ActiveChartLevelsDto? = null,
+    val candles: List<MarketCandleDto> = emptyList()
+)

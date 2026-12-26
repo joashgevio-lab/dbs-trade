@@ -29,6 +29,56 @@ CDbsOrderExecutor g_executor;
 datetime g_last_heartbeat  = 0;
 datetime g_last_poll       = 0;
 datetime g_last_reconcile  = 0;
+datetime g_last_m5_bar     = 0;
+
+string FormatIsoUtc(datetime t)
+{
+   MqlDateTime dt;
+   TimeToStruct(t, dt);
+   return StringFormat("%04d-%02d-%02dT%02d:%02d:%02dZ", dt.year, dt.mon, dt.day, dt.hour, dt.min, dt.sec);
+}
+
+//+------------------------------------------------------------------+
+//| Push Closed OHLCV Candles for Live Chart & Strategy Scanner      |
+//+------------------------------------------------------------------+
+void SendClosedCandlesForTf(ENUM_TIMEFRAMES tf, const string tf_label, int count)
+{
+   MqlRates rates[];
+   ArraySetAsSeries(rates, true);
+   // Start at shift=1 so ONLY closed candles are ever sent (zero repainting!)
+   int copied = CopyRates(InpSymbol, tf, 1, count, rates);
+   if(copied <= 0) return;
+
+   long spread_pts = SymbolInfoInteger(InpSymbol, SYMBOL_SPREAD);
+   string items = "[";
+   for(int i = copied - 1; i >= 0; i--)
+   {
+      if(i < copied - 1) items += ",";
+      items += StringFormat(
+         "{\"timeframe\":\"%s\",\"candle_time_utc\":\"%s\",\"open\":%.5f,\"high\":%.5f,\"low\":%.5f,\"close\":%.5f,\"tick_volume\":%I64d,\"spread_points\":%I64d,\"is_closed\":true}",
+         tf_label,
+         FormatIsoUtc(rates[i].time),
+         rates[i].open,
+         rates[i].high,
+         rates[i].low,
+         rates[i].close,
+         rates[i].tick_volume,
+         spread_pts
+      );
+   }
+   items += "]";
+   string body = StringFormat("{\"symbol\":\"%s\",\"candles\":%s}", InpSymbol, items);
+   string resp = "";
+   g_http.Request("POST", "/mt5/ea/market-data", body, resp);
+}
+
+void SyncAllTimeframeCandles(int count)
+{
+   SendClosedCandlesForTf(PERIOD_M5,  "M5",  count);
+   SendClosedCandlesForTf(PERIOD_M15, "M15", count);
+   SendClosedCandlesForTf(PERIOD_H1,  "H1",  count);
+   SendClosedCandlesForTf(PERIOD_H4,  "H4",  count);
+}
 
 //+------------------------------------------------------------------+
 //| Minimal JSON String/Double Extractors for Backend Command DTO    |
@@ -209,6 +259,8 @@ int OnInit()
    SyncSymbolSpecs();
    SendHeartbeat();
    SendReconcileSnapshot(g_http, InpSymbol);
+   SyncAllTimeframeCandles(60);
+   g_last_m5_bar = iTime(InpSymbol, PERIOD_M5, 1);
    return(INIT_SUCCEEDED);
 }
 
@@ -228,6 +280,13 @@ void OnTimer()
    {
       SendHeartbeat();
       g_last_heartbeat = now;
+   }
+   // Push newly closed candles whenever a new M5 closed bar completes
+   datetime latest_m5 = iTime(InpSymbol, PERIOD_M5, 1);
+   if(latest_m5 > 0 && latest_m5 != g_last_m5_bar)
+   {
+      g_last_m5_bar = latest_m5;
+      SyncAllTimeframeCandles(5);
    }
    if(now - g_last_poll >= InpCommandPollSec)
    {

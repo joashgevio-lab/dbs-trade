@@ -63,7 +63,9 @@ fun TradingControlScreen(
     uiState: AppUiState,
     onStart: () -> Unit,
     onStop: () -> Unit,
-    onEmergencyStop: (Boolean, Boolean, String) -> Unit
+    onEmergencyStop: (Boolean, Boolean, String) -> Unit,
+    onSelectTimeframe: (String) -> Unit,
+    onRefreshChart: () -> Unit
 ) {
     val d = uiState.dashboard
     var showEmergencyDialog by remember { mutableStateOf(false) }
@@ -77,6 +79,12 @@ fun TradingControlScreen(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        LiveChartCard(
+            chartData = uiState.chartData,
+            selectedTimeframe = uiState.selectedChartTimeframe,
+            onSelectTimeframe = onSelectTimeframe,
+            onRefreshChart = onRefreshChart
+        )
         DbsCard(title = "Kontrol Eksekusi DBS TRADE") {
             Text(
                 "Aturan Permanen: Hanya Pending Limit (BUY_LIMIT / SELL_LIMIT). Tombol Market Order tidak disediakan untuk mencegah eksekusi liar.",

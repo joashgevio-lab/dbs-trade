@@ -15,13 +15,17 @@ from app.audit.service import create_notification, record_audit
 from app.auth.dependencies import get_current_user, get_owned_account
 from app.core.security import SecretCipher, generate_secure_token
 from app.database.session import get_db
+from app.decision.pipeline import run_decision_pipeline
+from app.market_data.validator import Candle
 from app.models.entities import (
     AccountSnapshot,
     Deal,
+    LotSetting,
     MarketData,
     MT5Connection,
     PendingOrder,
     Position,
+    RiskSetting,
     TradeCommand,
     TradeCycle,
     User,
@@ -30,6 +34,7 @@ from app.models.entities import (
 from app.monitoring.ws_hub import ws_hub
 from app.mt5_bridge.auth import EAAuthContext, verify_ea_request
 from app.mt5_bridge.reconciler import reconcile_mt5_snapshot
+from app.strategies.modes import default_mode_configs
 from app.trade_cycle.manager import CycleState, trade_cycle_manager
 
 router = APIRouter(tags=["MT5 Bridge & EA"])
@@ -412,7 +417,162 @@ async def ea_market_data(
             )
             inserted += 1
     await db.commit()
-    return {"status": "ok", "inserted_closed_candles": inserted}
+
+    pipeline_status: str | None = None
+    if inserted > 0:
+        await ws_hub.broadcast_to_user(
+            ctx.account.user_id,
+            "market_update",
+            {"symbol": payload.symbol.upper(), "inserted_closed_candles": inserted},
+            account_id=ctx.account.id,
+        )
+
+        # Auto-evaluate 24/7 decision pipeline when Auto Trading is ON and lock is IDLE
+        if ctx.account.auto_trading_enabled and not ctx.account.emergency_stop_active:
+            mode_cfg = default_mode_configs().get(ctx.account.active_mode, default_mode_configs()["INTRADAY"])
+
+            async def _load_tf(tf_name: str, limit: int = 80) -> list[Candle]:
+                q = await db.execute(
+                    select(MarketData)
+                    .where(
+                        MarketData.symbol == ctx.account.active_symbol,
+                        MarketData.timeframe == tf_name,
+                        MarketData.is_closed.is_(True),
+                    )
+                    .order_by(MarketData.candle_time_utc.desc())
+                    .limit(limit)
+                )
+                rows = list(reversed(q.scalars().all()))
+                return [
+                    Candle(
+                        time_utc=r.candle_time_utc if r.candle_time_utc.tzinfo else r.candle_time_utc.replace(tzinfo=UTC),
+                        open=r.open,
+                        high=r.high,
+                        low=r.low,
+                        close=r.close,
+                        tick_volume=int(r.tick_volume),
+                        spread_points=float(r.spread_points or 0.0),
+                        is_closed=True,
+                    )
+                    for r in rows
+                ]
+
+            entry_bars = await _load_tf(mode_cfg.entry_timeframe)
+            if len(entry_bars) >= 15:
+                conf_bars = await _load_tf(mode_cfg.confirmation_timeframe)
+                htf_bars = await _load_tf(mode_cfg.higher_timeframe)
+                snap_res = await db.execute(
+                    select(AccountSnapshot)
+                    .where(AccountSnapshot.broker_account_id == ctx.account.id)
+                    .order_by(AccountSnapshot.created_at.desc())
+                    .limit(1)
+                )
+                risk_res = await db.execute(select(RiskSetting).where(RiskSetting.broker_account_id == ctx.account.id))
+                lot_res = await db.execute(select(LotSetting).where(LotSetting.broker_account_id == ctx.account.id))
+                outcome = await run_decision_pipeline(
+                    db,
+                    account=ctx.account,
+                    mt5_conn=ctx.connection,
+                    latest_snapshot=snap_res.scalar_one_or_none(),
+                    risk_setting=risk_res.scalar_one_or_none(),
+                    lot_setting=lot_res.scalar_one_or_none(),
+                    mode_config=mode_cfg,
+                    entry_candles=entry_bars,
+                    confirmation_candles=conf_bars,
+                    higher_tf_candles=htf_bars,
+                )
+                pipeline_status = outcome.status
+                await db.commit()
+
+    return {"status": "ok", "inserted_closed_candles": inserted, "pipeline_status": pipeline_status}
+
+
+@router.get("/market-data/candles")
+async def get_live_market_candles(
+    symbol: str | None = Query(default=None),
+    timeframe: str = Query(default="M15"),
+    limit: int = Query(default=60, ge=10, le=200),
+    account_id: str | None = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    acct = await get_owned_account(db, user_id=current_user.id, account_id=account_id)
+    target_symbol = (symbol or acct.active_symbol).upper()
+    target_tf = timeframe.upper()
+
+    c_res = await db.execute(
+        select(MarketData)
+        .where(
+            MarketData.symbol == target_symbol,
+            MarketData.timeframe == target_tf,
+            MarketData.is_closed.is_(True),
+        )
+        .order_by(MarketData.candle_time_utc.desc())
+        .limit(limit)
+    )
+    rows = list(reversed(c_res.scalars().all()))
+
+    snap_res = await db.execute(
+        select(AccountSnapshot)
+        .where(AccountSnapshot.broker_account_id == acct.id)
+        .order_by(AccountSnapshot.created_at.desc())
+        .limit(1)
+    )
+    snap = snap_res.scalar_one_or_none()
+
+    pend_res = await db.execute(
+        select(PendingOrder)
+        .where(PendingOrder.broker_account_id == acct.id, PendingOrder.status == "PLACED")
+        .order_by(PendingOrder.created_at.desc())
+        .limit(1)
+    )
+    pend = pend_res.scalar_one_or_none()
+
+    pos_res = await db.execute(
+        select(Position)
+        .where(Position.broker_account_id == acct.id, Position.status.in_(["OPEN", "PARTIAL"]))
+        .order_by(Position.created_at.desc())
+        .limit(1)
+    )
+    pos = pos_res.scalar_one_or_none()
+
+    active_levels: dict[str, Any] | None = None
+    if pos is not None:
+        active_levels = {
+            "kind": "POSITION",
+            "label": pos.direction,
+            "entry": pos.price_open,
+            "sl": pos.sl,
+            "tp": pos.tp,
+        }
+    elif pend is not None:
+        active_levels = {
+            "kind": "PENDING",
+            "label": pend.order_type,
+            "entry": pend.price_open,
+            "sl": pend.sl,
+            "tp": pend.tp,
+        }
+
+    return {
+        "symbol": target_symbol,
+        "timeframe": target_tf,
+        "current_bid": snap.current_bid if snap else None,
+        "current_ask": snap.current_ask if snap else None,
+        "current_spread_points": snap.current_spread_points if snap else None,
+        "active_levels": active_levels,
+        "candles": [
+            {
+                "time_utc": r.candle_time_utc.isoformat(),
+                "open": r.open,
+                "high": r.high,
+                "low": r.low,
+                "close": r.close,
+                "tick_volume": int(r.tick_volume),
+            }
+            for r in rows
+        ],
+    }
 
 
 @router.get("/mt5/ea/commands")

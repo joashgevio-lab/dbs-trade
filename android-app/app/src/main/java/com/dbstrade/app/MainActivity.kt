@@ -93,7 +93,7 @@ fun DbsTradeRootApp(vm: MainViewModel = viewModel()) {
                         )
                         Column {
                             Text("DBS TRADE", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.ExtraBold, color = DbsTextPrimary)
-                            Text("Control Center v1.0", style = MaterialTheme.typography.labelSmall, color = DbsCyanPrimary)
+                            Text("Control Center v1.1", style = MaterialTheme.typography.labelSmall, color = DbsCyanPrimary)
                         }
                     }
                     HorizontalDivider(color = DbsNavyBorder)
@@ -139,11 +139,24 @@ fun DbsTradeRootApp(vm: MainViewModel = viewModel()) {
         ) { innerPadding ->
             Box(modifier = Modifier.padding(innerPadding).fillMaxSize()) {
                 when (currentDest) {
-                    DbsDestination.DASHBOARD -> DashboardScreen(uiState, vm::refreshAll)
+                    DbsDestination.DASHBOARD -> DashboardScreen(uiState, vm::refreshAll, vm::selectChartTimeframe, vm::refreshChart)
                     DbsDestination.TRADING_MODE -> TradingModeScreen(uiState, vm::selectTradingMode)
                     DbsDestination.STRATEGIES -> StrategiesScreen()
-                    DbsDestination.AI_CENTER -> AiCenterScreen(uiState, vm::saveAiCredential)
-                    DbsDestination.TRADING -> TradingControlScreen(uiState, vm::startAutoTrading, vm::stopAutoTrading, vm::triggerEmergencyStop)
+                    DbsDestination.AI_CENTER -> AiCenterScreen(
+                        uiState = uiState,
+                        onSaveCredential = vm::saveAiCredential,
+                        onTestConnection = vm::testAiConnection,
+                        onRefreshModels = vm::refreshAiModels,
+                        onActivateModel = vm::activateAiModel
+                    )
+                    DbsDestination.TRADING -> TradingControlScreen(
+                        uiState = uiState,
+                        onStart = vm::startAutoTrading,
+                        onStop = vm::stopAutoTrading,
+                        onEmergencyStop = vm::triggerEmergencyStop,
+                        onSelectTimeframe = vm::selectChartTimeframe,
+                        onRefreshChart = vm::refreshChart
+                    )
                     DbsDestination.HISTORY -> HistoryScreen(uiState)
                     DbsDestination.RISK -> RiskManagementScreen(vm::saveRiskSettings)
                     DbsDestination.LOT -> LotManagementScreen(vm::saveLotSettings)

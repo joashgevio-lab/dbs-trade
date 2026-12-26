@@ -73,6 +73,22 @@ class DbsTradeRepository(context: Context) {
     suspend fun saveAiCredential(providerSlug: String, label: String, apiKey: String, customUrl: String?) = runCatching {
         api().createAiCredential(AiCredentialCreatePayload(providerSlug, label, apiKey, customUrl))
     }
+    suspend fun testAiConnection(credentialId: String) = runCatching {
+        api().testAiConnection(AiTestConnectionPayload(credentialId))
+    }
+    suspend fun getAiModels(providerSlug: String? = null) = runCatching {
+        api().getAiModels(providerSlug)
+    }
+    suspend fun refreshAiModels(providerSlug: String, credentialId: String? = null) = runCatching {
+        api().refreshAiModels(AiModelsRefreshPayload(providerSlug, credentialId))
+    }
+    suspend fun getAiActiveConfig() = runCatching { api().getAiActiveConfig() }
+    suspend fun updateAiActiveConfig(payload: AiActiveConfigUpdatePayload) = runCatching {
+        api().updateAiActiveConfig(payload)
+    }
+    suspend fun getMarketCandles(symbol: String?, timeframe: String) = runCatching {
+        api().getMarketCandles(symbol = symbol, timeframe = timeframe, limit = 60)
+    }
     suspend fun getAiUsage() = runCatching { api().getAiUsage() }
     suspend fun getAiCost() = runCatching { api().getAiCost() }
 
