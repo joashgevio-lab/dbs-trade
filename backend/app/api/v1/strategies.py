@@ -38,6 +38,16 @@ class StrategyCreateRequest(BaseModel):
     thresholds: dict[str, Any] = Field(default_factory=dict)
 
 
+class StrategyUpdateRequest(BaseModel):
+    name: str | None = Field(default=None, min_length=2, max_length=120)
+    description: str | None = None
+    is_active: bool | None = None
+    modules_config: dict[str, Any] | None = None
+    weights: dict[str, float] | None = None
+    thresholds: dict[str, Any] | None = None
+    notes: str | None = Field(default=None, max_length=500)
+
+
 class ModeProfileUpdateRequest(BaseModel):
     mode: str = Field(pattern="^(SCALPING|INTRADAY|SWING)$")
     account_id: str | None = None
@@ -227,6 +237,91 @@ async def get_strategy_detail(
             }
             for p in profiles
         },
+    }
+
+
+@router.put("/strategies/{strategy_id}")
+async def update_strategy(
+    strategy_id: str,
+    payload: StrategyUpdateRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    res = await db.execute(
+        select(Strategy).where(Strategy.id == strategy_id, Strategy.user_id == current_user.id)
+    )
+    strat = res.scalar_one_or_none()
+    if strat is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Strategy not found")
+
+    if payload.name is not None:
+        strat.name = payload.name.strip()
+    if payload.description is not None:
+        strat.description = payload.description
+    if payload.is_active is not None:
+        strat.is_active = payload.is_active
+
+    latest_ver_res = await db.execute(
+        select(StrategyVersion)
+        .where(StrategyVersion.strategy_id == strat.id)
+        .order_by(StrategyVersion.version_number.desc())
+        .limit(1)
+    )
+    latest_ver = latest_ver_res.scalar_one_or_none()
+    next_ver_num = (latest_ver.version_number + 1) if latest_ver else 1
+
+    modules_cfg = (
+        payload.modules_config
+        if payload.modules_config is not None
+        else (latest_ver.modules_config_json if latest_ver else {"non_repainting": True})
+    )
+    weights_cfg = (
+        payload.weights
+        if payload.weights is not None
+        else (latest_ver.weights_json if latest_ver else default_mode_configs()["INTRADAY"].module_weights)
+    )
+    thresholds_cfg = (
+        payload.thresholds
+        if payload.thresholds is not None
+        else (latest_ver.thresholds_json if latest_ver else {"score_threshold": 70.0, "confluence_threshold": 3})
+    )
+
+    cfg_payload = {"modules": modules_cfg, "weights": weights_cfg, "thresholds": thresholds_cfg}
+    cfg_hash = hashlib.sha256(json.dumps(cfg_payload, sort_keys=True).encode()).hexdigest()
+
+    new_ver = StrategyVersion(
+        strategy_id=strat.id,
+        version_number=next_ver_num,
+        config_hash=cfg_hash,
+        modules_config_json=modules_cfg,
+        weights_json=weights_cfg,
+        thresholds_json=thresholds_cfg,
+        non_repainting_enforced=True,
+        notes=payload.notes,
+    )
+    db.add(new_ver)
+    await db.flush()
+    strat.current_version_id = new_ver.id
+
+    await record_audit(
+        db,
+        event_type="STRATEGY_UPDATED",
+        resource_type="strategy",
+        actor_type="USER",
+        user_id=current_user.id,
+        resource_id=strat.id,
+        details={"version": next_ver_num, "is_active": strat.is_active, "config_hash": cfg_hash},
+    )
+    await db.commit()
+    return {
+        "id": strat.id,
+        "name": strat.name,
+        "description": strat.description,
+        "instrument": strat.instrument,
+        "is_active": strat.is_active,
+        "current_version_id": strat.current_version_id,
+        "version_number": next_ver_num,
+        "config_hash": cfg_hash,
     }
 
 

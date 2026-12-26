@@ -20,7 +20,7 @@ class Settings(BaseSettings):
     )
 
     app_name: str = "DBS TRADE"
-    app_version: str = "1.0.0"
+    app_version: str = "2.0.0"
     env: str = "development"
     debug: bool = False
     api_prefix: str = "/api/v1"
@@ -39,7 +39,11 @@ class Settings(BaseSettings):
         default="dev-only-change-me-fernet-seed-key-dbs-trade"
     )
 
-    allowed_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
+    allowed_origins: str = (
+        "http://localhost:3000,http://127.0.0.1:3000,"
+        "http://localhost:5173,http://127.0.0.1:5173,"
+        "http://localhost:4173,http://127.0.0.1:4173"
+    )
 
     ea_timestamp_tolerance_seconds: int = 30
     ea_heartbeat_stale_seconds: int = 45

@@ -26,3 +26,10 @@ android-app/app/build/
 # MT5 compiled binaries & runtime state
 mt5-ea/*.ex5
 DBS_TRADE_state.dat
+
+# Web App (Vite / React / TypeScript)
+web-app/node_modules/
+web-app/dist/
+web-app/.vite/
+backend/build/
+backend/*.egg-info/

@@ -95,6 +95,98 @@ class EmergencyStopRequest(BaseModel):
     reason: str = Field(default="User triggered emergency stop", max_length=255)
 
 
+def _compute_deal_analytics(
+    deals: list[Deal],
+    reference_balance: float | None = None,
+) -> dict[str, Any]:
+    """Compute real realized performance metrics from MT5 closed deals (never fabricated)."""
+    closed_deals = [d for d in deals if (d.entry_type or "").upper() in ("OUT", "INOUT")]
+    closed_deals.sort(key=lambda d: d.deal_time_utc)
+
+    total_trades = len(closed_deals)
+    if total_trades == 0:
+        return {
+            "total_trades": 0,
+            "winning_trades": 0,
+            "losing_trades": 0,
+            "win_rate_pct": 0.0,
+            "gross_profit": 0.0,
+            "gross_loss": 0.0,
+            "net_profit": 0.0,
+            "profit_factor": 0.0,
+            "max_drawdown_pct": 0.0,
+            "average_win": 0.0,
+            "average_loss": 0.0,
+            "equity_curve": [],
+            "equity_sparkline": [],
+            "daily_breakdown": [],
+        }
+
+    wins: list[float] = []
+    losses: list[float] = []
+    cumulative = 0.0
+    base_equity = reference_balance if (reference_balance is not None and reference_balance > 0) else 0.0
+    # Reconstruct starting equity before the window's net P/L if balance is available
+    total_window_pl = sum((d.profit + d.commission + d.swap + d.fee) for d in closed_deals)
+    start_equity = max(0.0, base_equity - total_window_pl) if base_equity > 0 else 0.0
+    peak_equity = start_equity
+    max_dd_pct = 0.0
+
+    equity_curve: list[dict[str, Any]] = []
+    equity_sparkline: list[float] = []
+    daily_map: dict[str, dict[str, Any]] = {}
+
+    for d in closed_deals:
+        pnl = round(float(d.profit + d.commission + d.swap + d.fee), 2)
+        if pnl > 0:
+            wins.append(pnl)
+        elif pnl < 0:
+            losses.append(pnl)
+
+        cumulative = round(cumulative + pnl, 2)
+        equity_curve.append({"time_utc": d.deal_time_utc.isoformat(), "cumulative_pl": cumulative})
+        equity_sparkline.append(cumulative)
+
+        current_eq = start_equity + cumulative
+        if current_eq > peak_equity:
+            peak_equity = current_eq
+        if peak_equity > 0 and current_eq < peak_equity:
+            dd_pct = ((peak_equity - current_eq) / peak_equity) * 100.0
+            if dd_pct > max_dd_pct:
+                max_dd_pct = dd_pct
+
+        day_key = d.deal_time_utc.date().isoformat()
+        if day_key not in daily_map:
+            daily_map[day_key] = {"date": day_key, "trades": 0, "net_profit": 0.0}
+        daily_map[day_key]["trades"] += 1
+        daily_map[day_key]["net_profit"] = round(daily_map[day_key]["net_profit"] + pnl, 2)
+
+    gross_profit = round(sum(wins), 2)
+    gross_loss = round(abs(sum(losses)), 2)
+    net_profit = round(gross_profit - gross_loss, 2)
+    win_rate_pct = round((len(wins) / total_trades) * 100.0, 2)
+    profit_factor = round(gross_profit / gross_loss, 2) if gross_loss > 0 else (round(gross_profit, 2) if gross_profit > 0 else 0.0)
+    average_win = round(gross_profit / len(wins), 2) if wins else 0.0
+    average_loss = round(-gross_loss / len(losses), 2) if losses else 0.0
+
+    return {
+        "total_trades": total_trades,
+        "winning_trades": len(wins),
+        "losing_trades": len(losses),
+        "win_rate_pct": win_rate_pct,
+        "gross_profit": gross_profit,
+        "gross_loss": gross_loss,
+        "net_profit": net_profit,
+        "profit_factor": profit_factor,
+        "max_drawdown_pct": round(max_dd_pct, 2),
+        "average_win": average_win,
+        "average_loss": average_loss,
+        "equity_curve": equity_curve,
+        "equity_sparkline": equity_sparkline[-30:],
+        "daily_breakdown": [daily_map[k] for k in sorted(daily_map.keys())],
+    }
+
+
 @router.get("/accounts")
 async def list_accounts(
     current_user: User = Depends(get_current_user),
@@ -263,6 +355,19 @@ async def get_dashboard(
 
     risk_res = await db.execute(select(RiskSetting).where(RiskSetting.broker_account_id == acct.id))
     risk_cfg = risk_res.scalar_one_or_none()
+    lot_res = await db.execute(select(LotSetting).where(LotSetting.broker_account_id == acct.id))
+    lot_cfg = lot_res.scalar_one_or_none()
+
+    cutoff_30d = datetime.now(UTC) - timedelta(days=30)
+    deals_30d_res = await db.execute(
+        select(Deal)
+        .where(Deal.broker_account_id == acct.id, Deal.deal_time_utc >= cutoff_30d)
+        .order_by(Deal.deal_time_utc.asc())
+    )
+    perf_30d_full = _compute_deal_analytics(
+        list(deals_30d_res.scalars().all()),
+        reference_balance=snap.balance if snap else None,
+    )
 
     notif_res = await db.execute(
         select(Notification)
@@ -293,8 +398,12 @@ async def get_dashboard(
             "balance": snap.balance if snap else None,
             "equity": snap.equity if snap else None,
             "free_margin": snap.free_margin if snap else None,
+            "used_margin": snap.margin if snap else None,
+            "margin_level": snap.margin_level if snap else None,
             "floating_pl": snap.floating_pl if snap else None,
             "current_spread_points": snap.current_spread_points if snap else None,
+            "current_bid": snap.current_bid if snap else None,
+            "current_ask": snap.current_ask if snap else None,
         },
         "trade_cycle": {
             "state": active_cycle.state if active_cycle else "IDLE",
@@ -337,6 +446,28 @@ async def get_dashboard(
             "configured": bool(risk_cfg and risk_cfg.configured_by_user),
             "single_active_cycle_enforced": True,
             "market_order_disabled": True,
+        },
+        "risk_guard": {
+            "max_daily_loss_pct": risk_cfg.max_daily_loss_pct if risk_cfg else None,
+            "max_drawdown_pct": risk_cfg.max_drawdown_pct if risk_cfg else None,
+            "max_open_positions": 1,
+            "max_spread_points": risk_cfg.max_spread_points if risk_cfg else None,
+            "lot_mode": lot_cfg.lot_mode if lot_cfg else "MANUAL",
+            "configured_lot": lot_cfg.manual_lot_size if lot_cfg else None,
+            "auto_risk_percent": lot_cfg.auto_risk_percent if lot_cfg else None,
+            "trading_session": (
+                "24/5 (Overnight)" if (risk_cfg and risk_cfg.allow_overnight) else "London / NY"
+            ),
+        },
+        "performance_30d": {
+            "total_trades": perf_30d_full["total_trades"],
+            "winning_trades": perf_30d_full["winning_trades"],
+            "losing_trades": perf_30d_full["losing_trades"],
+            "win_rate_pct": perf_30d_full["win_rate_pct"],
+            "net_profit": perf_30d_full["net_profit"],
+            "profit_factor": perf_30d_full["profit_factor"],
+            "max_drawdown_pct": perf_30d_full["max_drawdown_pct"],
+            "equity_sparkline": perf_30d_full["equity_sparkline"],
         },
         "alerts": alerts,
     }
@@ -858,3 +989,46 @@ async def list_trade_cycles(
         }
         for c in res.scalars().all()
     ]
+
+
+@router.get("/reports/analytics")
+async def get_reports_analytics(
+    days: int = Query(default=30, ge=1, le=365),
+    account_id: str | None = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    acct = await get_owned_account(db, user_id=current_user.id, account_id=account_id)
+    cutoff = datetime.now(UTC) - timedelta(days=days)
+    deals_res = await db.execute(
+        select(Deal)
+        .where(Deal.broker_account_id == acct.id, Deal.deal_time_utc >= cutoff)
+        .order_by(Deal.deal_time_utc.asc())
+    )
+    snap_res = await db.execute(
+        select(AccountSnapshot)
+        .where(AccountSnapshot.broker_account_id == acct.id)
+        .order_by(AccountSnapshot.created_at.desc())
+        .limit(1)
+    )
+    snap = snap_res.scalar_one_or_none()
+    analytics = _compute_deal_analytics(
+        list(deals_res.scalars().all()),
+        reference_balance=snap.balance if snap else None,
+    )
+    return {
+        "window_days": days,
+        "total_trades": analytics["total_trades"],
+        "winning_trades": analytics["winning_trades"],
+        "losing_trades": analytics["losing_trades"],
+        "win_rate_pct": analytics["win_rate_pct"],
+        "gross_profit": analytics["gross_profit"],
+        "gross_loss": analytics["gross_loss"],
+        "net_profit": analytics["net_profit"],
+        "profit_factor": analytics["profit_factor"],
+        "max_drawdown_pct": analytics["max_drawdown_pct"],
+        "average_win": analytics["average_win"],
+        "average_loss": analytics["average_loss"],
+        "equity_curve": analytics["equity_curve"],
+        "daily_breakdown": analytics["daily_breakdown"],
+    }

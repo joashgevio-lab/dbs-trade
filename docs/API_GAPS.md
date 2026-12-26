@@ -1,0 +1,11 @@
+# DBS TRADE — API Gaps & Proposed Backward-Compatible Additions
+
+Audit terhadap kontrak API v1.1.0 dibandingkan kebutuhan UI Institutional V2.0 mengidentifikasi gap kecil berikut (semuanya bersifat **additive & backward-compatible**, tidak mematahkan Android app v1.1 maupun MT5 EA):
+
+| # | Gap yang Ditemukan | Dampak di UI V2.0 | Kontrak Tambahan yang Diusulkan |
+|---|---|---|---|
+| 1 | `GET /api/v1/dashboard` belum menyertakan `used_margin`, `margin_level`, `current_bid`, `current_ask`, `risk_guard` detail, dan `performance_30d` | Kartu *Metrik Akun MT5*, *Market Overview*, *Risk Guard*, dan *Performa Trading (30 Hari)* butuh data aktual lengkap dalam 1 panggilan | Tambahkan field opsional (additive) `margin`, `margin_level`, `current_bid`, `current_ask` pada `account_metrics`, objek `risk_guard` (dari `RiskSetting` & `LotSetting`), serta objek `performance_30d` (dihitung dari tabel `deals` 30 hari terakhir — 0 jika belum ada deal). |
+| 2 | Belum ada endpoint agregasi laporan analitik | Halaman **Reports & Analytics** memerlukan breakdown harian/mingguan/bulanan, equity curve dari `deals`, dan distribusi win/loss | Tambah `GET /api/v1/reports/analytics?days=30&account_id=...` yang menghitung metrik riil dari tabel `deals`, `trade_cycles`, dan `ai_usage` (tanpa data palsu!). |
+| 3 | Belum ada ekspor CSV untuk Trade History | Halaman **Trade History** & **Reports** mendukung ekspor CSV | Tambah `GET /api/v1/history/export.csv` (terautentikasi + ownership check) dan dukungan ekspor CSV client-side untuk data tersaring. |
+| 4 | Belum ada endpoint update strategi `PUT /api/v1/strategies/{id}` | Halaman **Strategies** membutuhkan toggle enable/disable dan edit deskripsi/modul yang menghasilkan `strategy_version` baru | Tambah `PUT /api/v1/strategies/{id}` untuk membuat versi strategi baru secara auditable. |
+| 5 | Timeframe `M1`, `M30`, `D1` pada EA | Chart V2.0 menyediakan tombol `M1, M5, M15, M30, H1, H4, D1` | Endpoint `GET /api/v1/market-data/candles` sudah menerima timeframe apa pun secara dinamis; untuk timeframe yang belum disinkronkan EA, UI menampilkan diagnostic panel profesional (*"Historical data unavailable / Waiting for EA"*). Perubahan MQL5 ditahan terpisah agar tidak memodifikasi protokol EA secara diam-diam. |
