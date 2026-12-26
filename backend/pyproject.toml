@@ -35,6 +35,9 @@ dev = [
     "ruff>=0.6.0",
     "mypy>=1.11.0",
 ]
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["app*"]
 
 [tool.ruff]
 line-length = 100
