@@ -13,16 +13,16 @@ android {
         applicationId = "com.dbstrade.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.1.0"
+        versionCode = 3
+        versionName = "2.0.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
             useSupportLibrary = true
         }
         // Configurable backend base URL (no secrets or API keys in APK)
-        buildConfigField("String", "DEFAULT_API_BASE_URL", "\"https://api.dbstrade.local/api/v1/\"")
-        buildConfigField("String", "DEFAULT_WS_URL", "\"wss://api.dbstrade.local/api/v1/ws\"")
+        buildConfigField("String", "DEFAULT_API_BASE_URL", "\"https://dbs-trade-backend-production.up.railway.app/api/v1/\"")
+        buildConfigField("String", "DEFAULT_WS_URL", "\"wss://dbs-trade-backend-production.up.railway.app/api/v1/ws\"")
     }
 
     signingConfigs {

@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { BarChart3, Bell, Check, Download, Printer, Settings as SettingsIcon, Trash2 } from 'lucide-react';
-import { dbsApi, getApiBaseUrl, setApiBaseUrl } from '../api/client';
+import { dbsApi, downloadTextFile, getApiBaseUrl, setApiBaseUrl } from '../api/client';
 import type { NotificationItem, ReportsAnalyticsResponse, UserProfile } from '../types/api';
 
 export const ReportsPage: React.FC<{ onNotify: (m: string, err?: boolean) => void }> = ({
@@ -19,13 +19,8 @@ export const ReportsPage: React.FC<{ onNotify: (m: string, err?: boolean) => voi
       ['Date', 'Trades', 'NetProfitUSD'].join(','),
       ...report.daily_breakdown.map((r) => `${r.date},${r.trades},${r.net_profit}`),
     ];
-    const blob = new Blob([rows.join('\n')], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `dbs-trade-report-${days}d.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
+    downloadTextFile(`dbs-trade-report-${days}d.csv`, 'text/csv', rows.join('\n'));
+    onNotify(`Laporan ${days} hari berhasil diekspor ke CSV.`);
   };
 
   return (

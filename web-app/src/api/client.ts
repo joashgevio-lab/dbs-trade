@@ -25,6 +25,58 @@ const SESSION_ACCESS_KEY = 'dbs_trade_access_token';
 const SESSION_REFRESH_KEY = 'dbs_trade_refresh_token';
 const SERVER_URL_KEY = 'dbs_trade_server_url';
 
+interface NativeAndroidBridge {
+  isNativeAndroid: () => boolean;
+  httpRequest: (
+    reqId: string,
+    url: string,
+    method: string,
+    headersJson: string,
+    body: string
+  ) => void;
+  getAccessToken: () => string | null;
+  getRefreshToken: () => string | null;
+  saveTokens: (access: string, refresh: string) => void;
+  clearTokens: () => void;
+  getApiBaseUrl: () => string | null;
+  setApiBaseUrl: (url: string) => void;
+  saveFile?: (filename: string, mimeType: string, content: string) => boolean;
+}
+
+declare global {
+  interface Window {
+    DbsNativeBridge?: NativeAndroidBridge;
+    __dbsNativeHttpCallback?: (reqId: string, status: number, body: string, errorMsg: string) => void;
+  }
+}
+
+function getNativeBridge(): NativeAndroidBridge | undefined {
+  return typeof window !== 'undefined' ? window.DbsNativeBridge : undefined;
+}
+
+type PendingNativeReq = {
+  resolve: (res: { status: number; body: string }) => void;
+  reject: (err: ApiError) => void;
+  timer: number;
+};
+
+const pendingNativeReqs = new Map<string, PendingNativeReq>();
+let nativeReqSeq = 0;
+
+if (typeof window !== 'undefined') {
+  window.__dbsNativeHttpCallback = (reqId: string, status: number, body: string, errorMsg: string) => {
+    const pending = pendingNativeReqs.get(reqId);
+    if (!pending) return;
+    pendingNativeReqs.delete(reqId);
+    window.clearTimeout(pending.timer);
+    if (errorMsg) {
+      pending.reject(new ApiError(status || 0, errorMsg));
+    } else {
+      pending.resolve({ status, body });
+    }
+  };
+}
+
 export class ApiError extends Error {
   status: number;
   constructor(status: number, message: string) {
@@ -34,7 +86,12 @@ export class ApiError extends Error {
 }
 
 export function getApiBaseUrl(): string {
-  const saved = sessionStorage.getItem(SERVER_URL_KEY) || localStorage.getItem(SERVER_URL_KEY);
+  const bridge = getNativeBridge();
+  const nativeUrl = bridge?.getApiBaseUrl();
+  const normalizedNative =
+    nativeUrl && !nativeUrl.includes('api.dbstrade.local') ? nativeUrl : null;
+  const saved =
+    normalizedNative || sessionStorage.getItem(SERVER_URL_KEY) || localStorage.getItem(SERVER_URL_KEY);
   return (saved || DEFAULT_API_BASE).replace(/\/+$/, '');
 }
 
@@ -42,24 +99,97 @@ export function setApiBaseUrl(url: string): void {
   const clean = url.trim().replace(/\/+$/, '');
   localStorage.setItem(SERVER_URL_KEY, clean);
   sessionStorage.setItem(SERVER_URL_KEY, clean);
+  getNativeBridge()?.setApiBaseUrl(clean);
 }
 
 export function getAccessToken(): string | null {
-  return sessionStorage.getItem(SESSION_ACCESS_KEY);
+  const mem = sessionStorage.getItem(SESSION_ACCESS_KEY);
+  if (mem) return mem;
+  const nativeTok = getNativeBridge()?.getAccessToken() || null;
+  if (nativeTok) sessionStorage.setItem(SESSION_ACCESS_KEY, nativeTok);
+  return nativeTok;
 }
 
 export function getRefreshToken(): string | null {
-  return sessionStorage.getItem(SESSION_REFRESH_KEY);
+  const mem = sessionStorage.getItem(SESSION_REFRESH_KEY);
+  if (mem) return mem;
+  const nativeTok = getNativeBridge()?.getRefreshToken() || null;
+  if (nativeTok) sessionStorage.setItem(SESSION_REFRESH_KEY, nativeTok);
+  return nativeTok;
 }
 
 export function saveTokens(tokens: TokenResponse): void {
   sessionStorage.setItem(SESSION_ACCESS_KEY, tokens.access_token);
   sessionStorage.setItem(SESSION_REFRESH_KEY, tokens.refresh_token);
+  getNativeBridge()?.saveTokens(tokens.access_token, tokens.refresh_token);
 }
 
 export function clearTokens(): void {
   sessionStorage.removeItem(SESSION_ACCESS_KEY);
   sessionStorage.removeItem(SESSION_REFRESH_KEY);
+  getNativeBridge()?.clearTokens();
+}
+
+export function downloadTextFile(filename: string, mimeType: string, content: string): void {
+  const bridge = getNativeBridge();
+  if (bridge?.saveFile) {
+    bridge.saveFile(filename, mimeType, content);
+    return;
+  }
+  const blob = new Blob([content], { type: `${mimeType};charset=utf-8;` });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+async function rawHttpCall(
+  url: string,
+  method: string,
+  headers: Record<string, string>,
+  body: string | undefined,
+  timeoutMs: number
+): Promise<{ status: number; body: string }> {
+  const bridge = getNativeBridge();
+  if (bridge?.isNativeAndroid?.()) {
+    const reqId = `nat_${++nativeReqSeq}_${Date.now()}`;
+    return new Promise((resolve, reject) => {
+      const timer = window.setTimeout(() => {
+        pendingNativeReqs.delete(reqId);
+        reject(new ApiError(408, 'Request timed out contacting DBS TRADE backend'));
+      }, timeoutMs);
+      pendingNativeReqs.set(reqId, { resolve, reject, timer });
+      try {
+        bridge.httpRequest(reqId, url, method, JSON.stringify(headers), body ?? '');
+      } catch (e) {
+        pendingNativeReqs.delete(reqId);
+        window.clearTimeout(timer);
+        reject(new ApiError(0, (e as Error).message || 'Native HTTP bridge error'));
+      }
+    });
+  }
+
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const resp = await fetch(url, {
+      method,
+      headers,
+      body,
+      signal: controller.signal,
+    });
+    const text = await resp.text();
+    return { status: resp.status, body: text };
+  } catch (err) {
+    if ((err as Error).name === 'AbortError') {
+      throw new ApiError(408, 'Request timed out contacting DBS TRADE backend');
+    }
+    throw new ApiError(0, (err as Error).message || 'Network unavailable');
+  } finally {
+    window.clearTimeout(timer);
+  }
 }
 
 let refreshPromise: Promise<boolean> | null = null;
@@ -71,16 +201,18 @@ async function refreshSessionTokens(): Promise<boolean> {
 
   refreshPromise = (async () => {
     try {
-      const resp = await fetch(`${getApiBaseUrl()}/auth/refresh`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ refresh_token: rt }),
-      });
-      if (!resp.ok) {
-        if (resp.status === 401) clearTokens();
+      const res = await rawHttpCall(
+        `${getApiBaseUrl()}/auth/refresh`,
+        'POST',
+        { 'Content-Type': 'application/json' },
+        JSON.stringify({ refresh_token: rt }),
+        12000
+      );
+      if (res.status < 200 || res.status >= 300) {
+        if (res.status === 401) clearTokens();
         return false;
       }
-      const data = (await resp.json()) as TokenResponse;
+      const data = JSON.parse(res.body) as TokenResponse;
       saveTokens(data);
       return true;
     } catch {
@@ -98,10 +230,10 @@ async function request<T>(
   options: RequestInit & { timeoutMs?: number; skipAuth?: boolean } = {}
 ): Promise<T> {
   const { timeoutMs = 15000, skipAuth = false, ...fetchInit } = options;
-  const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  const method = (fetchInit.method || 'GET').toUpperCase();
+  const bodyStr = typeof fetchInit.body === 'string' ? fetchInit.body : undefined;
 
-  const buildHeaders = (): HeadersInit => {
+  const buildHeaders = (): Record<string, string> => {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
       ...(fetchInit.headers as Record<string, string> | undefined),
@@ -113,63 +245,47 @@ async function request<T>(
     return headers;
   };
 
-  try {
-    let resp = await fetch(`${getApiBaseUrl()}${path}`, {
-      ...fetchInit,
-      headers: buildHeaders(),
-      signal: controller.signal,
-    });
+  let res = await rawHttpCall(`${getApiBaseUrl()}${path}`, method, buildHeaders(), bodyStr, timeoutMs);
 
-    if (resp.status === 401 && !skipAuth && !path.startsWith('/auth/')) {
-      const refreshed = await refreshSessionTokens();
-      if (refreshed) {
-        resp = await fetch(`${getApiBaseUrl()}${path}`, {
-          ...fetchInit,
-          headers: buildHeaders(),
-          signal: controller.signal,
-        });
-      }
+  if (res.status === 401 && !skipAuth && !path.startsWith('/auth/')) {
+    const refreshed = await refreshSessionTokens();
+    if (refreshed) {
+      res = await rawHttpCall(`${getApiBaseUrl()}${path}`, method, buildHeaders(), bodyStr, timeoutMs);
     }
-
-    if (!resp.ok) {
-      let msg = `HTTP ${resp.status}`;
-      try {
-        const errBody = await resp.json();
-        msg = errBody?.detail || errBody?.error?.message || msg;
-      } catch {
-        // non-JSON response
-      }
-      throw new ApiError(resp.status, String(msg));
-    }
-
-    return (await resp.json()) as T;
-  } catch (err) {
-    if (err instanceof ApiError) throw err;
-    if ((err as Error).name === 'AbortError') {
-      throw new ApiError(408, 'Request timed out contacting DBS TRADE backend');
-    }
-    throw new ApiError(0, (err as Error).message || 'Network unavailable');
-  } finally {
-    window.clearTimeout(timer);
   }
+
+  if (res.status < 200 || res.status >= 300) {
+    let msg = `HTTP ${res.status}`;
+    try {
+      const errBody = JSON.parse(res.body);
+      msg = errBody?.detail || errBody?.error?.message || msg;
+    } catch {
+      // non-JSON response
+    }
+    throw new ApiError(res.status, String(msg));
+  }
+
+  return JSON.parse(res.body) as T;
 }
 
 export const dbsApi = {
   health: () => request<SystemHealth>('/system/health', { skipAuth: true, timeoutMs: 10000 }),
 
-  login: (email: string, password: string) =>
-    request<TokenResponse>('/auth/login', {
+  login: (email: string, password: string) => {
+    const isAndroid = Boolean(getNativeBridge()?.isNativeAndroid?.());
+    return request<TokenResponse>('/auth/login', {
       method: 'POST',
       skipAuth: true,
       body: JSON.stringify({
         email: email.trim(),
         password,
-        device_identifier: `web-${navigator.userAgent.slice(0, 48)}`,
-        device_name: 'DBS TRADE Web PRO',
-        platform: 'WEB',
+        device_identifier: `${isAndroid ? 'android' : 'web'}-${navigator.userAgent.slice(0, 44)}`,
+        device_name: isAndroid ? 'DBS TRADE Android PRO' : 'DBS TRADE Web PRO',
+        platform: isAndroid ? 'ANDROID' : 'WEB',
         app_version: '2.0.0',
       }),
-    }),
+    });
+  },
 
   register: (email: string, password: string, fullName: string, timezone: string) =>
     request<UserProfile>('/auth/register', {
@@ -274,7 +390,81 @@ export const dbsApi = {
     ),
   mt5Disconnect: () => request<Record<string, unknown>>('/mt5/disconnect', { method: 'POST', body: '{}' }),
 
-  reportsAnalytics: (days = 30) => request<ReportsAnalyticsResponse>(`/reports/analytics?days=${days}`),
+  reportsAnalytics: async (days = 30): Promise<ReportsAnalyticsResponse> => {
+    try {
+      return await request<ReportsAnalyticsResponse>(`/reports/analytics?days=${days}`);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) {
+        // Backward-compatible fallback for v1.1.0 backend: compute real stats strictly from MT5 closed deals
+        const deals = await request<DealRecord[]>('/history');
+        const cutoffMs = Date.now() - days * 86_400_000;
+        const closed = deals
+          .filter(
+            (d) =>
+              (d.entry_type === 'OUT' || d.entry_type === 'INOUT') &&
+              new Date(d.deal_time_utc).getTime() >= cutoffMs
+          )
+          .sort((a, b) => new Date(a.deal_time_utc).getTime() - new Date(b.deal_time_utc).getTime());
+
+        let grossProfit = 0;
+        let grossLoss = 0;
+        let wins = 0;
+        let losses = 0;
+        let cum = 0;
+        let peak = 0;
+        let maxDd = 0;
+        const equityCurve: Array<{ time_utc: string; cumulative_pl: number }> = [];
+        const daily = new Map<string, { date: string; trades: number; net_profit: number }>();
+
+        for (const d of closed) {
+          const pnl = Number((d.profit + d.commission + d.swap).toFixed(2));
+          if (pnl > 0) {
+            wins += 1;
+            grossProfit += pnl;
+          } else if (pnl < 0) {
+            losses += 1;
+            grossLoss += Math.abs(pnl);
+          }
+          cum = Number((cum + pnl).toFixed(2));
+          if (cum > peak) peak = cum;
+          if (peak > 0 && cum < peak) {
+            maxDd = Math.max(maxDd, ((peak - cum) / peak) * 100);
+          }
+          equityCurve.push({ time_utc: d.deal_time_utc, cumulative_pl: cum });
+          const dayKey = d.deal_time_utc.slice(0, 10);
+          const entry = daily.get(dayKey) || { date: dayKey, trades: 0, net_profit: 0 };
+          entry.trades += 1;
+          entry.net_profit = Number((entry.net_profit + pnl).toFixed(2));
+          daily.set(dayKey, entry);
+        }
+
+        const total = closed.length;
+        const net = Number((grossProfit - grossLoss).toFixed(2));
+        return {
+          window_days: days,
+          total_trades: total,
+          winning_trades: wins,
+          losing_trades: losses,
+          win_rate_pct: total > 0 ? Number(((wins / total) * 100).toFixed(2)) : 0,
+          gross_profit: Number(grossProfit.toFixed(2)),
+          gross_loss: Number(grossLoss.toFixed(2)),
+          net_profit: net,
+          profit_factor:
+            grossLoss > 0
+              ? Number((grossProfit / grossLoss).toFixed(2))
+              : grossProfit > 0
+                ? Number(grossProfit.toFixed(2))
+                : 0,
+          max_drawdown_pct: Number(maxDd.toFixed(2)),
+          average_win: wins > 0 ? Number((grossProfit / wins).toFixed(2)) : 0,
+          average_loss: losses > 0 ? Number((-grossLoss / losses).toFixed(2)) : 0,
+          equity_curve: equityCurve,
+          daily_breakdown: Array.from(daily.values()).sort((a, b) => a.date.localeCompare(b.date)),
+        };
+      }
+      throw err;
+    }
+  },
   notifications: () => request<NotificationItem[]>('/notifications'),
   markNotificationRead: (id: string) =>
     request<{ status: string }>(`/notifications/${id}/read`, { method: 'POST' }),

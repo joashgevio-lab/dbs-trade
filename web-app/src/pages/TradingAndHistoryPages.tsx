@@ -9,7 +9,7 @@ import {
   Search,
   ShieldCheck,
 } from 'lucide-react';
-import { dbsApi } from '../api/client';
+import { dbsApi, downloadTextFile } from '../api/client';
 import type { DashboardData, DealRecord, MarketCandlesResponse } from '../types/api';
 import { LightweightXauChart } from '../components/chart/LightweightXauChart';
 
@@ -386,13 +386,12 @@ export const TradeHistoryPage: React.FC<{ onNotify: (m: string, err?: boolean) =
           .join(',')
       ),
     ];
-    const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `dbs-trade-history-${new Date().toISOString().slice(0, 10)}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
+    downloadTextFile(
+      `dbs-trade-history-${new Date().toISOString().slice(0, 10)}.csv`,
+      'text/csv',
+      lines.join('\n')
+    );
+    onNotify('CSV riwayat transaksi berhasil diekspor.');
   };
 
   return (
