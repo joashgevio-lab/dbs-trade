@@ -3,7 +3,7 @@
   "info": {
     "title": "DBS TRADE API",
     "description": "DBS TRADE Automated Trading Control Center Backend \u2014 Strict Risk Engine, BYOK AI Decision Service, Single Active Trade Cycle Lock, and MT5 Expert Advisor Bridge.",
-    "version": "2.0.0"
+    "version": "2.0.1"
   },
   "paths": {
     "/api/v1/auth/register": {
@@ -167,6 +167,35 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/auth/ws-ticket": {
+      "post": {
+        "tags": [
+          "Auth & Users"
+        ],
+        "summary": "Api Issue Ws Ticket",
+        "description": "Issue a short-lived single-use WebSocket ticket so JWTs never appear in URL query strings (DBS-SEC-014).",
+        "operationId": "api_issue_ws_ticket_api_v1_auth_ws_ticket_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Api Issue Ws Ticket Api V1 Auth Ws Ticket Post"
                 }
               }
             }
@@ -3852,7 +3881,7 @@
         "properties": {
           "status": {
             "type": "string",
-            "pattern": "^(EXECUTED|REJECTED|EXPIRED|FAILED)$",
+            "pattern": "^(EXECUTED|REJECTED|EXPIRED|FAILED|DUPLICATE)$",
             "title": "Status"
           },
           "retcode": {
@@ -4566,7 +4595,7 @@
           "confirm_lot_parameters": {
             "type": "boolean",
             "title": "Confirm Lot Parameters",
-            "default": true
+            "default": false
           }
         },
         "type": "object",
@@ -4953,7 +4982,7 @@
           "confirm_risk_parameters": {
             "type": "boolean",
             "title": "Confirm Risk Parameters",
-            "default": true
+            "default": false
           }
         },
         "type": "object",

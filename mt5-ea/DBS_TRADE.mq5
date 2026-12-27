@@ -11,7 +11,7 @@
 //| 6. Preserves broker SL/TP protection when backend disconnects.   |
 //+------------------------------------------------------------------+
 #property copyright "DBS TRADE"
-#property version   "1.00"
+#property version   "2.01"
 #property strict
 
 #include "Include/Config.mqh"
@@ -36,6 +36,42 @@ string FormatIsoUtc(datetime t)
    MqlDateTime dt;
    TimeToStruct(t, dt);
    return StringFormat("%04d-%02d-%02dT%02d:%02d:%02dZ", dt.year, dt.mon, dt.day, dt.hour, dt.min, dt.sec);
+}
+
+// DBS-SEC-009: Escape all dynamic strings before interpolating into JSON payloads
+string JsonEscape(const string s)
+{
+   string out = s;
+   StringReplace(out, "\\", "\\\\");
+   StringReplace(out, "\"", "\\\"");
+   StringReplace(out, "\r", "\\r");
+   StringReplace(out, "\n", "\\n");
+   StringReplace(out, "\t", "\\t");
+   return out;
+}
+
+// DBS-SEC-004: Parse backend ISO-8601 expires_at_utc and translate delta to MT5 broker TimeTradeServer()
+datetime ParseIsoUtcToServerExpiry(const string iso_utc, int fallback_sec = 3600)
+{
+   if(StringLen(iso_utc) >= 19)
+   {
+      MqlDateTime dt;
+      dt.year = (int)StringToInteger(StringSubstr(iso_utc, 0, 4));
+      dt.mon  = (int)StringToInteger(StringSubstr(iso_utc, 5, 2));
+      dt.day  = (int)StringToInteger(StringSubstr(iso_utc, 8, 2));
+      dt.hour = (int)StringToInteger(StringSubstr(iso_utc, 11, 2));
+      dt.min  = (int)StringToInteger(StringSubstr(iso_utc, 14, 2));
+      dt.sec  = (int)StringToInteger(StringSubstr(iso_utc, 17, 2));
+      if(dt.year >= 2024 && dt.mon >= 1 && dt.mon <= 12 && dt.day >= 1 && dt.day <= 31)
+      {
+         datetime exp_gmt = StructToTime(dt);
+         long delta = (long)(exp_gmt - TimeGMT());
+         if(delta < 60) delta = 60;
+         if(delta > 259200) delta = 259200; // cap at 72h
+         return (datetime)(TimeTradeServer() + delta);
+      }
+   }
+   return (datetime)(TimeTradeServer() + fallback_sec);
 }
 
 //+------------------------------------------------------------------+
@@ -156,8 +192,8 @@ void SendHeartbeat()
       "\"balance\":%.2f,\"equity\":%.2f,\"margin\":%.2f,\"free_margin\":%.2f,\"margin_level\":%.2f,"
       "\"floating_pl\":%.2f,\"open_positions_count\":%d,\"pending_orders_count\":%d,"
       "\"current_spread_points\":%I64d,\"current_bid\":%.5f,\"current_ask\":%.5f}",
-      InpVpsHostname,
-      DBS_EA_VERSION,
+      JsonEscape(InpVpsHostname),
+      JsonEscape(DBS_EA_VERSION),
       (int)TerminalInfoInteger(TERMINAL_BUILD),
       ping_ms,
       TerminalInfoInteger(TERMINAL_CONNECTED) ? "true" : "false",
@@ -204,7 +240,8 @@ void PollAndProcessCommands()
    cmd.stop_loss        = JsonGetDouble(obj, "stop_loss");
    cmd.take_profit      = JsonGetDouble(obj, "take_profit");
    cmd.deviation_points = (int)JsonGetDouble(obj, "deviation_points");
-   cmd.expires_at_utc   = TimeGMT() + 3600; // Default safety fallback if ISO parse unavailable
+   string exp_iso       = JsonGetString(obj, "expires_at_utc");
+   cmd.expires_at_utc   = ParseIsoUtcToServerExpiry(exp_iso, 3600);
 
    if(StringLen(cmd.command_id) == 0) return;
 
@@ -217,6 +254,8 @@ void PollAndProcessCommands()
    {
       if(g_executor.ExecutePendingLimit(cmd, g_store, ticket, retcode, msg))
          ack_status = "EXECUTED";
+      else if(msg == "DUPLICATE_COMMAND_BLOCKED_LOCALLY")
+         ack_status = "DUPLICATE";
       else
          ack_status = "REJECTED";
    }
@@ -237,9 +276,9 @@ void PollAndProcessCommands()
 
    string ack_body = StringFormat(
       "{\"status\":\"%s\",\"retcode\":%u,\"message\":\"%s\",\"broker_order_ticket\":%I64u}",
-      ack_status,
+      JsonEscape(ack_status),
       retcode,
-      msg,
+      JsonEscape(msg),
       ticket
    );
    string ack_resp = "";
@@ -251,6 +290,8 @@ void PollAndProcessCommands()
 //+------------------------------------------------------------------+
 int OnInit()
 {
+   // DBS-SEC-018: Seed PRNG for nonce generation
+   MathSrand((uint)GetTickCount64() ^ (uint)TimeLocal());
    Print("[DBS TRADE] Initializing DBS_TRADE.mq5 v", DBS_EA_VERSION);
    g_store.LoadFromDisk();
    g_executor.Init();

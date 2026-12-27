@@ -130,9 +130,10 @@ async def test_full_ea_lifecycle_partial_fill_dedup_and_reconciliation(
     r_spec = await client.post(spec_path, content=spec_body, headers=_signed_headers(ea_id, ea_secret, "POST", spec_path, spec_body))
     assert r_spec.status_code == 200
 
-    # Create an APPROVED cycle & BUY_LIMIT command directly via manager
+    # Create an APPROVED cycle & BUY_LIMIT command directly via manager (with auto_trading enabled)
     acct = await db_session.get(BrokerAccount, account_id)
     assert acct is not None
+    acct.auto_trading_enabled = True
     cycle = await trade_cycle_manager.acquire_lock(
         db_session, broker_account=acct, setup_id="stp_live_ea_01", symbol="XAUUSD", direction="BUY"
     )

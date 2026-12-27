@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.audit.service import record_audit
 from app.auth.schemas import LoginRequest, RegisterRequest, TokenResponse
 from app.core.config import get_settings
+from app.core.rate_limit import rate_limiter
 from app.core.security import (
     create_access_token,
     generate_secure_token,
@@ -120,6 +121,18 @@ async def login_user(
     user_agent: str | None = None,
 ) -> TokenResponse:
     normalized_email = payload.email.strip().lower()
+    # Dual-layer auth protection: per-email rate limit in addition to per-IP (DBS-SEC-019)
+    allowed_email, _ = rate_limiter.allow(
+        f"login_email:{normalized_email}",
+        limit=10,
+        window_seconds=900,
+    )
+    if not allowed_email:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many login attempts for this account. Please wait 15 minutes and retry.",
+        )
+
     result = await db.execute(select(User).where(User.email == normalized_email))
     user = result.scalar_one_or_none()
     if user is None or not verify_password(payload.password, user.password_hash):

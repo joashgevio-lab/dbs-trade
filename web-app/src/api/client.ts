@@ -27,19 +27,11 @@ const SERVER_URL_KEY = 'dbs_trade_server_url';
 
 interface NativeAndroidBridge {
   isNativeAndroid: () => boolean;
-  httpRequest: (
-    reqId: string,
-    url: string,
-    method: string,
-    headersJson: string,
-    body: string
-  ) => void;
-  getAccessToken: () => string | null;
-  getRefreshToken: () => string | null;
-  saveTokens: (access: string, refresh: string) => void;
+  hasSession: () => boolean;
+  apiRequest: (reqId: string, path: string, method: string, body: string) => void;
   clearTokens: () => void;
   getApiBaseUrl: () => string | null;
-  setApiBaseUrl: (url: string) => void;
+  setApiBaseUrl: (url: string) => boolean;
   saveFile?: (filename: string, mimeType: string, content: string) => boolean;
 }
 
@@ -85,6 +77,28 @@ export class ApiError extends Error {
   }
 }
 
+function validateServerUrl(raw: string): string {
+  const clean = raw.trim().replace(/\/+$/, '');
+  let parsed: URL;
+  try {
+    parsed = new URL(clean);
+  } catch {
+    throw new Error('URL backend tidak valid.');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('URL backend tidak boleh mengandung kredensial.');
+  }
+  const isHttps = parsed.protocol === 'https:';
+  const isLocalDev =
+    import.meta.env.DEV &&
+    parsed.protocol === 'http:' &&
+    (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1');
+  if (!isHttps && !isLocalDev) {
+    throw new Error('URL backend wajib menggunakan HTTPS (DBS-SEC-016).');
+  }
+  return clean;
+}
+
 export function getApiBaseUrl(): string {
   const bridge = getNativeBridge();
   const nativeUrl = bridge?.getApiBaseUrl();
@@ -96,32 +110,43 @@ export function getApiBaseUrl(): string {
 }
 
 export function setApiBaseUrl(url: string): void {
-  const clean = url.trim().replace(/\/+$/, '');
+  const clean = validateServerUrl(url);
+  const bridge = getNativeBridge();
+  if (bridge?.isNativeAndroid?.()) {
+    const ok = bridge.setApiBaseUrl(clean);
+    if (!ok) {
+      throw new Error('Host backend tidak termasuk dalam daftar host terpercaya APK.');
+    }
+  }
   localStorage.setItem(SERVER_URL_KEY, clean);
   sessionStorage.setItem(SERVER_URL_KEY, clean);
-  getNativeBridge()?.setApiBaseUrl(clean);
 }
 
 export function getAccessToken(): string | null {
-  const mem = sessionStorage.getItem(SESSION_ACCESS_KEY);
-  if (mem) return mem;
-  const nativeTok = getNativeBridge()?.getAccessToken() || null;
-  if (nativeTok) sessionStorage.setItem(SESSION_ACCESS_KEY, nativeTok);
-  return nativeTok;
+  const bridge = getNativeBridge();
+  if (bridge?.isNativeAndroid?.()) {
+    // DBS-SEC-005: Raw JWT tokens never leave Android Keystore/Kotlin; return sentinel for UI session checks
+    return bridge.hasSession() ? '__NATIVE_MANAGED_SESSION__' : null;
+  }
+  return sessionStorage.getItem(SESSION_ACCESS_KEY);
 }
 
 export function getRefreshToken(): string | null {
-  const mem = sessionStorage.getItem(SESSION_REFRESH_KEY);
-  if (mem) return mem;
-  const nativeTok = getNativeBridge()?.getRefreshToken() || null;
-  if (nativeTok) sessionStorage.setItem(SESSION_REFRESH_KEY, nativeTok);
-  return nativeTok;
+  const bridge = getNativeBridge();
+  if (bridge?.isNativeAndroid?.()) {
+    return null;
+  }
+  return sessionStorage.getItem(SESSION_REFRESH_KEY);
 }
 
 export function saveTokens(tokens: TokenResponse): void {
+  const bridge = getNativeBridge();
+  if (bridge?.isNativeAndroid?.()) {
+    // Handled natively in Kotlin SecureTokenStore during /auth/login and /auth/refresh
+    return;
+  }
   sessionStorage.setItem(SESSION_ACCESS_KEY, tokens.access_token);
   sessionStorage.setItem(SESSION_REFRESH_KEY, tokens.refresh_token);
-  getNativeBridge()?.saveTokens(tokens.access_token, tokens.refresh_token);
 }
 
 export function clearTokens(): void {
@@ -146,7 +171,7 @@ export function downloadTextFile(filename: string, mimeType: string, content: st
 }
 
 async function rawHttpCall(
-  url: string,
+  path: string,
   method: string,
   headers: Record<string, string>,
   body: string | undefined,
@@ -162,7 +187,7 @@ async function rawHttpCall(
       }, timeoutMs);
       pendingNativeReqs.set(reqId, { resolve, reject, timer });
       try {
-        bridge.httpRequest(reqId, url, method, JSON.stringify(headers), body ?? '');
+        bridge.apiRequest(reqId, path, method, body ?? '');
       } catch (e) {
         pendingNativeReqs.delete(reqId);
         window.clearTimeout(timer);
@@ -174,7 +199,7 @@ async function rawHttpCall(
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const resp = await fetch(url, {
+    const resp = await fetch(`${getApiBaseUrl()}${path}`, {
       method,
       headers,
       body,
@@ -195,6 +220,10 @@ async function rawHttpCall(
 let refreshPromise: Promise<boolean> | null = null;
 
 async function refreshSessionTokens(): Promise<boolean> {
+  if (getNativeBridge()?.isNativeAndroid?.()) {
+    // Native bridge performs single-flight refresh automatically in Kotlin
+    return false;
+  }
   if (refreshPromise) return refreshPromise;
   const rt = getRefreshToken();
   if (!rt) return false;
@@ -202,7 +231,7 @@ async function refreshSessionTokens(): Promise<boolean> {
   refreshPromise = (async () => {
     try {
       const res = await rawHttpCall(
-        `${getApiBaseUrl()}/auth/refresh`,
+        '/auth/refresh',
         'POST',
         { 'Content-Type': 'application/json' },
         JSON.stringify({ refresh_token: rt }),
@@ -238,19 +267,19 @@ async function request<T>(
       'Content-Type': 'application/json',
       ...(fetchInit.headers as Record<string, string> | undefined),
     };
-    if (!skipAuth) {
+    if (!skipAuth && !getNativeBridge()?.isNativeAndroid?.()) {
       const token = getAccessToken();
       if (token) headers.Authorization = `Bearer ${token}`;
     }
     return headers;
   };
 
-  let res = await rawHttpCall(`${getApiBaseUrl()}${path}`, method, buildHeaders(), bodyStr, timeoutMs);
+  let res = await rawHttpCall(path, method, buildHeaders(), bodyStr, timeoutMs);
 
-  if (res.status === 401 && !skipAuth && !path.startsWith('/auth/')) {
+  if (res.status === 401 && !skipAuth && !path.startsWith('/auth/') && !getNativeBridge()?.isNativeAndroid?.()) {
     const refreshed = await refreshSessionTokens();
     if (refreshed) {
-      res = await rawHttpCall(`${getApiBaseUrl()}${path}`, method, buildHeaders(), bodyStr, timeoutMs);
+      res = await rawHttpCall(path, method, buildHeaders(), bodyStr, timeoutMs);
     }
   }
 
@@ -298,6 +327,12 @@ export const dbsApi = {
     request<{ status: string }>('/auth/logout', {
       method: 'POST',
       body: JSON.stringify({ refresh_token: getRefreshToken() }),
+    }),
+
+  wsTicket: () =>
+    request<{ ticket: string; expires_in_seconds: number }>('/auth/ws-ticket', {
+      method: 'POST',
+      body: '{}',
     }),
 
   me: () => request<UserProfile>('/users/me'),
@@ -498,37 +533,47 @@ export class DbsWebSocketManager {
     this.intentionallyClosed = false;
     this.cleanupSocket();
 
-    const wsBase = getApiBaseUrl()
-      .replace(/^https:\/\//, 'wss://')
-      .replace(/^http:\/\//, 'ws://');
+    // DBS-SEC-014: Use short-lived single-use WS ticket so JWT never appears in WebSocket URL query strings
+    void dbsApi
+      .wsTicket()
+      .then(({ ticket }) => {
+        if (this.intentionallyClosed) return;
+        const wsBase = getApiBaseUrl()
+          .replace(/^https:\/\//, 'wss://')
+          .replace(/^http:\/\//, 'ws://');
 
-    const socket = new WebSocket(`${wsBase}/ws?token=${encodeURIComponent(token)}`);
-    this.ws = socket;
+        const socket = new WebSocket(`${wsBase}/ws?ticket=${encodeURIComponent(ticket)}`);
+        this.ws = socket;
 
-    socket.onopen = () => {
-      this.retryAttempt = 0;
-      this.onStatus(true);
-    };
+        socket.onopen = () => {
+          this.retryAttempt = 0;
+          this.onStatus(true);
+        };
 
-    socket.onmessage = (msg) => {
-      try {
-        const parsed = JSON.parse(msg.data);
-        if (parsed && typeof parsed.event === 'string') {
-          this.onEvent(parsed);
-        }
-      } catch {
-        // ignore ping/pong text
-      }
-    };
+        socket.onmessage = (msg) => {
+          try {
+            const parsed = JSON.parse(msg.data);
+            if (parsed && typeof parsed.event === 'string') {
+              this.onEvent(parsed);
+            }
+          } catch {
+            // ignore ping/pong text
+          }
+        };
 
-    socket.onclose = () => {
-      this.onStatus(false);
-      if (!this.intentionallyClosed) this.scheduleReconnect();
-    };
+        socket.onclose = () => {
+          this.onStatus(false);
+          if (!this.intentionallyClosed) this.scheduleReconnect();
+        };
 
-    socket.onerror = () => {
-      this.onStatus(false);
-    };
+        socket.onerror = () => {
+          this.onStatus(false);
+        };
+      })
+      .catch(() => {
+        this.onStatus(false);
+        if (!this.intentionallyClosed) this.scheduleReconnect();
+      });
   }
 
   private scheduleReconnect(): void {

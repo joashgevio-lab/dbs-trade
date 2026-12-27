@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.audit.service import create_notification, record_audit
 from app.auth.dependencies import get_current_user, get_owned_account
+from app.core.config import get_settings
 from app.core.security import SecretCipher, generate_secure_token
 from app.database.session import get_db
 from app.decision.pipeline import run_decision_pipeline
@@ -20,6 +21,7 @@ from app.market_data.validator import Candle
 from app.models.entities import (
     AccountSnapshot,
     Deal,
+    EAProcessedEvent,
     LotSetting,
     MarketData,
     MT5Connection,
@@ -39,12 +41,10 @@ from app.trade_cycle.manager import CycleState, trade_cycle_manager
 
 router = APIRouter(tags=["MT5 Bridge & EA"])
 
-# Track processed EA event idempotency keys in memory (and via DB constraints for deals/orders)
-_processed_ea_event_keys: set[str] = set()
-
 
 def clear_processed_event_keys() -> None:
-    _processed_ea_event_keys.clear()
+    """No-op kept for backward-compatible test hooks (dedup is now persistent in PostgreSQL/DB)."""
+    return None
 
 
 class MT5ConnectRequest(BaseModel):
@@ -108,7 +108,7 @@ class EAMarketDataPayload(BaseModel):
 
 
 class EACommandAckPayload(BaseModel):
-    status: str = Field(pattern="^(EXECUTED|REJECTED|EXPIRED|FAILED)$")
+    status: str = Field(pattern="^(EXECUTED|REJECTED|EXPIRED|FAILED|DUPLICATE)$")
     retcode: int
     message: str = ""
     broker_order_ticket: int | None = None
@@ -283,10 +283,43 @@ async def resolve_error_lock(
 
     mt5_res = await db.execute(select(MT5Connection).where(MT5Connection.broker_account_id == acct.id))
     mt5 = mt5_res.scalar_one_or_none()
-    if mt5 is None or mt5.reconciliation_status != "OK":
+    if mt5 is None or mt5.reconciliation_status != "OK" or mt5.last_reconciliation_at is None:
         raise HTTPException(
             status_code=400,
-            detail="Cannot clear ERROR_LOCKED until MT5 reconciliation confirms OK with 0 exposure.",
+            detail="Cannot clear ERROR_LOCKED until fresh MT5 reconciliation confirms OK with 0 exposure.",
+        )
+
+    # DBS-SEC-015: Verify reconciliation freshness & zero active DB exposure before clearing ERROR_LOCKED
+    settings = get_settings()
+    now = datetime.now(UTC)
+    last_rec = (
+        mt5.last_reconciliation_at
+        if mt5.last_reconciliation_at.tzinfo
+        else mt5.last_reconciliation_at.replace(tzinfo=UTC)
+    )
+    locked_at = cycle.locked_at if cycle.locked_at.tzinfo else cycle.locked_at.replace(tzinfo=UTC)
+    if last_rec < locked_at or (now - last_rec).total_seconds() > settings.ea_heartbeat_stale_seconds:
+        raise HTTPException(
+            status_code=400,
+            detail="MT5 reconciliation snapshot is stale or predates ERROR_LOCKED. Await fresh EA reconciliation.",
+        )
+
+    open_pos_res = await db.execute(
+        select(Position.id).where(
+            Position.broker_account_id == acct.id,
+            Position.status.in_(["OPEN", "PARTIAL", "CLOSING"]),
+        )
+    )
+    open_pend_res = await db.execute(
+        select(PendingOrder.id).where(
+            PendingOrder.broker_account_id == acct.id,
+            PendingOrder.status == "PLACED",
+        )
+    )
+    if open_pos_res.first() is not None or open_pend_res.first() is not None:
+        raise HTTPException(
+            status_code=400,
+            detail="Cannot clear ERROR_LOCKED while open positions or active pending orders exist.",
         )
 
     await trade_cycle_manager.transition(
@@ -392,6 +425,7 @@ async def ea_market_data(
         ts = c.candle_time_utc if c.candle_time_utc.tzinfo else c.candle_time_utc.replace(tzinfo=UTC)
         exists = await db.execute(
             select(MarketData.id).where(
+                MarketData.broker_account_id == ctx.account.id,
                 MarketData.symbol == payload.symbol.upper(),
                 MarketData.timeframe == c.timeframe.upper(),
                 MarketData.candle_time_utc == ts,
@@ -435,6 +469,7 @@ async def ea_market_data(
                 q = await db.execute(
                     select(MarketData)
                     .where(
+                        MarketData.broker_account_id == ctx.account.id,
                         MarketData.symbol == ctx.account.active_symbol,
                         MarketData.timeframe == tf_name,
                         MarketData.is_closed.is_(True),
@@ -503,6 +538,7 @@ async def get_live_market_candles(
     c_res = await db.execute(
         select(MarketData)
         .where(
+            MarketData.broker_account_id == acct.id,
             MarketData.symbol == target_symbol,
             MarketData.timeframe == target_tf,
             MarketData.is_closed.is_(True),
@@ -596,6 +632,13 @@ async def ea_poll_commands(
         if exp <= now:
             cmd.status = "EXPIRED"
             continue
+        # DBS-SEC-001: NEVER dispatch PLACE_PENDING_LIMIT if Emergency Stop is active or Auto Trading is OFF!
+        if cmd.action == "PLACE_PENDING_LIMIT" and (
+            ctx.account.emergency_stop_active or not ctx.account.auto_trading_enabled
+        ):
+            cmd.status = "CANCELLED"
+            cmd.ea_message = "Blocked by emergency stop or disabled auto-trading"
+            continue
         # Double-guard: NEVER dispatch a market order!
         if cmd.action == "PLACE_PENDING_LIMIT" and cmd.order_type not in ("BUY_LIMIT", "SELL_LIMIT"):
             cmd.status = "REJECTED"
@@ -643,7 +686,7 @@ async def ea_ack_command(
         raise HTTPException(status_code=404, detail="Trade command not found")
 
     # Idempotent ack: if already finalized, return cleanly
-    if cmd.status in ("EXECUTED", "REJECTED", "EXPIRED"):
+    if cmd.status in ("EXECUTED", "REJECTED", "EXPIRED", "DUPLICATE"):
         return {"status": "deduplicated", "command_status": cmd.status}
 
     now = datetime.now(UTC)
@@ -676,8 +719,39 @@ async def ea_ack_command(
                     status="PLACED",
                 )
             )
+        elif payload.status == "DUPLICATE" or (
+            payload.status == "REJECTED"
+            and ("DUPLICATE" in payload.message.upper() or payload.retcode in (0, 10009, 10008))
+        ):
+            # DBS-SEC-002: Fail-closed! NEVER release lock on duplicate/ambiguous rejection without MT5 reconciliation.
+            await trade_cycle_manager.fail_closed_error_lock(
+                db,
+                broker_account=ctx.account,
+                reason=f"COMMAND_ACK_AMBIGUOUS_OR_DUPLICATE:{payload.status}:{payload.retcode}:{payload.message}",
+                cycle=cycle,
+            )
         elif payload.status in ("REJECTED", "EXPIRED"):
-            if cycle.state == CycleState.APPROVED.value:
+            # Only release if cycle is still APPROVED and DB confirms zero active orders/positions
+            open_pos_res = await db.execute(
+                select(Position.id).where(
+                    Position.broker_account_id == ctx.account.id,
+                    Position.status.in_(["OPEN", "PARTIAL", "CLOSING"]),
+                )
+            )
+            open_pend_res = await db.execute(
+                select(PendingOrder.id).where(
+                    PendingOrder.broker_account_id == ctx.account.id,
+                    PendingOrder.status == "PLACED",
+                )
+            )
+            if open_pos_res.first() is not None or open_pend_res.first() is not None:
+                await trade_cycle_manager.fail_closed_error_lock(
+                    db,
+                    broker_account=ctx.account,
+                    reason=f"COMMAND_REJECTED_WITH_ACTIVE_EXPOSURE:{payload.retcode}",
+                    cycle=cycle,
+                )
+            elif cycle.state == CycleState.APPROVED.value:
                 next_st = CycleState.EXPIRED if payload.status == "EXPIRED" else CycleState.REJECTED
                 await trade_cycle_manager.transition(
                     db,
@@ -691,6 +765,24 @@ async def ea_ack_command(
             await trade_cycle_manager.fail_closed_error_lock(
                 db, broker_account=ctx.account, reason=f"COMMAND_ACK_UNCERTAIN:{payload.message}", cycle=cycle
             )
+    elif cycle is not None and cmd.action in ("CLOSE_POSITION", "CANCEL_PENDING"):
+        # DBS-SEC-010: Never leave a cycle silently stuck in CLOSING if close/cancel failed at MT5!
+        if payload.status in ("FAILED", "REJECTED", "EXPIRED"):
+            await trade_cycle_manager.fail_closed_error_lock(
+                db,
+                broker_account=ctx.account,
+                reason=f"{cmd.action}_FAILED_AT_MT5:{payload.status}:{payload.retcode}:{payload.message}",
+                cycle=cycle,
+            )
+            await create_notification(
+                db,
+                user_id=ctx.account.user_id,
+                broker_account_id=ctx.account.id,
+                category="EMERGENCY_CLOSE_FAILED",
+                severity="CRITICAL",
+                title=f"Perintah {cmd.action} Gagal di MT5",
+                message=f"Retcode={payload.retcode}: {payload.message}. Siklus dikunci ke ERROR_LOCKED — periksa posisi di MT5.",
+            )
 
     await db.commit()
     return {"status": "acknowledged", "command_status": cmd.status, "cycle_state": cycle.state if cycle else None}
@@ -702,10 +794,23 @@ async def ea_ingest_event(
     ctx: EAAuthContext = Depends(verify_ea_request),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    dedup_key = f"{ctx.account.id}:{payload.event_idempotency_key}"
-    if dedup_key in _processed_ea_event_keys:
+    # DBS-SEC-003: Persistent cross-worker event deduplication in PostgreSQL/DB (replaces in-memory set)
+    existing_evt = await db.execute(
+        select(EAProcessedEvent.id).where(
+            EAProcessedEvent.broker_account_id == ctx.account.id,
+            EAProcessedEvent.event_idempotency_key == payload.event_idempotency_key,
+        )
+    )
+    if existing_evt.scalar_one_or_none() is not None:
         return {"status": "deduplicated"}
-    _processed_ea_event_keys.add(dedup_key)
+    db.add(
+        EAProcessedEvent(
+            broker_account_id=ctx.account.id,
+            event_idempotency_key=payload.event_idempotency_key,
+            event_type=payload.event_type,
+        )
+    )
+    await db.flush()
 
     cycle = await trade_cycle_manager.get_active_cycle(db, ctx.account.id)
     now = payload.broker_time_utc or datetime.now(UTC)

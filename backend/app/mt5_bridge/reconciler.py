@@ -211,6 +211,27 @@ async def reconcile_mt5_snapshot(
         }
 
     if cur_state == CycleState.ERROR_LOCKED:
+        # MT5 confirmed 0 pending & 0 open positions -> reconcile stale DB exposure rows while keeping ERROR_LOCKED
+        stale_pos = await db.execute(
+            select(Position).where(
+                Position.broker_account_id == account.id,
+                Position.status.in_(["OPEN", "PARTIAL", "CLOSING"]),
+            )
+        )
+        for p in stale_pos.scalars().all():
+            p.status = "CLOSED"
+            p.closed_at_utc = now
+            p.close_reason = p.close_reason or "RECONCILED_ZERO_EXPOSURE_WHILE_ERROR_LOCKED"
+
+        stale_pend = await db.execute(
+            select(PendingOrder).where(
+                PendingOrder.broker_account_id == account.id,
+                PendingOrder.status == "PLACED",
+            )
+        )
+        for o in stale_pend.scalars().all():
+            o.status = "CANCELLED"
+
         # Keep ERROR_LOCKED until operator explicitly resolves (fail-closed)
         connection.reconciliation_status = "OK"
         connection.last_reconciliation_at = now

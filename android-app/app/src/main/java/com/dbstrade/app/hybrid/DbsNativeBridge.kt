@@ -10,10 +10,13 @@ import android.webkit.JavascriptInterface
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.widget.Toast
+import com.dbstrade.app.BuildConfig
 import com.dbstrade.app.core.security.SecureTokenStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -25,6 +28,7 @@ import java.util.concurrent.TimeUnit
 
 object DbsWebAssetInterceptor {
     const val VIRTUAL_HOST = "appassets.dbs.local"
+    const val ALLOWED_ORIGIN_PREFIX = "https://$VIRTUAL_HOST/"
     const val START_URL = "https://$VIRTUAL_HOST/index.html"
 
     fun intercept(context: Context, uri: Uri): WebResourceResponse? {
@@ -34,7 +38,6 @@ object DbsWebAssetInterceptor {
         val rawPath = (uri.path ?: "").trimStart('/')
         val cleanPath = if (rawPath.isBlank()) "index.html" else rawPath
 
-        // Prevent path traversal
         if (cleanPath.contains("..") || cleanPath.contains("\\")) {
             return WebResourceResponse(
                 "text/plain",
@@ -67,7 +70,6 @@ object DbsWebAssetInterceptor {
                 stream
             )
         } catch (_: Exception) {
-            // SPA fallback only for extension-less routes
             if (!cleanPath.contains(".")) {
                 try {
                     return WebResourceResponse(
@@ -108,9 +110,10 @@ object DbsWebAssetInterceptor {
 }
 
 /**
- * Secure native Android bridge for DBS TRADE V2.0 PRO Hybrid APK.
- * - Executes HTTPS backend calls via OkHttp (avoids WebView CORS blocks while enforcing TLS).
- * - Persists JWT/Refresh tokens in Android Keystore-backed EncryptedSharedPreferences.
+ * Hardened native Android bridge for DBS TRADE V2.0 PRO Hybrid APK (DBS-SEC-005).
+ * - Origin-checked strictly against https://appassets.dbs.local/
+ * - Raw JWT & Refresh tokens NEVER exposed to JavaScript; Authorization headers & rotation happen natively in Kotlin.
+ * - Backend host strictly pinned to verified HTTPS allowlist (no arbitrary open proxy).
  * - Never stores AI provider API keys or MT5 broker credentials on-device.
  */
 class DbsNativeBridge(
@@ -119,39 +122,74 @@ class DbsNativeBridge(
     private val tokenStore: SecureTokenStore,
     private val scope: CoroutineScope
 ) {
+    private val refreshMutex = Mutex()
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(35, TimeUnit.SECONDS)
         .writeTimeout(20, TimeUnit.SECONDS)
+        .followRedirects(false)
+        .followSslRedirects(false)
         .retryOnConnectionFailure(true)
         .build()
+
+    private val allowedProdHosts = setOf(
+        "dbs-trade-backend-production.up.railway.app",
+        "api.dbs-trade.my.id",
+        "dbs-trade.my.id"
+    )
+
+    private fun isAllowedBackendUrl(urlStr: String): Boolean {
+        val parsed = runCatching { Uri.parse(urlStr.trim()) }.getOrNull() ?: return false
+        val scheme = parsed.scheme?.lowercase() ?: return false
+        val host = parsed.host?.lowercase() ?: return false
+        if (!parsed.userInfo.isNullOrEmpty()) return false
+        if (scheme == "https" && host in allowedProdHosts) return true
+        if (BuildConfig.DEBUG && scheme == "http" && host in setOf("localhost", "127.0.0.1", "10.0.2.2")) {
+            return true
+        }
+        return false
+    }
+
+    private fun safeBaseUrl(): String {
+        val current = tokenStore.apiBaseUrl.trim().trimEnd('/')
+        return if (isAllowedBackendUrl(current)) {
+            current
+        } else {
+            BuildConfig.DEFAULT_API_BASE_URL.trimEnd('/')
+        }
+    }
+
+    private fun verifyOriginThen(block: () -> Unit) {
+        webView.post {
+            val currentUrl = webView.url ?: ""
+            if (currentUrl.startsWith(DbsWebAssetInterceptor.ALLOWED_ORIGIN_PREFIX)) {
+                block()
+            }
+        }
+    }
 
     @JavascriptInterface
     fun isNativeAndroid(): Boolean = true
 
     @JavascriptInterface
-    fun getAccessToken(): String? = tokenStore.accessToken
-
-    @JavascriptInterface
-    fun getRefreshToken(): String? = tokenStore.refreshToken
-
-    @JavascriptInterface
-    fun saveTokens(access: String, refresh: String) {
-        tokenStore.accessToken = access
-        tokenStore.refreshToken = refresh
-    }
+    fun hasSession(): Boolean = tokenStore.isLoggedIn()
 
     @JavascriptInterface
     fun clearTokens() {
-        tokenStore.clearSession()
+        verifyOriginThen { tokenStore.clearSession() }
     }
 
     @JavascriptInterface
-    fun getApiBaseUrl(): String = tokenStore.apiBaseUrl
+    fun getApiBaseUrl(): String = safeBaseUrl()
 
     @JavascriptInterface
-    fun setApiBaseUrl(url: String) {
-        tokenStore.apiBaseUrl = url
+    fun setApiBaseUrl(url: String): Boolean {
+        val clean = url.trim().trimEnd('/')
+        if (!isAllowedBackendUrl(clean)) {
+            return false
+        }
+        tokenStore.apiBaseUrl = clean
+        return true
     }
 
     @JavascriptInterface
@@ -186,64 +224,128 @@ class DbsNativeBridge(
     }
 
     @JavascriptInterface
-    fun httpRequest(
-        reqId: String,
-        url: String,
-        method: String,
-        headersJson: String,
-        body: String
-    ) {
-        scope.launch(Dispatchers.IO) {
-            val parsed = runCatching { Uri.parse(url) }.getOrNull()
-            val scheme = parsed?.scheme?.lowercase() ?: ""
-            val host = parsed?.host?.lowercase() ?: ""
-            val allowedHttpLocal = scheme == "http" && (host == "localhost" || host == "127.0.0.1" || host == "10.0.2.2")
-            if (scheme != "https" && !allowedHttpLocal) {
-                deliverResponse(reqId, 0, "", "Only HTTPS backend URLs are permitted (or localhost for local testing).")
-                return@launch
-            }
+    fun apiRequest(reqId: String, path: String, method: String, body: String) {
+        verifyOriginThen {
+            scope.launch(Dispatchers.IO) {
+                val cleanPath = path.trim()
+                if (!cleanPath.startsWith("/") || cleanPath.contains("://") || cleanPath.contains("..")) {
+                    deliverResponse(reqId, 400, "", "Invalid API path")
+                    return@launch
+                }
 
-            try {
+                val base = safeBaseUrl()
+                val fullUrl = "$base$cleanPath"
                 val upperMethod = method.uppercase()
-                val reqBuilder = Request.Builder().url(url)
 
-                val headersObj = runCatching { JSONObject(headersJson) }.getOrNull()
-                if (headersObj != null) {
-                    val keys = headersObj.keys()
-                    while (keys.hasNext()) {
-                        val k = keys.next()
-                        val v = headersObj.optString(k, "")
-                        if (k.isNotBlank() && v.isNotBlank()) {
-                            reqBuilder.header(k, v)
+                // Inject native refresh_token on logout
+                val effectiveBody = if (cleanPath == "/auth/logout") {
+                    JSONObject().apply {
+                        put("refresh_token", tokenStore.refreshToken ?: JSONObject.NULL)
+                    }.toString()
+                } else {
+                    body
+                }
+
+                val skipAuth = cleanPath == "/system/health" || cleanPath == "/auth/login" || cleanPath == "/auth/register"
+                var (code, respText, errMsg) = executeSingleCall(fullUrl, upperMethod, effectiveBody, skipAuth)
+
+                // Single-flight native JWT refresh on 401
+                if (code == 401 && !skipAuth && !cleanPath.startsWith("/auth/")) {
+                    val refreshed = tryNativeRefresh(base)
+                    if (refreshed) {
+                        val retry = executeSingleCall(fullUrl, upperMethod, effectiveBody, skipAuth = false)
+                        code = retry.first
+                        respText = retry.second
+                        errMsg = retry.third
+                    }
+                }
+
+                // Intercept /auth/login tokens natively so raw JWT/Refresh tokens NEVER reach JavaScript!
+                if (cleanPath == "/auth/login" && code in 200..299 && respText.isNotBlank()) {
+                    runCatching {
+                        val obj = JSONObject(respText)
+                        val at = obj.optString("access_token", "")
+                        val rt = obj.optString("refresh_token", "")
+                        if (at.isNotBlank() && rt.isNotBlank()) {
+                            tokenStore.accessToken = at
+                            tokenStore.refreshToken = rt
+                            obj.put("access_token", "__NATIVE_MANAGED__")
+                            obj.put("refresh_token", "__NATIVE_MANAGED__")
+                            respText = obj.toString()
                         }
                     }
+                } else if (cleanPath == "/auth/logout") {
+                    tokenStore.clearSession()
                 }
 
-                when (upperMethod) {
-                    "GET", "HEAD" -> reqBuilder.method(upperMethod, null)
-                    "DELETE" -> {
-                        if (body.isBlank()) {
-                            reqBuilder.delete()
-                        } else {
-                            reqBuilder.delete(body.toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull()))
-                        }
-                    }
-                    else -> {
-                        val payload = if (body.isBlank()) "{}" else body
-                        reqBuilder.method(
-                            upperMethod,
-                            payload.toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull())
-                        )
-                    }
-                }
-
-                httpClient.newCall(reqBuilder.build()).execute().use { resp ->
-                    val respText = resp.body?.string() ?: ""
-                    deliverResponse(reqId, resp.code, respText, "")
-                }
-            } catch (e: Exception) {
-                deliverResponse(reqId, 0, "", e.message ?: "Network error contacting backend")
+                deliverResponse(reqId, code, respText, errMsg)
             }
+        }
+    }
+
+    private suspend fun tryNativeRefresh(base: String): Boolean = refreshMutex.withLock {
+        val rt = tokenStore.refreshToken ?: return false
+        val payload = JSONObject().put("refresh_token", rt).toString()
+        val (code, text, err) = executeSingleCall("$base/auth/refresh", "POST", payload, skipAuth = true)
+        if (err.isNotEmpty() || code !in 200..299) {
+            if (code == 401) tokenStore.clearSession()
+            return false
+        }
+        return runCatching {
+            val obj = JSONObject(text)
+            val at = obj.optString("access_token", "")
+            val nextRt = obj.optString("refresh_token", "")
+            if (at.isNotBlank() && nextRt.isNotBlank()) {
+                tokenStore.accessToken = at
+                tokenStore.refreshToken = nextRt
+                true
+            } else {
+                false
+            }
+        }.getOrDefault(false)
+    }
+
+    private fun executeSingleCall(
+        url: String,
+        upperMethod: String,
+        body: String,
+        skipAuth: Boolean
+    ): Triple<Int, String, String> {
+        return try {
+            val reqBuilder = Request.Builder()
+                .url(url)
+                .header("Content-Type", "application/json")
+
+            if (!skipAuth) {
+                val at = tokenStore.accessToken
+                if (!at.isNullOrBlank()) {
+                    reqBuilder.header("Authorization", "Bearer $at")
+                }
+            }
+
+            when (upperMethod) {
+                "GET", "HEAD" -> reqBuilder.method(upperMethod, null)
+                "DELETE" -> {
+                    if (body.isBlank()) {
+                        reqBuilder.delete()
+                    } else {
+                        reqBuilder.delete(body.toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull()))
+                    }
+                }
+                else -> {
+                    val payload = if (body.isBlank()) "{}" else body
+                    reqBuilder.method(
+                        upperMethod,
+                        payload.toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull())
+                    )
+                }
+            }
+
+            httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                Triple(resp.code, resp.body?.string() ?: "", "")
+            }
+        } catch (e: Exception) {
+            Triple(0, "", e.message ?: "Network error contacting backend")
         }
     }
 

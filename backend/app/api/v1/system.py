@@ -12,9 +12,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.dependencies import get_current_user
 from app.core.config import get_settings
+from app.core.rate_limit import ws_ticket_store
 from app.core.security import decode_access_token
 from app.database.session import get_db
-from app.models.entities import AuditLog, Notification, User
+from app.models.entities import AuditLog, Notification, SessionRecord, User
 from app.monitoring.ws_hub import ws_hub
 
 router = APIRouter(tags=["System & Monitoring"])
@@ -127,18 +128,60 @@ async def mark_notification_read(
 
 
 @router.websocket("/ws")
-async def websocket_endpoint(websocket: WebSocket, token: str = Query(default="")) -> None:
-    auth_header = websocket.headers.get("authorization", "")
-    raw_token = token
-    if not raw_token and auth_header.lower().startswith("bearer "):
-        raw_token = auth_header[7:].strip()
-    if not raw_token:
+async def websocket_endpoint(
+    websocket: WebSocket,
+    ticket: str = Query(default=""),
+    db: AsyncSession = Depends(get_db),
+) -> None:
+    """Authenticated WebSocket stream.
+
+    DBS-SEC-014 hardening:
+    - Rejects raw JWTs in URL query string (?token=...).
+    - Accepts single-use ?ticket=... (from POST /auth/ws-ticket) OR Authorization: Bearer header.
+    - Verifies SessionRecord.revoked_at IS NULL and User.is_active IS True against DB.
+    """
+    user_id: str | None = None
+    session_id: str | None = None
+
+    # Reject legacy raw JWT query parameter to prevent token leakage in proxy/browser logs
+    if websocket.query_params.get("token"):
         await websocket.close(code=4401)
         return
-    try:
-        claims = decode_access_token(raw_token)
-        user_id = claims["sub"]
-    except (jwt.PyJWTError, KeyError):
+
+    if ticket:
+        consumed = ws_ticket_store.consume(ticket.strip())
+        if consumed is None:
+            await websocket.close(code=4401)
+            return
+        user_id, session_id = consumed
+    else:
+        auth_header = websocket.headers.get("authorization", "")
+        if not auth_header.lower().startswith("bearer "):
+            await websocket.close(code=4401)
+            return
+        raw_token = auth_header[7:].strip()
+        try:
+            claims = decode_access_token(raw_token)
+            user_id = claims["sub"]
+            session_id = claims["sid"]
+        except (jwt.PyJWTError, KeyError):
+            await websocket.close(code=4401)
+            return
+
+    if not user_id or not session_id:
+        await websocket.close(code=4401)
+        return
+
+    # Verify session has not been revoked and user is active
+    sess_res = await db.execute(
+        select(SessionRecord).where(
+            SessionRecord.id == session_id,
+            SessionRecord.user_id == user_id,
+        )
+    )
+    sess = sess_res.scalar_one_or_none()
+    user_obj = await db.get(User, user_id)
+    if sess is None or sess.revoked_at is not None or user_obj is None or not user_obj.is_active:
         await websocket.close(code=4401)
         return
 

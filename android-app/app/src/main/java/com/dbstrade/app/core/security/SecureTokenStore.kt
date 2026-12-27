@@ -8,11 +8,18 @@ import com.dbstrade.app.BuildConfig
 
 /**
  * Android Keystore-backed encrypted token & server endpoint store.
+ * DBS-SEC-016: NEVER falls back to plaintext SharedPreferences on disk.
+ * If Keystore initialization fails, falls back strictly to volatile in-memory custody.
  * SECURITY: Never stores AI API keys or MT5 broker passwords in the APK or client storage.
  */
 class SecureTokenStore(context: Context) {
 
-    private val prefs: SharedPreferences = try {
+    @Volatile private var memAccessToken: String? = null
+    @Volatile private var memRefreshToken: String? = null
+    @Volatile private var memApiBaseUrl: String = BuildConfig.DEFAULT_API_BASE_URL
+    @Volatile private var memUserEmail: String? = null
+
+    private val encryptedPrefs: SharedPreferences? = try {
         val masterKey = MasterKey.Builder(context)
             .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
             .build()
@@ -24,36 +31,49 @@ class SecureTokenStore(context: Context) {
             EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
         )
     } catch (_: Exception) {
-        context.getSharedPreferences("dbs_trade_fallback_prefs", Context.MODE_PRIVATE)
+        // Fail safely to volatile memory-only custody (never write tokens to plaintext SharedPreferences)
+        null
     }
 
     var accessToken: String?
-        get() = prefs.getString(KEY_ACCESS_TOKEN, null)
-        set(value) = prefs.edit().putString(KEY_ACCESS_TOKEN, value).apply()
+        get() = encryptedPrefs?.getString(KEY_ACCESS_TOKEN, null) ?: memAccessToken
+        set(value) {
+            memAccessToken = value
+            encryptedPrefs?.edit()?.putString(KEY_ACCESS_TOKEN, value)?.apply()
+        }
 
     var refreshToken: String?
-        get() = prefs.getString(KEY_REFRESH_TOKEN, null)
-        set(value) = prefs.edit().putString(KEY_REFRESH_TOKEN, value).apply()
+        get() = encryptedPrefs?.getString(KEY_REFRESH_TOKEN, null) ?: memRefreshToken
+        set(value) {
+            memRefreshToken = value
+            encryptedPrefs?.edit()?.putString(KEY_REFRESH_TOKEN, value)?.apply()
+        }
 
     var apiBaseUrl: String
-        get() = prefs.getString(KEY_API_BASE_URL, BuildConfig.DEFAULT_API_BASE_URL)
-            ?: BuildConfig.DEFAULT_API_BASE_URL
+        get() = encryptedPrefs?.getString(KEY_API_BASE_URL, BuildConfig.DEFAULT_API_BASE_URL)
+            ?: memApiBaseUrl
         set(value) {
             val normalized = if (value.endsWith("/")) value else "$value/"
-            prefs.edit().putString(KEY_API_BASE_URL, normalized).apply()
+            memApiBaseUrl = normalized
+            encryptedPrefs?.edit()?.putString(KEY_API_BASE_URL, normalized)?.apply()
         }
 
     var userEmail: String?
-        get() = prefs.getString(KEY_USER_EMAIL, null)
-        set(value) = prefs.edit().putString(KEY_USER_EMAIL, value).apply()
+        get() = encryptedPrefs?.getString(KEY_USER_EMAIL, null) ?: memUserEmail
+        set(value) {
+            memUserEmail = value
+            encryptedPrefs?.edit()?.putString(KEY_USER_EMAIL, value)?.apply()
+        }
 
     fun isLoggedIn(): Boolean = !accessToken.isNullOrBlank() && !refreshToken.isNullOrBlank()
 
     fun clearSession() {
-        prefs.edit()
-            .remove(KEY_ACCESS_TOKEN)
-            .remove(KEY_REFRESH_TOKEN)
-            .apply()
+        memAccessToken = null
+        memRefreshToken = null
+        encryptedPrefs?.edit()
+            ?.remove(KEY_ACCESS_TOKEN)
+            ?.remove(KEY_REFRESH_TOKEN)
+            ?.apply()
     }
 
     companion object {

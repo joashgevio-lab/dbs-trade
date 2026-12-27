@@ -47,6 +47,14 @@ public:
       }
 
       string url = InpBackendBaseUrl + endpoint;
+      // DBS-SEC-018: Refuse cleartext HTTP for remote backends (allow http only for localhost testing)
+      bool is_https = (StringFind(url, "https://") == 0);
+      bool is_local_http = (StringFind(url, "http://127.0.0.1") == 0 || StringFind(url, "http://localhost") == 0);
+      if(!is_https && !is_local_http)
+      {
+         Print("[DBS TRADE] Refusing non-HTTPS backend URL: ", url);
+         return -1;
+      }
       string path = ExtractPathFromUrl(url);
       string ts_str = IntegerToString((long)TimeGMT());
       string nonce = GenerateNonce();

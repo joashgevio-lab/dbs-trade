@@ -72,7 +72,7 @@ class RiskSettingsUpdate(BaseModel):
     emergency_close_positions_policy: str = Field(
         default="MANUAL_CONFIRM", pattern="^(MANUAL_CONFIRM|AUTO_ON_EMERGENCY)$"
     )
-    confirm_risk_parameters: bool = True
+    confirm_risk_parameters: bool = False
 
 
 class LotSettingsUpdate(BaseModel):
@@ -81,7 +81,7 @@ class LotSettingsUpdate(BaseModel):
     manual_lot_size: float | None = Field(default=None, gt=0.0, le=100.0)
     auto_lot_basis: str = Field(default="EQUITY", pattern="^(BALANCE|EQUITY)$")
     auto_risk_percent: float | None = Field(default=None, gt=0.0, le=10.0)
-    confirm_lot_parameters: bool = True
+    confirm_lot_parameters: bool = False
 
 
 class TradingToggleRequest(BaseModel):
@@ -756,6 +756,20 @@ async def emergency_stop(
     acct.auto_trading_enabled = False
     acct.emergency_stop_active = True
 
+    # DBS-SEC-001: Immediately cancel all in-flight PLACE_PENDING_LIMIT commands so EA cannot place new orders!
+    inflight_res = await db.execute(
+        select(TradeCommand).where(
+            TradeCommand.broker_account_id == acct.id,
+            TradeCommand.action == "PLACE_PENDING_LIMIT",
+            TradeCommand.status.in_(["CREATED", "DISPATCHED"]),
+        )
+    )
+    cancelled_inflight_ids: list[str] = []
+    for inflight_cmd in inflight_res.scalars().all():
+        inflight_cmd.status = "CANCELLED"
+        inflight_cmd.ea_message = "CANCELLED_BY_EMERGENCY_STOP"
+        cancelled_inflight_ids.append(inflight_cmd.command_id)
+
     active_cycle = await trade_cycle_manager.get_active_cycle(db, acct.id)
     queued_commands: list[str] = []
 
@@ -815,6 +829,7 @@ async def emergency_stop(
             "cancel_pending_orders": payload.cancel_pending_orders,
             "confirm_close_open_positions": payload.confirm_close_open_positions,
             "queued_commands": queued_commands,
+            "cancelled_inflight_commands": cancelled_inflight_ids,
         },
     )
     await db.commit()
@@ -823,6 +838,7 @@ async def emergency_stop(
         "emergency_stop_active": True,
         "auto_trading_enabled": False,
         "queued_commands": queued_commands,
+        "cancelled_inflight_commands": cancelled_inflight_ids,
         "broker_confirmed_closed": False,
         "message": "Semua entry baru dihentikan. Posisi/pending hanya dinyatakan selesai setelah konfirmasi MT5.",
     }

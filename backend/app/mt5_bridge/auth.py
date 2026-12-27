@@ -1,19 +1,21 @@
-"""HMAC-SHA256 + Timestamp + Anti-Replay Nonce authentication for MT5 EA endpoints."""
+"""HMAC-SHA256 + Timestamp + Persistent Anti-Replay Nonce authentication for MT5 EA endpoints."""
 
 from __future__ import annotations
 
 import time
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 
 from fastapi import Depends, HTTPException, Request, status
-from sqlalchemy import select
+from sqlalchemy import delete, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.core.rate_limit import nonce_guard
 from app.core.security import SecretCipher, verify_ea_signature
 from app.database.session import get_db
-from app.models.entities import BrokerAccount, MT5Connection
+from app.models.entities import BrokerAccount, EANonce, MT5Connection
 
 
 @dataclass
@@ -54,12 +56,6 @@ async def verify_ea_request(
             detail="EA request timestamp outside allowed drift window",
         )
 
-    if not nonce_guard.check_and_record(client_id, nonce):
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Replay detected: duplicate X-DBS-Nonce",
-        )
-
     res = await db.execute(
         select(MT5Connection).where(MT5Connection.ea_client_id == client_id)
     )
@@ -90,5 +86,42 @@ async def verify_ea_request(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid EA HMAC signature",
         )
+
+    # DBS-SEC-003: Record anti-replay nonce ONLY AFTER HMAC verification succeeds,
+    # backed by both Redis/memory fast-path and persistent DB unique constraint.
+    if not nonce_guard.check_and_record(client_id, nonce):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Replay detected: duplicate X-DBS-Nonce",
+        )
+
+    now_dt = datetime.now(UTC)
+    await db.execute(delete(EANonce).where(EANonce.expires_at < now_dt))
+    existing_nonce = await db.execute(
+        select(EANonce.id).where(
+            EANonce.ea_client_id == client_id,
+            EANonce.nonce == nonce,
+        )
+    )
+    if existing_nonce.scalar_one_or_none() is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Replay detected: duplicate X-DBS-Nonce",
+        )
+    try:
+        db.add(
+            EANonce(
+                ea_client_id=client_id,
+                nonce=nonce,
+                expires_at=now_dt + timedelta(seconds=max(120, settings.ea_timestamp_tolerance_seconds * 4)),
+            )
+        )
+        await db.flush()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Replay detected: duplicate X-DBS-Nonce",
+        ) from exc
 
     return EAAuthContext(connection=conn, account=account, raw_body=raw_body)

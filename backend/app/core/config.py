@@ -20,7 +20,7 @@ class Settings(BaseSettings):
     )
 
     app_name: str = "DBS TRADE"
-    app_version: str = "2.0.0"
+    app_version: str = "2.0.1"
     env: str = "development"
     debug: bool = False
     api_prefix: str = "/api/v1"
@@ -74,6 +74,20 @@ class Settings(BaseSettings):
             self.database_url = self.database_url.replace("postgres://", "postgresql+psycopg://", 1)
         elif self.database_url.startswith("postgresql://"):
             self.database_url = self.database_url.replace("postgresql://", "postgresql+psycopg://", 1)
+
+        # Fail-closed secret validation in staging/production (DBS-SEC-011)
+        if self.env in {"production", "staging"}:
+            insecure_markers = ("dev-only", "change-me", "insecure", "example", "placeholder")
+            jwt_lower = self.jwt_secret_key.strip().lower()
+            enc_lower = self.secret_encryption_key.strip().lower()
+            if len(self.jwt_secret_key.strip()) < 32 or any(m in jwt_lower for m in insecure_markers):
+                raise ValueError(
+                    "DBS_JWT_SECRET_KEY must be a non-default cryptographically strong secret (>=32 chars) in production/staging"
+                )
+            if len(self.secret_encryption_key.strip()) < 32 or any(m in enc_lower for m in insecure_markers):
+                raise ValueError(
+                    "DBS_SECRET_ENCRYPTION_KEY must be a non-default cryptographically strong secret (>=32 chars) in production/staging"
+                )
         return self
 
     @property

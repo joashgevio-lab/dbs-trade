@@ -17,7 +17,7 @@ input int      InpHttpTimeoutMs        = 5000;                                 /
 input int      InpMaxRetryBackoffSec   = 60;                                   // Max Reconnect Backoff (seconds)
 input string   InpVpsHostname          = "VPS-WIN-MT5-01";                     // VPS Identifier Label
 
-#define DBS_EA_VERSION                 "1.0.0"
+#define DBS_EA_VERSION                 "2.0.1"
 #define DBS_STATE_FILE                 "DBS_TRADE_state.dat"
 
 #endif // __DBS_TRADE_CONFIG_MQH__

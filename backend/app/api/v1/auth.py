@@ -27,6 +27,7 @@ from app.auth.schemas import (
     UserMeResponse,
 )
 from app.auth.service import login_user, logout_session, register_user, rotate_refresh_token
+from app.core.rate_limit import ws_ticket_store
 from app.database.session import get_db
 from app.models.entities import Device, SessionRecord, User
 
@@ -94,6 +95,15 @@ async def api_logout(
         ip_address=ip,
     )
     return {"status": "logged_out"}
+
+
+@router.post("/auth/ws-ticket")
+async def api_issue_ws_ticket(
+    ctx: AuthContext = Depends(get_auth_context),
+) -> dict[str, object]:
+    """Issue a short-lived single-use WebSocket ticket so JWTs never appear in URL query strings (DBS-SEC-014)."""
+    ticket = ws_ticket_store.issue(user_id=ctx.user.id, session_id=ctx.session_id)
+    return {"ticket": ticket, "expires_in_seconds": 30}
 
 
 @router.get("/users/me", response_model=UserMeResponse)

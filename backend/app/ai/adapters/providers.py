@@ -73,7 +73,7 @@ class OpenAICompatibleBaseAdapter(AIProviderAdapter):
             )
         t0 = time.monotonic()
         try:
-            async with httpx.AsyncClient(timeout=timeout_seconds) as client:
+            async with httpx.AsyncClient(timeout=timeout_seconds, follow_redirects=False) as client:
                 resp = await client.get(f"{self.base_url}/models", headers=self._headers())
             latency = int((time.monotonic() - t0) * 1000)
             if resp.status_code == 200:
@@ -113,7 +113,7 @@ class OpenAICompatibleBaseAdapter(AIProviderAdapter):
         if not self.base_url:
             return list(self.documented_fallback_models), "DOCUMENTED_STATIC"
         try:
-            async with httpx.AsyncClient(timeout=timeout_seconds) as client:
+            async with httpx.AsyncClient(timeout=timeout_seconds, follow_redirects=False) as client:
                 resp = await client.get(f"{self.base_url}/models", headers=self._headers())
             if resp.status_code == 200:
                 data = resp.json()
@@ -187,7 +187,7 @@ class OpenAICompatibleBaseAdapter(AIProviderAdapter):
 
         t0 = time.monotonic()
         try:
-            async with httpx.AsyncClient(timeout=timeout_seconds) as client:
+            async with httpx.AsyncClient(timeout=timeout_seconds, follow_redirects=False) as client:
                 resp = await client.post(
                     f"{self.base_url}/chat/completions",
                     headers=self._headers(),
@@ -302,7 +302,7 @@ class GeminiAdapter(AIProviderAdapter):
     async def test_connection(self, timeout_seconds: int = 10) -> ConnectionTestResult:
         t0 = time.monotonic()
         try:
-            async with httpx.AsyncClient(timeout=timeout_seconds) as client:
+            async with httpx.AsyncClient(timeout=timeout_seconds, follow_redirects=False) as client:
                 resp = await client.get(
                     f"{self.base_url}/models",
                     headers={"x-goog-api-key": self.api_key},
@@ -322,7 +322,7 @@ class GeminiAdapter(AIProviderAdapter):
 
     async def fetch_models(self, timeout_seconds: int = 15) -> tuple[list[NormalizedModelInfo], str]:
         try:
-            async with httpx.AsyncClient(timeout=timeout_seconds) as client:
+            async with httpx.AsyncClient(timeout=timeout_seconds, follow_redirects=False) as client:
                 resp = await client.get(
                     f"{self.base_url}/models",
                     headers={"x-goog-api-key": self.api_key},
@@ -375,7 +375,7 @@ class GeminiAdapter(AIProviderAdapter):
             },
         }
         try:
-            async with httpx.AsyncClient(timeout=timeout_seconds) as client:
+            async with httpx.AsyncClient(timeout=timeout_seconds, follow_redirects=False) as client:
                 resp = await client.post(
                     url,
                     headers={"x-goog-api-key": self.api_key, "Content-Type": "application/json"},
@@ -421,7 +421,7 @@ class AnthropicAdapter(AIProviderAdapter):
     async def test_connection(self, timeout_seconds: int = 10) -> ConnectionTestResult:
         t0 = time.monotonic()
         try:
-            async with httpx.AsyncClient(timeout=timeout_seconds) as client:
+            async with httpx.AsyncClient(timeout=timeout_seconds, follow_redirects=False) as client:
                 resp = await client.get(f"{self.base_url}/models", headers=self._headers())
             latency = int((time.monotonic() - t0) * 1000)
             if resp.status_code == 200:
@@ -438,7 +438,7 @@ class AnthropicAdapter(AIProviderAdapter):
 
     async def fetch_models(self, timeout_seconds: int = 15) -> tuple[list[NormalizedModelInfo], str]:
         try:
-            async with httpx.AsyncClient(timeout=timeout_seconds) as client:
+            async with httpx.AsyncClient(timeout=timeout_seconds, follow_redirects=False) as client:
                 resp = await client.get(f"{self.base_url}/models", headers=self._headers())
             if resp.status_code == 200:
                 raw = resp.json().get("data", [])
@@ -478,7 +478,7 @@ class AnthropicAdapter(AIProviderAdapter):
             "messages": [{"role": "user", "content": user_payload_json}],
         }
         try:
-            async with httpx.AsyncClient(timeout=timeout_seconds) as client:
+            async with httpx.AsyncClient(timeout=timeout_seconds, follow_redirects=False) as client:
                 resp = await client.post(
                     f"{self.base_url}/messages",
                     headers=self._headers(),
