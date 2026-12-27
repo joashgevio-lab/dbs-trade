@@ -291,6 +291,17 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                       <span>Entry: {dashboard.active_pending_order.entry}</span>
                       <span>SL: {dashboard.active_pending_order.sl} • TP: {dashboard.active_pending_order.tp}</span>
                     </div>
+                    {dashboard.active_pending_order.thesis_status && (
+                      <div className="flex justify-between text-[11px] text-[#19C7C8]">
+                        <span>Thesis: {dashboard.active_pending_order.thesis_status}</span>
+                        <span>
+                          Mod: {dashboard.active_pending_order.modification_count ?? 0}
+                          {dashboard.active_pending_order.last_ai_action
+                            ? ` • ${dashboard.active_pending_order.last_ai_action}`
+                            : ''}
+                        </span>
+                      </div>
+                    )}
                   </>
                 ) : null}
               </div>
@@ -426,7 +437,13 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
             <div className="flex justify-between">
               <span className="text-[#8998AC]">Status Analisis</span>
               <span className={aiCost?.hard_stop_triggered ? 'text-[#EA5B62] font-bold' : 'text-[#16C784]'}>
-                {aiCost?.hard_stop_triggered ? 'Budget Hard-Stop' : dashboard.ai.model ? 'Siap (Konfirmasi)' : 'WAIT / No Trade'}
+                {aiCost?.hard_stop_triggered
+                  ? 'Budget Hard-Stop'
+                  : dashboard.full_ai_mode?.enabled
+                    ? `FULL AI (${dashboard.full_ai_mode.latest_decision || 'SIAP'})`
+                    : dashboard.ai.model
+                      ? 'Siap (Konfirmasi)'
+                      : 'WAIT / No Trade'}
               </span>
             </div>
           </div>

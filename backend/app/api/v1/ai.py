@@ -20,21 +20,34 @@ from app.ai.schemas import (
     AIProviderOut,
     AITestConnectionRequest,
     AITestConnectionResponse,
+    FullAIModeConfigUpdate,
 )
 from app.audit.service import record_audit
-from app.auth.dependencies import get_current_user
+from app.auth.dependencies import get_current_user, get_owned_account
 from app.core.security import SecretCipher, mask_secret
 from app.core.url_safety import validate_custom_ai_base_url
 from app.database.session import get_db
+from app.decision.pipeline import run_full_ai_decision_pipeline, run_pending_order_reanalysis
+from app.market_data.validator import Candle
 from app.models.entities import (
+    AccountSnapshot,
     AIActiveConfig,
+    AIAnalysis,
     AICredential,
     AIModel,
     AIModelCatalogSnapshot,
     AIProvider,
     AIUsage,
+    LotSetting,
+    MarketData,
+    MT5Connection,
+    PendingOrder,
+    PendingOrderEvaluation,
+    RiskSetting,
     User,
 )
+from app.strategies.modes import default_mode_configs
+from app.trade_cycle.manager import CycleState, trade_cycle_manager
 
 router = APIRouter(prefix="/ai", tags=["AI Center"])
 
@@ -520,3 +533,421 @@ async def get_ai_cost(
         "hard_stop_triggered": bool(cfg and cfg.hard_stop_on_budget and month_cost >= budget),
         "cost_is_estimated": True,
     }
+
+
+# ---------------------------------------------------------------------------
+# DBS TRADE v2.0.2 — FULL AI ANALYSIS MODE & PENDING ORDER RE-ANALYSIS APIs
+# ---------------------------------------------------------------------------
+async def _load_account_tf_candles(
+    db: AsyncSession,
+    *,
+    account_id: str,
+    symbol: str,
+    timeframe: str,
+    limit: int = 80,
+) -> list[Candle]:
+    res = await db.execute(
+        select(MarketData)
+        .where(
+            MarketData.broker_account_id == account_id,
+            MarketData.symbol == symbol,
+            MarketData.timeframe == timeframe,
+            MarketData.is_closed.is_(True),
+        )
+        .order_by(MarketData.candle_time_utc.desc())
+        .limit(limit)
+    )
+    rows = list(reversed(res.scalars().all()))
+    return [
+        Candle(
+            time_utc=r.candle_time_utc if r.candle_time_utc.tzinfo else r.candle_time_utc.replace(tzinfo=UTC),
+            open=r.open,
+            high=r.high,
+            low=r.low,
+            close=r.close,
+            tick_volume=int(r.tick_volume),
+            spread_points=float(r.spread_points or 0.0),
+            is_closed=True,
+        )
+        for r in rows
+    ]
+
+
+def _format_analysis_details(raw: dict[str, Any] | None) -> dict[str, Any]:
+    details = dict(raw or {})
+    if "multi_timeframe" in details and "mtf_alignment" not in details:
+        details["mtf_alignment"] = details["multi_timeframe"]
+    return details
+
+
+@router.get("/full-mode/status")
+async def get_full_ai_mode_status(
+    account_id: str | None = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    acct = await get_owned_account(db, user_id=current_user.id, account_id=account_id)
+    mt5_res = await db.execute(select(MT5Connection).where(MT5Connection.broker_account_id == acct.id))
+    mt5 = mt5_res.scalar_one_or_none()
+    risk_res = await db.execute(select(RiskSetting).where(RiskSetting.broker_account_id == acct.id))
+    risk_cfg = risk_res.scalar_one_or_none()
+    active_cycle = await trade_cycle_manager.get_active_cycle(db, acct.id)
+
+    pend_res = await db.execute(
+        select(PendingOrder)
+        .where(PendingOrder.broker_account_id == acct.id, PendingOrder.status == "PLACED")
+        .order_by(PendingOrder.created_at.desc())
+        .limit(1)
+    )
+    active_pending = pend_res.scalar_one_or_none()
+
+    latest_analysis_res = await db.execute(
+        select(AIAnalysis)
+        .where(
+            AIAnalysis.broker_account_id == acct.id,
+            AIAnalysis.analysis_mode == "FULL_AI_ANALYSIS",
+        )
+        .order_by(AIAnalysis.created_at.desc())
+        .limit(1)
+    )
+    latest_ai = latest_analysis_res.scalar_one_or_none()
+
+    latest_eval_res = await db.execute(
+        select(PendingOrderEvaluation)
+        .where(PendingOrderEvaluation.broker_account_id == acct.id)
+        .order_by(PendingOrderEvaluation.created_at.desc())
+        .limit(1)
+    )
+    latest_eval = latest_eval_res.scalar_one_or_none()
+
+    return {
+        "account_id": acct.id,
+        "environment": acct.environment,
+        "symbol": acct.active_symbol,
+        "config": {
+            "full_ai_mode_enabled": acct.full_ai_mode_enabled,
+            "market_execution_enabled": acct.market_execution_enabled,
+            "live_market_execution_confirmed": acct.live_market_execution_confirmed_at is not None,
+            "live_market_execution_confirmed_at": (
+                acct.live_market_execution_confirmed_at.isoformat()
+                if acct.live_market_execution_confirmed_at
+                else None
+            ),
+            "max_pending_modifications": acct.max_pending_modifications,
+            "pending_reanalysis_cooldown_sec": acct.pending_reanalysis_cooldown_sec,
+            "max_market_slippage_points": acct.max_market_slippage_points,
+        },
+        "safety_status": {
+            "risk_engine_active": bool(risk_cfg and risk_cfg.configured_by_user),
+            "single_active_cycle_lock": active_cycle.state if active_cycle else "IDLE",
+            "is_cycle_locked": active_cycle is not None,
+            "mt5_ea_status": mt5.connection_status if mt5 else "DISCONNECTED",
+            "reconciliation_status": mt5.reconciliation_status if mt5 else "UNKNOWN",
+            "emergency_stop_active": acct.emergency_stop_active,
+            "auto_trading_enabled": acct.auto_trading_enabled,
+            "market_execution_allowed_now": bool(
+                acct.full_ai_mode_enabled
+                and acct.market_execution_enabled
+                and (acct.environment.upper() != "LIVE" or acct.live_market_execution_confirmed_at is not None)
+            ),
+        },
+        "latest_analysis": (
+            {
+                "id": latest_ai.id,
+                "correlation_id": latest_ai.correlation_id,
+                "symbol": latest_ai.symbol or acct.active_symbol,
+                "timeframe": latest_ai.timeframe or "M5",
+                "decision": latest_ai.decision,
+                "market_bias": latest_ai.market_bias,
+                "market_condition": latest_ai.market_condition,
+                "entry_type": latest_ai.entry_type,
+                "confidence": latest_ai.confidence_score,
+                "entry_price": (latest_ai.entry_assessment_json or {}).get("entry_price"),
+                "stop_loss": (latest_ai.stop_loss_json or {}).get("price"),
+                "take_profit": (latest_ai.take_profit_json or {}).get("price"),
+                "risk_reward": latest_ai.risk_reward,
+                "risk_status": latest_ai.risk_status,
+                "reason": latest_ai.reasoning_summary,
+                "valid_until": latest_ai.valid_until.isoformat() if latest_ai.valid_until else None,
+                "analysis": _format_analysis_details(latest_ai.analysis_details_json),
+                "provider_slug": latest_ai.provider_slug,
+                "model_id": latest_ai.model_id,
+                "latency_ms": latest_ai.latency_ms,
+                "created_at": latest_ai.created_at.isoformat(),
+            }
+            if latest_ai
+            else None
+        ),
+        "active_pending_order": (
+            {
+                "id": active_pending.id,
+                "broker_ticket": active_pending.broker_ticket,
+                "symbol": active_pending.symbol,
+                "order_type": active_pending.order_type,
+                "volume": active_pending.volume,
+                "entry_price": active_pending.price_open,
+                "stop_loss": active_pending.sl,
+                "take_profit": active_pending.tp,
+                "expiration_utc": (
+                    active_pending.expiration_utc.isoformat() if active_pending.expiration_utc else None
+                ),
+                "modification_count": active_pending.modification_count,
+                "max_modifications": acct.max_pending_modifications,
+                "thesis_status": active_pending.thesis_status,
+                "last_ai_action": active_pending.last_ai_action,
+                "last_reanalyzed_at": (
+                    active_pending.last_reanalyzed_at.isoformat() if active_pending.last_reanalyzed_at else None
+                ),
+            }
+            if active_pending
+            else None
+        ),
+        "latest_pending_evaluation": (
+            {
+                "id": latest_eval.id,
+                "correlation_id": latest_eval.correlation_id,
+                "broker_ticket": latest_eval.broker_ticket,
+                "trigger_reason": latest_eval.trigger_reason,
+                "ai_action": latest_eval.ai_action,
+                "thesis_status": latest_eval.thesis_status,
+                "confidence": latest_eval.confidence,
+                "previous_entry": latest_eval.previous_entry,
+                "proposed_entry": latest_eval.proposed_entry,
+                "proposed_sl": latest_eval.proposed_sl,
+                "proposed_tp": latest_eval.proposed_tp,
+                "reason": latest_eval.reason,
+                "invalidation_reason": latest_eval.invalidation_reason,
+                "risk_approved": latest_eval.risk_approved,
+                "execution_status": latest_eval.execution_status,
+                "created_at": latest_eval.created_at.isoformat(),
+            }
+            if latest_eval
+            else None
+        ),
+    }
+
+
+@router.put("/full-mode/config")
+async def update_full_ai_mode_config(
+    payload: FullAIModeConfigUpdate,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    acct = await get_owned_account(db, user_id=current_user.id, account_id=payload.account_id)
+
+    if payload.market_execution_enabled and acct.environment.upper() == "LIVE":
+        if (
+            not payload.confirm_live_market_execution
+            or payload.confirmation_phrase.strip().upper() != "ENABLE LIVE MARKET EXECUTION"
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    "Market execution pada akun LIVE wajib konfirmasi eksplisit dan frasa "
+                    "'ENABLE LIVE MARKET EXECUTION'."
+                ),
+            )
+        acct.live_market_execution_confirmed_at = datetime.now(UTC)
+    elif not payload.market_execution_enabled:
+        acct.live_market_execution_confirmed_at = None
+
+    acct.full_ai_mode_enabled = payload.full_ai_mode_enabled
+    acct.market_execution_enabled = payload.market_execution_enabled
+    acct.max_pending_modifications = payload.max_pending_modifications
+    acct.pending_reanalysis_cooldown_sec = payload.pending_reanalysis_cooldown_sec
+    acct.max_market_slippage_points = payload.max_market_slippage_points
+
+    await record_audit(
+        db,
+        event_type="FULL_AI_MODE_CONFIG_UPDATED",
+        resource_type="broker_account",
+        actor_type="USER",
+        user_id=current_user.id,
+        broker_account_id=acct.id,
+        resource_id=acct.id,
+        severity="WARNING" if payload.market_execution_enabled else "INFO",
+        details={
+            "full_ai_mode_enabled": acct.full_ai_mode_enabled,
+            "market_execution_enabled": acct.market_execution_enabled,
+            "live_market_confirmed": acct.live_market_execution_confirmed_at is not None,
+            "max_pending_modifications": acct.max_pending_modifications,
+            "pending_reanalysis_cooldown_sec": acct.pending_reanalysis_cooldown_sec,
+            "max_market_slippage_points": acct.max_market_slippage_points,
+        },
+    )
+    await db.commit()
+    return {
+        "account_id": acct.id,
+        "full_ai_mode_enabled": acct.full_ai_mode_enabled,
+        "market_execution_enabled": acct.market_execution_enabled,
+        "live_market_execution_confirmed": acct.live_market_execution_confirmed_at is not None,
+        "max_pending_modifications": acct.max_pending_modifications,
+        "pending_reanalysis_cooldown_sec": acct.pending_reanalysis_cooldown_sec,
+        "max_market_slippage_points": acct.max_market_slippage_points,
+    }
+
+
+@router.post("/full-mode/analyze")
+async def trigger_full_ai_analysis(
+    account_id: str | None = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    acct = await get_owned_account(db, user_id=current_user.id, account_id=account_id)
+    mt5_res = await db.execute(select(MT5Connection).where(MT5Connection.broker_account_id == acct.id))
+    mt5 = mt5_res.scalar_one_or_none()
+    snap_res = await db.execute(
+        select(AccountSnapshot)
+        .where(AccountSnapshot.broker_account_id == acct.id)
+        .order_by(AccountSnapshot.created_at.desc())
+        .limit(1)
+    )
+    risk_res = await db.execute(select(RiskSetting).where(RiskSetting.broker_account_id == acct.id))
+    lot_res = await db.execute(select(LotSetting).where(LotSetting.broker_account_id == acct.id))
+    mode_cfg = default_mode_configs().get(acct.active_mode, default_mode_configs()["INTRADAY"])
+
+    candles_by_tf = {
+        "H1": await _load_account_tf_candles(db, account_id=acct.id, symbol=acct.active_symbol, timeframe="H1"),
+        "M30": await _load_account_tf_candles(db, account_id=acct.id, symbol=acct.active_symbol, timeframe="M30"),
+        "M15": await _load_account_tf_candles(db, account_id=acct.id, symbol=acct.active_symbol, timeframe="M15"),
+        "M5": await _load_account_tf_candles(db, account_id=acct.id, symbol=acct.active_symbol, timeframe="M5"),
+        "M1": await _load_account_tf_candles(db, account_id=acct.id, symbol=acct.active_symbol, timeframe="M1", limit=60),
+    }
+
+    active_cycle = await trade_cycle_manager.get_active_cycle(db, acct.id)
+    if active_cycle is not None and active_cycle.state == CycleState.ORDER_PENDING.value:
+        re_out = await run_pending_order_reanalysis(
+            db,
+            account=acct,
+            mt5_conn=mt5,
+            latest_snapshot=snap_res.scalar_one_or_none(),
+            risk_setting=risk_res.scalar_one_or_none(),
+            lot_setting=lot_res.scalar_one_or_none(),
+            mode_config=mode_cfg,
+            candles_by_tf=candles_by_tf,
+            trigger_reason="MANUAL_USER_REANALYSIS",
+            force=True,
+        )
+        await db.commit()
+        return {
+            "mode": "PENDING_REANALYSIS",
+            "status": re_out.status,
+            "correlation_id": re_out.correlation_id,
+            "ai_called": re_out.ai_called,
+            "action": re_out.reanalysis.action.value if re_out.reanalysis else None,
+            "thesis_status": re_out.reanalysis.thesis_status if re_out.reanalysis else None,
+            "confidence": re_out.reanalysis.confidence if re_out.reanalysis else None,
+            "command_id": re_out.command.command_id if re_out.command else None,
+            "reason": re_out.reason,
+        }
+
+    out = await run_full_ai_decision_pipeline(
+        db,
+        account=acct,
+        mt5_conn=mt5,
+        latest_snapshot=snap_res.scalar_one_or_none(),
+        risk_setting=risk_res.scalar_one_or_none(),
+        lot_setting=lot_res.scalar_one_or_none(),
+        mode_config=mode_cfg,
+        candles_by_tf=candles_by_tf,
+        trigger_reason="MANUAL_USER_ANALYSIS",
+    )
+    await db.commit()
+    return {
+        "mode": "FULL_AI_ANALYSIS",
+        "status": out.status,
+        "correlation_id": out.correlation_id,
+        "ai_called": out.ai_called,
+        "decision": out.decision.decision.value if out.decision else None,
+        "market_bias": out.decision.market_bias.value if out.decision else None,
+        "confidence": out.decision.confidence if out.decision else None,
+        "command_id": out.command.command_id if out.command else None,
+        "reason": out.reason,
+    }
+
+
+@router.get("/full-mode/history")
+async def list_full_ai_history(
+    account_id: str | None = Query(default=None),
+    limit: int = Query(default=30, ge=1, le=100),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
+    acct = await get_owned_account(db, user_id=current_user.id, account_id=account_id)
+    res = await db.execute(
+        select(AIAnalysis)
+        .where(
+            AIAnalysis.broker_account_id == acct.id,
+            AIAnalysis.analysis_mode == "FULL_AI_ANALYSIS",
+        )
+        .order_by(AIAnalysis.created_at.desc())
+        .limit(limit)
+    )
+    return [
+        {
+            "id": row.id,
+            "correlation_id": row.correlation_id,
+            "symbol": row.symbol or acct.active_symbol,
+            "timeframe": row.timeframe or "M5",
+            "decision": row.decision,
+            "market_bias": row.market_bias,
+            "market_condition": row.market_condition,
+            "entry_type": row.entry_type,
+            "confidence": row.confidence_score,
+            "entry_price": (row.entry_assessment_json or {}).get("entry_price"),
+            "stop_loss": (row.stop_loss_json or {}).get("price"),
+            "take_profit": (row.take_profit_json or {}).get("price"),
+            "risk_reward": row.risk_reward,
+            "risk_status": row.risk_status,
+            "reason": row.reasoning_summary,
+            "analysis": _format_analysis_details(row.analysis_details_json),
+            "provider_slug": row.provider_slug,
+            "model_id": row.model_id,
+            "latency_ms": row.latency_ms,
+            "created_at": row.created_at.isoformat(),
+        }
+        for row in res.scalars().all()
+    ]
+
+
+@router.get("/full-mode/pending-evaluations")
+async def list_pending_evaluations(
+    account_id: str | None = Query(default=None),
+    limit: int = Query(default=30, ge=1, le=100),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
+    acct = await get_owned_account(db, user_id=current_user.id, account_id=account_id)
+    res = await db.execute(
+        select(PendingOrderEvaluation)
+        .where(PendingOrderEvaluation.broker_account_id == acct.id)
+        .order_by(PendingOrderEvaluation.created_at.desc())
+        .limit(limit)
+    )
+    return [
+        {
+            "id": ev.id,
+            "correlation_id": ev.correlation_id,
+            "broker_ticket": ev.broker_ticket,
+            "symbol": ev.symbol,
+            "trigger_reason": ev.trigger_reason,
+            "ai_action": ev.ai_action,
+            "thesis_status": ev.thesis_status,
+            "confidence": ev.confidence,
+            "previous_entry": ev.previous_entry,
+            "previous_sl": ev.previous_sl,
+            "previous_tp": ev.previous_tp,
+            "proposed_entry": ev.proposed_entry,
+            "proposed_sl": ev.proposed_sl,
+            "proposed_tp": ev.proposed_tp,
+            "reason": ev.reason,
+            "invalidation_reason": ev.invalidation_reason,
+            "risk_approved": ev.risk_approved,
+            "risk_rejection_reasons": ev.risk_rejection_reasons_json or [],
+            "execution_status": ev.execution_status,
+            "ai_provider_slug": ev.ai_provider_slug,
+            "ai_model_id": ev.ai_model_id,
+            "created_at": ev.created_at.isoformat(),
+        }
+        for ev in res.scalars().all()
+    ]

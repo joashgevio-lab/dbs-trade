@@ -40,8 +40,21 @@ TERMINAL_STATES = {
 ALLOWED_TRANSITIONS: dict[CycleState, set[CycleState]] = {
     CycleState.CANDIDATE_DETECTED: {CycleState.AI_PENDING, CycleState.REJECTED, CycleState.EXPIRED, CycleState.ERROR_LOCKED},
     CycleState.AI_PENDING: {CycleState.APPROVED, CycleState.REJECTED, CycleState.EXPIRED, CycleState.ERROR_LOCKED},
-    CycleState.APPROVED: {CycleState.ORDER_PENDING, CycleState.REJECTED, CycleState.EXPIRED, CycleState.ERROR_LOCKED},
-    CycleState.ORDER_PENDING: {CycleState.POSITION_ACTIVE, CycleState.CANCELLED, CycleState.EXPIRED, CycleState.ERROR_LOCKED},
+    CycleState.APPROVED: {
+        CycleState.ORDER_PENDING,
+        CycleState.POSITION_ACTIVE,
+        CycleState.CANCELLED,
+        CycleState.REJECTED,
+        CycleState.EXPIRED,
+        CycleState.ERROR_LOCKED,
+    },
+    CycleState.ORDER_PENDING: {
+        CycleState.POSITION_ACTIVE,
+        CycleState.APPROVED,
+        CycleState.CANCELLED,
+        CycleState.EXPIRED,
+        CycleState.ERROR_LOCKED,
+    },
     CycleState.POSITION_ACTIVE: {CycleState.CLOSING, CycleState.CLOSED, CycleState.ERROR_LOCKED},
     CycleState.CLOSING: {CycleState.CLOSED, CycleState.POSITION_ACTIVE, CycleState.ERROR_LOCKED},
     CycleState.ERROR_LOCKED: {CycleState.ORDER_PENDING, CycleState.POSITION_ACTIVE, CycleState.CLOSED, CycleState.CANCELLED},
@@ -188,12 +201,17 @@ class SingleActiveTradeCycleManager:
         take_profit: float,
         expiry_minutes: int,
         deviation_points: int = 20,
+        idempotency_suffix: str | None = None,
     ) -> TradeCommand:
-        """Create at most ONE pending limit command (BUY_LIMIT or SELL_LIMIT) per trade cycle."""
+        """Create at most ONE pending limit command (BUY_LIMIT or SELL_LIMIT) per trade cycle (or per verified replacement)."""
         if order_type not in ("BUY_LIMIT", "SELL_LIMIT"):
             raise ValueError(f"Market orders are permanently disabled. Forbidden order_type: {order_type}")
 
-        idem_key = f"place_limit:{cycle.id}:{cycle.setup_id}"
+        idem_key = (
+            f"place_limit:{cycle.id}:{cycle.setup_id}:{idempotency_suffix}"
+            if idempotency_suffix
+            else f"place_limit:{cycle.id}:{cycle.setup_id}"
+        )
         existing_res = await db.execute(
             select(TradeCommand).where(TradeCommand.idempotency_key == idem_key)
         )
@@ -218,6 +236,132 @@ class SingleActiveTradeCycleManager:
             deviation_points=deviation_points,
             comment=f"DBS:{cycle.setup_id[:16]}",
             expires_at=datetime.now(UTC) + timedelta(minutes=expiry_minutes),
+            status="CREATED",
+        )
+        db.add(cmd)
+        cycle.active_command_id = cmd_id
+        await db.flush()
+        return cmd
+
+    async def create_idempotent_market_command(
+        self,
+        db: AsyncSession,
+        *,
+        cycle: TradeCycle,
+        order_type: str,
+        volume: float,
+        entry_price: float,
+        stop_loss: float,
+        take_profit: float,
+        deviation_points: int = 25,
+        expiry_minutes: int = 2,
+        idempotency_suffix: str | None = None,
+    ) -> TradeCommand:
+        """Create an idempotent opt-in market execution command (BUY_NOW / SELL_NOW) for FULL AI ANALYSIS MODE."""
+        if order_type not in ("BUY_NOW", "SELL_NOW"):
+            raise ValueError(f"Market command requires BUY_NOW or SELL_NOW, got: {order_type}")
+
+        idem_key = (
+            f"place_market:{cycle.id}:{cycle.setup_id}:{idempotency_suffix}"
+            if idempotency_suffix
+            else f"place_market:{cycle.id}:{cycle.setup_id}"
+        )
+        existing_res = await db.execute(
+            select(TradeCommand).where(TradeCommand.idempotency_key == idem_key)
+        )
+        existing = existing_res.scalar_one_or_none()
+        if existing is not None:
+            return existing
+
+        cmd_id = f"cmd_{uuid.uuid4().hex[:16]}"
+        cmd = TradeCommand(
+            command_id=cmd_id,
+            idempotency_key=idem_key,
+            trade_cycle_id=cycle.id,
+            broker_account_id=cycle.broker_account_id,
+            setup_id=cycle.setup_id,
+            action="PLACE_MARKET_ORDER",
+            symbol=cycle.symbol,
+            order_type=order_type,
+            volume=volume,
+            entry_price=entry_price,
+            stop_loss=stop_loss,
+            take_profit=take_profit,
+            deviation_points=deviation_points,
+            comment=f"DBS:MKT:{cycle.setup_id[:12]}",
+            expires_at=datetime.now(UTC) + timedelta(minutes=expiry_minutes),
+            status="CREATED",
+        )
+        db.add(cmd)
+        cycle.active_command_id = cmd_id
+        await db.flush()
+        return cmd
+
+    async def create_idempotent_modify_pending_command(
+        self,
+        db: AsyncSession,
+        *,
+        cycle: TradeCycle,
+        order_type: str,
+        volume: float,
+        entry_price: float,
+        stop_loss: float,
+        take_profit: float,
+        modification_seq: int,
+        expiry_minutes: int = 60,
+    ) -> TradeCommand:
+        """Create an idempotent MODIFY_PENDING command for an untouched pending order."""
+        idem_key = f"modify_pending:{cycle.id}:seq_{modification_seq}"
+        existing_res = await db.execute(
+            select(TradeCommand).where(TradeCommand.idempotency_key == idem_key)
+        )
+        existing = existing_res.scalar_one_or_none()
+        if existing is not None:
+            return existing
+
+        cmd_id = f"cmd_{uuid.uuid4().hex[:16]}"
+        cmd = TradeCommand(
+            command_id=cmd_id,
+            idempotency_key=idem_key,
+            trade_cycle_id=cycle.id,
+            broker_account_id=cycle.broker_account_id,
+            setup_id=cycle.setup_id,
+            action="MODIFY_PENDING",
+            symbol=cycle.symbol,
+            order_type=order_type,
+            volume=volume,
+            entry_price=entry_price,
+            stop_loss=stop_loss,
+            take_profit=take_profit,
+            comment=f"DBS:MOD:{modification_seq}",
+            expires_at=datetime.now(UTC) + timedelta(minutes=expiry_minutes),
+            status="CREATED",
+        )
+        db.add(cmd)
+        cycle.active_command_id = cmd_id
+        await db.flush()
+        return cmd
+
+    async def create_idempotent_cancel_pending_command(
+        self,
+        db: AsyncSession,
+        *,
+        cycle: TradeCycle,
+        reason_tag: str = "AI_INVALIDATED",
+    ) -> TradeCommand:
+        """Create an idempotent CANCEL_PENDING command for an active pending order."""
+        idem_key = f"cancel_pending:{cycle.id}:{reason_tag}:{uuid.uuid4().hex[:8]}"
+        cmd_id = f"cmd_{uuid.uuid4().hex[:16]}"
+        cmd = TradeCommand(
+            command_id=cmd_id,
+            idempotency_key=idem_key,
+            trade_cycle_id=cycle.id,
+            broker_account_id=cycle.broker_account_id,
+            setup_id=cycle.setup_id,
+            action="CANCEL_PENDING",
+            symbol=cycle.symbol,
+            comment=f"DBS:CXL:{reason_tag[:12]}",
+            expires_at=datetime.now(UTC) + timedelta(minutes=10),
             status="CREATED",
         )
         db.add(cmd)

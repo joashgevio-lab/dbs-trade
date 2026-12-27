@@ -69,6 +69,12 @@ class RiskInputContext:
     auto_lot_basis: str
     auto_risk_percent: float | None
 
+    # v2.0.2 opt-in Market Execution & Pending Modification safety gates (all default OFF/False)
+    allow_market_execution: bool = False
+    live_market_execution_confirmed: bool = False
+    max_market_slippage_points: float | None = None
+    is_pending_modification: bool = False
+
     now_utc: datetime | None = None
 
 
@@ -129,18 +135,33 @@ class RiskEngine:
         else:
             passed.append("LOT_SETTINGS_CONFIRMED")
 
-        # 4. Pending Limit Order ONLY (Market orders permanently forbidden)
-        if ctx.order_type not in ("BUY_LIMIT", "SELL_LIMIT"):
-            rejected.append(f"FORBIDDEN_ORDER_TYPE:{ctx.order_type}")
-        elif ctx.direction == "BUY" and ctx.order_type != "BUY_LIMIT":
-            rejected.append("ORDER_TYPE_DIRECTION_MISMATCH")
-        elif ctx.direction == "SELL" and ctx.order_type != "SELL_LIMIT":
-            rejected.append("ORDER_TYPE_DIRECTION_MISMATCH")
+        # 4. Order Type Validation: Pending Limit by default; Market Execution (BUY_NOW/SELL_NOW) ONLY when explicitly opted-in
+        is_market_order = ctx.order_type in ("BUY_NOW", "SELL_NOW")
+        if ctx.order_type in ("BUY_LIMIT", "SELL_LIMIT"):
+            if (ctx.direction == "BUY" and ctx.order_type != "BUY_LIMIT") or (
+                ctx.direction == "SELL" and ctx.order_type != "SELL_LIMIT"
+            ):
+                rejected.append("ORDER_TYPE_DIRECTION_MISMATCH")
+            else:
+                passed.append("PENDING_LIMIT_ORDER_ONLY")
+        elif is_market_order:
+            if not ctx.allow_market_execution:
+                rejected.append(f"MARKET_EXECUTION_DISABLED:{ctx.order_type}")
+            elif ctx.environment.upper() == "LIVE" and not ctx.live_market_execution_confirmed:
+                rejected.append("LIVE_MARKET_EXECUTION_NOT_EXPLICITLY_CONFIRMED")
+            elif (ctx.direction == "BUY" and ctx.order_type != "BUY_NOW") or (
+                ctx.direction == "SELL" and ctx.order_type != "SELL_NOW"
+            ):
+                rejected.append("ORDER_TYPE_DIRECTION_MISMATCH")
+            else:
+                passed.append("OPT_IN_MARKET_EXECUTION_AUTHORIZED")
         else:
-            passed.append("PENDING_LIMIT_ORDER_ONLY")
+            rejected.append(f"FORBIDDEN_ORDER_TYPE:{ctx.order_type}")
 
-        # 5. Single active cycle exposure cap (fixed max 1 pending, max 1 open, never simultaneous)
-        if ctx.open_positions_count > 0 or ctx.pending_orders_count > 0:
+        # 5. Single active cycle exposure cap (allow pending_orders_count==1 ONLY when modifying the existing pending order)
+        if ctx.open_positions_count > 0 or (
+            ctx.pending_orders_count > (1 if ctx.is_pending_modification else 0)
+        ):
             rejected.append(
                 f"EXISTING_BROKER_EXPOSURE (open={ctx.open_positions_count}, pending={ctx.pending_orders_count})"
             )
@@ -187,6 +208,20 @@ class RiskEngine:
                 rejected.append(
                     f"SELL_LIMIT_PRICE_NOT_ABOVE_BID (entry={ctx.entry_price}, bid={ctx.current_bid})"
                 )
+
+        # Market execution requires live verified broker Bid/Ask & slippage tolerance check
+        if sl_valid and is_market_order:
+            if ctx.current_bid is None or ctx.current_ask is None or ctx.current_bid <= 0 or ctx.current_ask <= 0:
+                rejected.append("MARKET_EXECUTION_MISSING_LIVE_QUOTE")
+            elif ctx.max_market_slippage_points is not None and ctx.broker_spec and ctx.broker_spec.point > 0:
+                ref_price = ctx.current_ask if ctx.order_type == "BUY_NOW" else ctx.current_bid
+                slippage_pts = abs(ctx.entry_price - ref_price) / ctx.broker_spec.point
+                if slippage_pts > ctx.max_market_slippage_points:
+                    rejected.append(
+                        f"MARKET_SLIPPAGE_EXCEEDS_MAX ({slippage_pts:.1f} > {ctx.max_market_slippage_points:.1f} pts)"
+                    )
+                else:
+                    passed.append("MARKET_SLIPPAGE_WITHIN_LIMIT")
 
         if sl_valid and ctx.broker_spec and ctx.broker_spec.stops_level_points > 0:
             min_stop_dist = ctx.broker_spec.stops_level_points * ctx.broker_spec.point

@@ -193,3 +193,182 @@ class AIActiveConfigOut(BaseModel):
     hard_stop_on_budget: bool
     cache_ttl_seconds: int
     metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+# ---------------------------------------------------------------------------
+# v2.0.2 FULL AI ANALYSIS MODE & PENDING ORDER RE-ANALYSIS SCHEMAS
+# ---------------------------------------------------------------------------
+class FullAIDecisionEnum(StrEnum):
+    BUY_LIMIT = "BUY_LIMIT"
+    SELL_LIMIT = "SELL_LIMIT"
+    BUY_NOW = "BUY_NOW"
+    SELL_NOW = "SELL_NOW"
+    WAIT = "WAIT"
+    NO_TRADE = "NO_TRADE"
+
+
+class MarketBiasEnum(StrEnum):
+    BULLISH = "BULLISH"
+    BEARISH = "BEARISH"
+    NEUTRAL = "NEUTRAL"
+    SIDEWAYS = "SIDEWAYS"
+
+
+class MarketConditionEnum(StrEnum):
+    TRENDING = "TRENDING"
+    RANGING = "RANGING"
+    VOLATILE = "VOLATILE"
+    COMPRESSED = "COMPRESSED"
+    EXPANSION = "EXPANSION"
+    UNCLEAR = "UNCLEAR"
+
+
+class EntryTypeEnum(StrEnum):
+    LIMIT = "LIMIT"
+    MARKET = "MARKET"
+    NONE = "NONE"
+
+
+class PendingActionEnum(StrEnum):
+    KEEP_PENDING = "KEEP_PENDING"
+    MODIFY_PENDING = "MODIFY_PENDING"
+    CANCEL_PENDING = "CANCEL_PENDING"
+    REPLACE_PENDING = "REPLACE_PENDING"
+    EXECUTE_MARKET = "EXECUTE_MARKET"
+    WAIT = "WAIT"
+    NO_TRADE = "NO_TRADE"
+
+
+class FullAIAnalysisBreakdown(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    market_structure: str = Field(default="", max_length=400)
+    liquidity: str = Field(default="", max_length=400)
+    smc: str = Field(default="", max_length=400)
+    ict: str = Field(default="", max_length=400)
+    cisd: str = Field(default="", max_length=400)
+    multi_timeframe: str = Field(default="", max_length=400)
+    volatility: str = Field(default="", max_length=400)
+    invalidation: str = Field(default="", max_length=400)
+
+
+class FullAIDecisionResponse(BaseModel):
+    """Strict validated output schema for DBS TRADE v2.0.2 FULL AI ANALYSIS MODE.
+
+    `extra='forbid'` prevents AI from injecting lot/volume or bypassing Risk Engine.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    mode: str = Field(default="FULL_AI_ANALYSIS", pattern="^FULL_AI_ANALYSIS$")
+    symbol: str = Field(min_length=3, max_length=32)
+    decision: FullAIDecisionEnum
+    confidence: float = Field(ge=0.0, le=100.0)
+    market_bias: MarketBiasEnum
+    market_condition: MarketConditionEnum
+    timeframe: str = Field(pattern="^(M1|M5|M15|M30|H1|H4|D1)$")
+    entry_type: EntryTypeEnum
+    entry_price: float | None = Field(default=None, gt=0)
+    stop_loss: float | None = Field(default=None, gt=0)
+    take_profit: float | None = Field(default=None, gt=0)
+    risk_reward: float | None = Field(default=None, ge=0.0, le=50.0)
+    analysis: FullAIAnalysisBreakdown = Field(default_factory=FullAIAnalysisBreakdown)
+    reason: str = Field(default="", max_length=1000)
+    risk_status: str = Field(default="PENDING_VALIDATION", max_length=32)
+    timestamp: str = Field(default="", max_length=64)
+    valid_until: str = Field(default="", max_length=64)
+
+    @model_validator(mode="after")
+    def validate_full_ai_consistency(self) -> FullAIDecisionResponse:
+        actionable = {
+            FullAIDecisionEnum.BUY_LIMIT,
+            FullAIDecisionEnum.SELL_LIMIT,
+            FullAIDecisionEnum.BUY_NOW,
+            FullAIDecisionEnum.SELL_NOW,
+        }
+        if self.decision in actionable:
+            is_limit = self.decision in (FullAIDecisionEnum.BUY_LIMIT, FullAIDecisionEnum.SELL_LIMIT)
+            expected_type = EntryTypeEnum.LIMIT if is_limit else EntryTypeEnum.MARKET
+            if self.entry_type != expected_type:
+                raise ValueError(f"{self.decision.value} requires entry_type={expected_type.value}")
+            if self.entry_price is None or self.stop_loss is None or self.take_profit is None:
+                raise ValueError(f"{self.decision.value} requires non-null positive entry_price, stop_loss, take_profit")
+
+            is_buy = self.decision in (FullAIDecisionEnum.BUY_LIMIT, FullAIDecisionEnum.BUY_NOW)
+            if is_buy and not (self.stop_loss < self.entry_price < self.take_profit):
+                raise ValueError(f"{self.decision.value} requires stop_loss < entry_price < take_profit")
+            if not is_buy and not (self.take_profit < self.entry_price < self.stop_loss):
+                raise ValueError(f"{self.decision.value} requires take_profit < entry_price < stop_loss")
+
+            computed_rr = abs(self.take_profit - self.entry_price) / abs(self.entry_price - self.stop_loss)
+            if self.risk_reward is None or self.risk_reward == 0:
+                self.risk_reward = round(computed_rr, 3)
+            elif abs(self.risk_reward - computed_rr) > max(0.35, computed_rr * 0.25):
+                raise ValueError("Reported risk_reward is inconsistent with entry/SL/TP prices")
+        else:
+            self.entry_type = EntryTypeEnum.NONE
+        return self
+
+
+class PendingReanalysisResponse(BaseModel):
+    """Strict validated output schema for Pending Order Auto Re-Analysis (v2.0.2)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    action: PendingActionEnum
+    thesis_status: str = Field(pattern="^(VALID|WEAKENED|INVALIDATED)$")
+    confidence: float = Field(ge=0.0, le=100.0)
+    market_bias: MarketBiasEnum
+    market_condition: MarketConditionEnum
+    proposed_order_type: str = Field(
+        default="NONE", pattern="^(BUY_LIMIT|SELL_LIMIT|BUY_NOW|SELL_NOW|NONE)$"
+    )
+    proposed_entry_price: float | None = Field(default=None, gt=0)
+    proposed_stop_loss: float | None = Field(default=None, gt=0)
+    proposed_take_profit: float | None = Field(default=None, gt=0)
+    proposed_risk_reward: float | None = Field(default=None, ge=0.0, le=50.0)
+    analysis: FullAIAnalysisBreakdown = Field(default_factory=FullAIAnalysisBreakdown)
+    reason: str = Field(default="", max_length=1000)
+    invalidation_reason: str = Field(default="", max_length=400)
+
+    @model_validator(mode="after")
+    def validate_pending_action(self) -> PendingReanalysisResponse:
+        if self.action in (
+            PendingActionEnum.MODIFY_PENDING,
+            PendingActionEnum.REPLACE_PENDING,
+            PendingActionEnum.EXECUTE_MARKET,
+        ):
+            if (
+                self.proposed_entry_price is None
+                or self.proposed_stop_loss is None
+                or self.proposed_take_profit is None
+            ):
+                raise ValueError(f"{self.action.value} requires proposed_entry_price, proposed_stop_loss, proposed_take_profit")
+            if self.action == PendingActionEnum.EXECUTE_MARKET and self.proposed_order_type not in ("BUY_NOW", "SELL_NOW"):
+                raise ValueError("EXECUTE_MARKET requires proposed_order_type BUY_NOW or SELL_NOW")
+            if self.action in (PendingActionEnum.MODIFY_PENDING, PendingActionEnum.REPLACE_PENDING) and self.proposed_order_type not in ("BUY_LIMIT", "SELL_LIMIT"):
+                raise ValueError(f"{self.action.value} requires proposed_order_type BUY_LIMIT or SELL_LIMIT")
+            is_buy = self.proposed_order_type in ("BUY_LIMIT", "BUY_NOW")
+            if is_buy and not (self.proposed_stop_loss < self.proposed_entry_price < self.proposed_take_profit):
+                raise ValueError("BUY action requires stop_loss < entry_price < take_profit")
+            if not is_buy and not (self.proposed_take_profit < self.proposed_entry_price < self.proposed_stop_loss):
+                raise ValueError("SELL action requires take_profit < entry_price < stop_loss")
+            computed_rr = abs(self.proposed_take_profit - self.proposed_entry_price) / abs(
+                self.proposed_entry_price - self.proposed_stop_loss
+            )
+            if self.proposed_risk_reward is None or self.proposed_risk_reward == 0:
+                self.proposed_risk_reward = round(computed_rr, 3)
+            elif abs(self.proposed_risk_reward - computed_rr) > max(0.35, computed_rr * 0.25):
+                raise ValueError("proposed_risk_reward inconsistent with proposed prices")
+        return self
+
+
+class FullAIModeConfigUpdate(BaseModel):
+    account_id: str | None = None
+    full_ai_mode_enabled: bool = False
+    market_execution_enabled: bool = False
+    confirm_live_market_execution: bool = False
+    confirmation_phrase: str = ""
+    max_pending_modifications: int = Field(default=3, ge=1, le=10)
+    pending_reanalysis_cooldown_sec: int = Field(default=120, ge=30, le=3600)
+    max_market_slippage_points: float = Field(default=25.0, gt=0.0, le=200.0)

@@ -121,6 +121,13 @@ class BrokerAccount(Base, TimestampMixin):
     live_trading_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     live_risk_confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     emergency_stop_active: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    # v2.0.2 FULL AI ANALYSIS MODE & opt-in market execution safety controls (all OFF by default)
+    full_ai_mode_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    market_execution_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    live_market_execution_confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    max_pending_modifications: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
+    pending_reanalysis_cooldown_sec: Mapped[int] = mapped_column(Integer, default=120, nullable=False)
+    max_market_slippage_points: Mapped[float] = mapped_column(Float, default=25.0, nullable=False)
     symbol_specs_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
 
     user: Mapped[User] = relationship(back_populates="broker_accounts")
@@ -505,7 +512,58 @@ class AIAnalysis(Base):
     raw_validated_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     cache_hit: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     latency_ms: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    # v2.0.2 FULL AI ANALYSIS MODE additive fields
+    broker_account_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
+    analysis_mode: Mapped[str] = mapped_column(String(24), default="SCANNER_CONFIRM", nullable=False)
+    correlation_id: Mapped[str | None] = mapped_column(String(64), index=True, nullable=True)
+    symbol: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    market_bias: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    market_condition: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    timeframe: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    entry_type: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    risk_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    analysis_details_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    valid_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class PendingOrderEvaluation(Base):
+    """Auditable history of every Pending Order Auto Re-Analysis cycle (v2.0.2)."""
+
+    __tablename__ = "pending_order_evaluations"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    correlation_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    broker_account_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("broker_accounts.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    trade_cycle_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("trade_cycles.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    pending_order_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("pending_orders.id", ondelete="SET NULL"), nullable=True
+    )
+    broker_ticket: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    symbol: Mapped[str] = mapped_column(String(32), nullable=False)
+    trigger_reason: Mapped[str] = mapped_column(String(64), nullable=False)
+    ai_action: Mapped[str] = mapped_column(String(24), nullable=False)
+    thesis_status: Mapped[str] = mapped_column(String(24), nullable=False)
+    confidence: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    previous_entry: Mapped[float | None] = mapped_column(Float, nullable=True)
+    previous_sl: Mapped[float | None] = mapped_column(Float, nullable=True)
+    previous_tp: Mapped[float | None] = mapped_column(Float, nullable=True)
+    proposed_entry: Mapped[float | None] = mapped_column(Float, nullable=True)
+    proposed_sl: Mapped[float | None] = mapped_column(Float, nullable=True)
+    proposed_tp: Mapped[float | None] = mapped_column(Float, nullable=True)
+    reason: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    invalidation_reason: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    risk_approved: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    risk_rejection_reasons_json: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
+    execution_status: Mapped[str] = mapped_column(String(32), default="RECORDED", nullable=False)
+    ai_provider_slug: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    ai_model_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    market_context_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True, nullable=False)
 
 
 class RiskAssessment(Base):
@@ -583,6 +641,12 @@ class PendingOrder(Base, TimestampMixin):
     expiration_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     status: Mapped[str] = mapped_column(String(24), default="PLACED", nullable=False)
     broker_time_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # v2.0.2 Pending Order Auto Re-Analysis lifecycle metadata
+    modification_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    last_reanalyzed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    thesis_status: Mapped[str] = mapped_column(String(24), default="VALID", nullable=False)
+    last_ai_action: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    entry_thesis_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
 
 
 class Position(Base, TimestampMixin):

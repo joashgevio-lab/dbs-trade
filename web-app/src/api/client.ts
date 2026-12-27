@@ -7,9 +7,14 @@ import type {
   AIUsageStats,
   DashboardData,
   DealRecord,
+  FullAIAnalysisRecord,
+  FullAIAnalyzeResult,
+  FullAIModeConfigPayload,
+  FullAIModeStatus,
   MarketCandlesResponse,
   MT5StatusResponse,
   NotificationItem,
+  PendingEvaluationRecord,
   ReportsAnalyticsResponse,
   SystemHealth,
   TokenResponse,
@@ -311,7 +316,7 @@ export const dbsApi = {
         device_identifier: `${isAndroid ? 'android' : 'web'}-${navigator.userAgent.slice(0, 44)}`,
         device_name: isAndroid ? 'DBS TRADE Android PRO' : 'DBS TRADE Web PRO',
         platform: isAndroid ? 'ANDROID' : 'WEB',
-        app_version: '2.0.0',
+        app_version: '2.0.2',
       }),
     });
   },
@@ -396,6 +401,21 @@ export const dbsApi = {
     request<AIActiveConfig>('/ai/active-config', { method: 'PUT', body: JSON.stringify(payload) }),
   aiUsage: () => request<AIUsageStats>('/ai/usage'),
   aiCost: () => request<AICostStats>('/ai/cost'),
+  fullAiStatus: () => request<FullAIModeStatus>('/ai/full-mode/status'),
+  updateFullAiConfig: (payload: FullAIModeConfigPayload) =>
+    request<Record<string, unknown>>('/ai/full-mode/config', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  runFullAiAnalyze: () =>
+    request<FullAIAnalyzeResult>('/ai/full-mode/analyze', {
+      method: 'POST',
+      body: '{}',
+      timeoutMs: 30000,
+    }),
+  fullAiHistory: (limit = 20) => request<FullAIAnalysisRecord[]>(`/ai/full-mode/history?limit=${limit}`),
+  pendingEvaluations: (limit = 20) =>
+    request<PendingEvaluationRecord[]>(`/ai/full-mode/pending-evaluations?limit=${limit}`),
 
   riskSettings: () => request<Record<string, unknown>>('/risk/settings'),
   updateRiskSettings: (payload: Record<string, unknown>) =>

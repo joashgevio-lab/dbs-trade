@@ -86,6 +86,9 @@ export interface DashboardData {
     entry: number;
     sl: number;
     tp: number;
+    modification_count?: number;
+    thesis_status?: string;
+    last_ai_action?: string | null;
   } | null;
   active_position?: {
     ticket: number;
@@ -100,6 +103,18 @@ export interface DashboardData {
     provider: string | null;
     model: string | null;
     monthly_budget_usd: number;
+  };
+  full_ai_mode?: {
+    enabled: boolean;
+    market_execution_enabled: boolean;
+    market_execution_active: boolean;
+    max_pending_modifications: number;
+    pending_reanalysis_cooldown_sec: number;
+    latest_decision: string | null;
+    latest_bias: string | null;
+    latest_confidence: number | null;
+    latest_reason: string | null;
+    latest_at: string | null;
   };
   risk_status: {
     configured: boolean;
@@ -309,4 +324,128 @@ export interface ReportsAnalyticsResponse {
   average_loss: number;
   equity_curve: Array<{ time_utc: string; cumulative_pl: number }>;
   daily_breakdown: Array<{ date: string; trades: number; net_profit: number }>;
+}
+
+export interface FullAIAnalysisRecord {
+  id: string;
+  correlation_id: string | null;
+  symbol: string;
+  timeframe: string;
+  decision: string;
+  market_bias: string | null;
+  market_condition: string | null;
+  entry_type: string | null;
+  confidence: number;
+  entry_price: number | null;
+  stop_loss: number | null;
+  take_profit: number | null;
+  risk_reward: number | null;
+  risk_status: string | null;
+  reason: string;
+  valid_until?: string | null;
+  analysis: {
+    smc?: string;
+    ict?: string;
+    cisd?: string;
+    mtf_alignment?: string;
+    volatility?: string;
+    invalidation?: string;
+  };
+  provider_slug: string;
+  model_id: string;
+  latency_ms: number;
+  created_at: string;
+}
+
+export interface PendingEvaluationRecord {
+  id: string;
+  correlation_id: string;
+  broker_ticket: number | null;
+  symbol?: string;
+  trigger_reason: string;
+  ai_action: string;
+  thesis_status: string;
+  confidence: number;
+  previous_entry: number | null;
+  previous_sl?: number | null;
+  previous_tp?: number | null;
+  proposed_entry: number | null;
+  proposed_sl: number | null;
+  proposed_tp: number | null;
+  reason: string;
+  invalidation_reason: string;
+  risk_approved: boolean;
+  risk_rejection_reasons?: string[];
+  execution_status: string;
+  ai_provider_slug?: string | null;
+  ai_model_id?: string | null;
+  created_at: string;
+}
+
+export interface FullAIModeStatus {
+  account_id: string;
+  environment: string;
+  symbol: string;
+  config: {
+    full_ai_mode_enabled: boolean;
+    market_execution_enabled: boolean;
+    live_market_execution_confirmed: boolean;
+    live_market_execution_confirmed_at: string | null;
+    max_pending_modifications: number;
+    pending_reanalysis_cooldown_sec: number;
+    max_market_slippage_points: number;
+  };
+  safety_status: {
+    risk_engine_active: boolean;
+    single_active_cycle_lock: string;
+    is_cycle_locked: boolean;
+    mt5_ea_status: string;
+    reconciliation_status: string;
+    emergency_stop_active: boolean;
+    auto_trading_enabled: boolean;
+    market_execution_allowed_now: boolean;
+  };
+  latest_analysis: FullAIAnalysisRecord | null;
+  active_pending_order: {
+    id: string;
+    broker_ticket: number;
+    symbol: string;
+    order_type: string;
+    volume: number;
+    entry_price: number;
+    stop_loss: number;
+    take_profit: number;
+    expiration_utc: string | null;
+    modification_count: number;
+    max_modifications: number;
+    thesis_status: string;
+    last_ai_action: string | null;
+    last_reanalyzed_at: string | null;
+  } | null;
+  latest_pending_evaluation: PendingEvaluationRecord | null;
+}
+
+export interface FullAIModeConfigPayload {
+  account_id?: string | null;
+  full_ai_mode_enabled: boolean;
+  market_execution_enabled: boolean;
+  confirm_live_market_execution?: boolean;
+  confirmation_phrase?: string;
+  max_pending_modifications: number;
+  pending_reanalysis_cooldown_sec: number;
+  max_market_slippage_points: number;
+}
+
+export interface FullAIAnalyzeResult {
+  mode: string;
+  status: string;
+  correlation_id: string;
+  ai_called: boolean;
+  decision?: string | null;
+  action?: string | null;
+  market_bias?: string | null;
+  thesis_status?: string | null;
+  confidence?: number | null;
+  command_id?: string | null;
+  reason: string;
 }

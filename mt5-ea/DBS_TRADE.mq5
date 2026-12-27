@@ -11,7 +11,7 @@
 //| 6. Preserves broker SL/TP protection when backend disconnects.   |
 //+------------------------------------------------------------------+
 #property copyright "DBS TRADE"
-#property version   "2.01"
+#property version   "2.02"
 #property strict
 
 #include "Include/Config.mqh"
@@ -110,8 +110,10 @@ void SendClosedCandlesForTf(ENUM_TIMEFRAMES tf, const string tf_label, int count
 
 void SyncAllTimeframeCandles(int count)
 {
+   SendClosedCandlesForTf(PERIOD_M1,  "M1",  MathMin(count, 40));
    SendClosedCandlesForTf(PERIOD_M5,  "M5",  count);
    SendClosedCandlesForTf(PERIOD_M15, "M15", count);
+   SendClosedCandlesForTf(PERIOD_M30, "M30", count);
    SendClosedCandlesForTf(PERIOD_H1,  "H1",  count);
    SendClosedCandlesForTf(PERIOD_H4,  "H4",  count);
 }
@@ -246,6 +248,7 @@ void PollAndProcessCommands()
    if(StringLen(cmd.command_id) == 0) return;
 
    ulong ticket = 0;
+   ulong pos_ticket = 0;
    uint retcode = 0;
    string msg = "";
    string ack_status = "REJECTED";
@@ -253,6 +256,24 @@ void PollAndProcessCommands()
    if(cmd.action == "PLACE_PENDING_LIMIT")
    {
       if(g_executor.ExecutePendingLimit(cmd, g_store, ticket, retcode, msg))
+         ack_status = "EXECUTED";
+      else if(msg == "DUPLICATE_COMMAND_BLOCKED_LOCALLY")
+         ack_status = "DUPLICATE";
+      else
+         ack_status = "REJECTED";
+   }
+   else if(cmd.action == "PLACE_MARKET_ORDER")
+   {
+      if(g_executor.ExecuteMarketOrder(cmd, g_store, ticket, pos_ticket, retcode, msg))
+         ack_status = "EXECUTED";
+      else if(msg == "DUPLICATE_COMMAND_BLOCKED_LOCALLY")
+         ack_status = "DUPLICATE";
+      else
+         ack_status = "REJECTED";
+   }
+   else if(cmd.action == "MODIFY_PENDING")
+   {
+      if(g_executor.ModifyPendingOrder(cmd, g_store, ticket, retcode, msg))
          ack_status = "EXECUTED";
       else if(msg == "DUPLICATE_COMMAND_BLOCKED_LOCALLY")
          ack_status = "DUPLICATE";
@@ -275,11 +296,12 @@ void PollAndProcessCommands()
    }
 
    string ack_body = StringFormat(
-      "{\"status\":\"%s\",\"retcode\":%u,\"message\":\"%s\",\"broker_order_ticket\":%I64u}",
+      "{\"status\":\"%s\",\"retcode\":%u,\"message\":\"%s\",\"broker_order_ticket\":%I64u,\"broker_position_ticket\":%I64u}",
       JsonEscape(ack_status),
       retcode,
       JsonEscape(msg),
-      ticket
+      ticket,
+      pos_ticket
    );
    string ack_resp = "";
    g_http.Request("POST", "/mt5/ea/commands/" + cmd.command_id + "/ack", ack_body, ack_resp);

@@ -79,10 +79,10 @@ export const TradingModePage: React.FC<TradingModePageProps> = ({ onGlobalRefres
         </div>
         <div className="flex items-center gap-2 flex-wrap text-xs">
           <span className="inline-flex items-center gap-1.5 rounded-lg border border-[#16C784]/40 bg-[#16C784]/15 px-3 py-1 font-bold text-[#16C784]">
-            <ShieldCheck className="h-3.5 w-3.5" /> BUY LIMIT & SELL LIMIT ONLY
+            <ShieldCheck className="h-3.5 w-3.5" /> DEFAULT: BUY LIMIT &amp; SELL LIMIT
           </span>
-          <span className="inline-flex items-center gap-1.5 rounded-lg border border-[#EA5B62]/40 bg-[#EA5B62]/15 px-3 py-1 font-bold text-[#EA5B62]">
-            MARKET ORDER PERMANENTLY DISABLED
+          <span className="inline-flex items-center gap-1.5 rounded-lg border border-[#19C7C8]/40 bg-[#19C7C8]/15 px-3 py-1 font-bold text-[#19C7C8]">
+            v2.0.2 FULL AI MODE (OPT-IN DI AI CENTER)
           </span>
         </div>
       </div>

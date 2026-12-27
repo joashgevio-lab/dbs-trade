@@ -18,6 +18,7 @@ from app.lot.calculator import BrokerSymbolSpec, calculate_and_validate_lot
 from app.models.entities import (
     AccountSnapshot,
     AIActiveConfig,
+    AIAnalysis,
     AIProvider,
     BrokerAccount,
     Deal,
@@ -380,6 +381,22 @@ async def get_dashboard(
         for n in notif_res.scalars().all()
     ]
 
+    latest_fai_res = await db.execute(
+        select(AIAnalysis)
+        .where(
+            AIAnalysis.broker_account_id == acct.id,
+            AIAnalysis.analysis_mode == "FULL_AI_ANALYSIS",
+        )
+        .order_by(AIAnalysis.created_at.desc())
+        .limit(1)
+    )
+    latest_fai = latest_fai_res.scalar_one_or_none()
+    market_exec_active = bool(
+        acct.full_ai_mode_enabled
+        and acct.market_execution_enabled
+        and (acct.environment.upper() != "LIVE" or acct.live_market_execution_confirmed_at is not None)
+    )
+
     return {
         "app_name": "DBS TRADE",
         "has_account": True,
@@ -420,6 +437,9 @@ async def get_dashboard(
                 "entry": active_pending.price_open,
                 "sl": active_pending.sl,
                 "tp": active_pending.tp,
+                "modification_count": active_pending.modification_count,
+                "thesis_status": active_pending.thesis_status,
+                "last_ai_action": active_pending.last_ai_action,
             }
             if active_pending
             else None
@@ -442,10 +462,22 @@ async def get_dashboard(
             "model": ai_cfg.model_id if ai_cfg else None,
             "monthly_budget_usd": ai_cfg.monthly_budget_usd if ai_cfg else 10.0,
         },
+        "full_ai_mode": {
+            "enabled": acct.full_ai_mode_enabled,
+            "market_execution_enabled": acct.market_execution_enabled,
+            "market_execution_active": market_exec_active,
+            "max_pending_modifications": acct.max_pending_modifications,
+            "pending_reanalysis_cooldown_sec": acct.pending_reanalysis_cooldown_sec,
+            "latest_decision": latest_fai.decision if latest_fai else None,
+            "latest_bias": latest_fai.market_bias if latest_fai else None,
+            "latest_confidence": latest_fai.confidence_score if latest_fai else None,
+            "latest_reason": latest_fai.reasoning_summary if latest_fai else None,
+            "latest_at": latest_fai.created_at.isoformat() if latest_fai else None,
+        },
         "risk_status": {
             "configured": bool(risk_cfg and risk_cfg.configured_by_user),
             "single_active_cycle_enforced": True,
-            "market_order_disabled": True,
+            "market_order_disabled": not market_exec_active,
         },
         "risk_guard": {
             "max_daily_loss_pct": risk_cfg.max_daily_loss_pct if risk_cfg else None,
@@ -673,6 +705,12 @@ async def get_trading_status(
 ) -> dict[str, Any]:
     acct = await get_owned_account(db, user_id=current_user.id, account_id=account_id)
     active_cycle = await trade_cycle_manager.get_active_cycle(db, acct.id)
+    market_exec_active = bool(
+        acct.full_ai_mode_enabled
+        and acct.market_execution_enabled
+        and (acct.environment.upper() != "LIVE" or acct.live_market_execution_confirmed_at is not None)
+    )
+    allowed_types = ["BUY_LIMIT", "SELL_LIMIT"] + (["BUY_NOW", "SELL_NOW"] if market_exec_active else [])
     return {
         "account_id": acct.id,
         "environment": acct.environment,
@@ -682,10 +720,12 @@ async def get_trading_status(
         "auto_trading_enabled": acct.auto_trading_enabled,
         "live_trading_enabled": acct.live_trading_enabled,
         "emergency_stop_active": acct.emergency_stop_active,
+        "full_ai_mode_enabled": acct.full_ai_mode_enabled,
+        "market_execution_enabled": acct.market_execution_enabled,
         "cycle_state": active_cycle.state if active_cycle else "IDLE",
         "cycle_locked": active_cycle is not None,
-        "allowed_order_types": ["BUY_LIMIT", "SELL_LIMIT"],
-        "market_orders_disabled": True,
+        "allowed_order_types": allowed_types,
+        "market_orders_disabled": not market_exec_active,
     }
 
 
@@ -756,11 +796,11 @@ async def emergency_stop(
     acct.auto_trading_enabled = False
     acct.emergency_stop_active = True
 
-    # DBS-SEC-001: Immediately cancel all in-flight PLACE_PENDING_LIMIT commands so EA cannot place new orders!
+    # DBS-SEC-001 + v2.0.2: Immediately cancel all in-flight order entry/modification commands!
     inflight_res = await db.execute(
         select(TradeCommand).where(
             TradeCommand.broker_account_id == acct.id,
-            TradeCommand.action == "PLACE_PENDING_LIMIT",
+            TradeCommand.action.in_(["PLACE_PENDING_LIMIT", "PLACE_MARKET_ORDER", "MODIFY_PENDING"]),
             TradeCommand.status.in_(["CREATED", "DISPATCHED"]),
         )
     )
@@ -771,6 +811,10 @@ async def emergency_stop(
         cancelled_inflight_ids.append(inflight_cmd.command_id)
 
     active_cycle = await trade_cycle_manager.get_active_cycle(db, acct.id)
+    if active_cycle is not None and isinstance(active_cycle.locked_params_json, dict) and "pending_replacement" in active_cycle.locked_params_json:
+        cleaned_locked = dict(active_cycle.locked_params_json)
+        cleaned_locked.pop("pending_replacement", None)
+        active_cycle.locked_params_json = cleaned_locked
     queued_commands: list[str] = []
 
     if active_cycle is not None:

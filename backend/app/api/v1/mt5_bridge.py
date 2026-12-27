@@ -16,7 +16,11 @@ from app.auth.dependencies import get_current_user, get_owned_account
 from app.core.config import get_settings
 from app.core.security import SecretCipher, generate_secure_token
 from app.database.session import get_db
-from app.decision.pipeline import run_decision_pipeline
+from app.decision.pipeline import (
+    run_decision_pipeline,
+    run_full_ai_decision_pipeline,
+    run_pending_order_reanalysis,
+)
 from app.market_data.validator import Candle
 from app.models.entities import (
     AccountSnapshot,
@@ -461,8 +465,8 @@ async def ea_market_data(
             account_id=ctx.account.id,
         )
 
-        # Auto-evaluate 24/7 decision pipeline when Auto Trading is ON and lock is IDLE
-        if ctx.account.auto_trading_enabled and not ctx.account.emergency_stop_active:
+        # Auto-evaluate 24/7 decision pipeline (v2.0.2 FULL AI ANALYSIS MODE or v2.0.1 classic pipeline)
+        if not ctx.account.emergency_stop_active:
             mode_cfg = default_mode_configs().get(ctx.account.active_mode, default_mode_configs()["INTRADAY"])
 
             async def _load_tf(tf_name: str, limit: int = 80) -> list[Candle]:
@@ -492,10 +496,14 @@ async def ea_market_data(
                     for r in rows
                 ]
 
-            entry_bars = await _load_tf(mode_cfg.entry_timeframe)
-            if len(entry_bars) >= 15:
-                conf_bars = await _load_tf(mode_cfg.confirmation_timeframe)
-                htf_bars = await _load_tf(mode_cfg.higher_timeframe)
+            if ctx.account.full_ai_mode_enabled:
+                candles_by_tf = {
+                    "H1": await _load_tf("H1", 80),
+                    "M30": await _load_tf("M30", 80),
+                    "M15": await _load_tf("M15", 80),
+                    "M5": await _load_tf("M5", 80),
+                    "M1": await _load_tf("M1", 60),
+                }
                 snap_res = await db.execute(
                     select(AccountSnapshot)
                     .where(AccountSnapshot.broker_account_id == ctx.account.id)
@@ -504,20 +512,62 @@ async def ea_market_data(
                 )
                 risk_res = await db.execute(select(RiskSetting).where(RiskSetting.broker_account_id == ctx.account.id))
                 lot_res = await db.execute(select(LotSetting).where(LotSetting.broker_account_id == ctx.account.id))
-                outcome = await run_decision_pipeline(
-                    db,
-                    account=ctx.account,
-                    mt5_conn=ctx.connection,
-                    latest_snapshot=snap_res.scalar_one_or_none(),
-                    risk_setting=risk_res.scalar_one_or_none(),
-                    lot_setting=lot_res.scalar_one_or_none(),
-                    mode_config=mode_cfg,
-                    entry_candles=entry_bars,
-                    confirmation_candles=conf_bars,
-                    higher_tf_candles=htf_bars,
-                )
-                pipeline_status = outcome.status
-                await db.commit()
+                active_cycle = await trade_cycle_manager.get_active_cycle(db, ctx.account.id)
+                if active_cycle is not None and active_cycle.state == CycleState.ORDER_PENDING.value:
+                    re_outcome = await run_pending_order_reanalysis(
+                        db,
+                        account=ctx.account,
+                        mt5_conn=ctx.connection,
+                        latest_snapshot=snap_res.scalar_one_or_none(),
+                        risk_setting=risk_res.scalar_one_or_none(),
+                        lot_setting=lot_res.scalar_one_or_none(),
+                        mode_config=mode_cfg,
+                        candles_by_tf=candles_by_tf,
+                        trigger_reason="CLOSED_CANDLE_SYNC",
+                    )
+                    pipeline_status = f"PENDING_REANALYSIS:{re_outcome.status}"
+                    await db.commit()
+                elif active_cycle is None and ctx.account.auto_trading_enabled:
+                    full_outcome = await run_full_ai_decision_pipeline(
+                        db,
+                        account=ctx.account,
+                        mt5_conn=ctx.connection,
+                        latest_snapshot=snap_res.scalar_one_or_none(),
+                        risk_setting=risk_res.scalar_one_or_none(),
+                        lot_setting=lot_res.scalar_one_or_none(),
+                        mode_config=mode_cfg,
+                        candles_by_tf=candles_by_tf,
+                        trigger_reason="CLOSED_CANDLE_SYNC",
+                    )
+                    pipeline_status = f"FULL_AI:{full_outcome.status}"
+                    await db.commit()
+            elif ctx.account.auto_trading_enabled:
+                entry_bars = await _load_tf(mode_cfg.entry_timeframe)
+                if len(entry_bars) >= 15:
+                    conf_bars = await _load_tf(mode_cfg.confirmation_timeframe)
+                    htf_bars = await _load_tf(mode_cfg.higher_timeframe)
+                    snap_res = await db.execute(
+                        select(AccountSnapshot)
+                        .where(AccountSnapshot.broker_account_id == ctx.account.id)
+                        .order_by(AccountSnapshot.created_at.desc())
+                        .limit(1)
+                    )
+                    risk_res = await db.execute(select(RiskSetting).where(RiskSetting.broker_account_id == ctx.account.id))
+                    lot_res = await db.execute(select(LotSetting).where(LotSetting.broker_account_id == ctx.account.id))
+                    outcome = await run_decision_pipeline(
+                        db,
+                        account=ctx.account,
+                        mt5_conn=ctx.connection,
+                        latest_snapshot=snap_res.scalar_one_or_none(),
+                        risk_setting=risk_res.scalar_one_or_none(),
+                        lot_setting=lot_res.scalar_one_or_none(),
+                        mode_config=mode_cfg,
+                        entry_candles=entry_bars,
+                        confirmation_candles=conf_bars,
+                        higher_tf_candles=htf_bars,
+                    )
+                    pipeline_status = outcome.status
+                    await db.commit()
 
     return {"status": "ok", "inserted_closed_candles": inserted, "pipeline_status": pipeline_status}
 
@@ -639,11 +689,40 @@ async def ea_poll_commands(
             cmd.status = "CANCELLED"
             cmd.ea_message = "Blocked by emergency stop or disabled auto-trading"
             continue
-        # Double-guard: NEVER dispatch a market order!
+        # Double-guard: PLACE_PENDING_LIMIT only allows BUY_LIMIT / SELL_LIMIT
         if cmd.action == "PLACE_PENDING_LIMIT" and cmd.order_type not in ("BUY_LIMIT", "SELL_LIMIT"):
             cmd.status = "REJECTED"
             cmd.ea_message = "Blocked non-limit order_type"
             continue
+        # v2.0.2 separated Market Execution guard: strictly opt-in + LIVE confirmation + Risk Engine approved
+        if cmd.action == "PLACE_MARKET_ORDER":
+            live_mkt_ok = (
+                ctx.account.environment.upper() != "LIVE"
+                or ctx.account.live_market_execution_confirmed_at is not None
+            )
+            if (
+                ctx.account.emergency_stop_active
+                or not ctx.account.auto_trading_enabled
+                or not ctx.account.full_ai_mode_enabled
+                or not ctx.account.market_execution_enabled
+                or not live_mkt_ok
+            ):
+                cmd.status = "CANCELLED"
+                cmd.ea_message = "Blocked market execution by safety policy"
+                continue
+            if cmd.order_type not in ("BUY_NOW", "SELL_NOW"):
+                cmd.status = "REJECTED"
+                cmd.ea_message = "Blocked invalid market order_type"
+                continue
+        if cmd.action == "MODIFY_PENDING":
+            if ctx.account.emergency_stop_active:
+                cmd.status = "CANCELLED"
+                cmd.ea_message = "Blocked pending modification during emergency stop"
+                continue
+            if cmd.order_type not in ("BUY_LIMIT", "SELL_LIMIT"):
+                cmd.status = "REJECTED"
+                cmd.ea_message = "Blocked invalid modify pending order_type"
+                continue
         cmd.status = "DISPATCHED"
         cmd.dispatched_at = cmd.dispatched_at or now
         out.append(
@@ -717,6 +796,7 @@ async def ea_ack_command(
                     tp=cmd.take_profit or 0.0,
                     expiration_utc=cmd.expires_at,
                     status="PLACED",
+                    entry_thesis_json=(cycle.locked_params_json or {}).get("entry_thesis"),
                 )
             )
         elif payload.status == "DUPLICATE" or (
@@ -765,6 +845,138 @@ async def ea_ack_command(
             await trade_cycle_manager.fail_closed_error_lock(
                 db, broker_account=ctx.account, reason=f"COMMAND_ACK_UNCERTAIN:{payload.message}", cycle=cycle
             )
+    elif cycle is not None and cmd.action == "PLACE_MARKET_ORDER":
+        if payload.status == "EXECUTED" and (payload.broker_position_ticket or payload.broker_order_ticket):
+            pos_ticket = payload.broker_position_ticket or payload.broker_order_ticket
+            cycle.broker_position_ticket = pos_ticket
+            if payload.broker_order_ticket:
+                cycle.broker_order_ticket = payload.broker_order_ticket
+            if cycle.state == CycleState.APPROVED.value:
+                await trade_cycle_manager.transition(
+                    db,
+                    cycle,
+                    CycleState.POSITION_ACTIVE,
+                    reason=f"EA_MARKET_EXECUTED_TICKET_{pos_ticket}",
+                )
+            pos_exists = await db.execute(
+                select(Position.id).where(
+                    Position.broker_account_id == ctx.account.id,
+                    Position.broker_position_ticket == pos_ticket,
+                )
+            )
+            if pos_exists.scalar_one_or_none() is None:
+                db.add(
+                    Position(
+                        trade_cycle_id=cycle.id,
+                        broker_account_id=ctx.account.id,
+                        broker_position_ticket=pos_ticket or 0,
+                        symbol=cmd.symbol,
+                        direction="BUY" if cmd.order_type == "BUY_NOW" else "SELL",
+                        volume_initial=cmd.volume or 0.0,
+                        volume_current=cmd.volume or 0.0,
+                        price_open=cmd.entry_price or 0.0,
+                        sl=cmd.stop_loss or 0.0,
+                        tp=cmd.take_profit or 0.0,
+                        status="OPEN",
+                        opened_at_utc=now,
+                    )
+                )
+        elif payload.status == "DUPLICATE" or (
+            payload.status == "REJECTED"
+            and ("DUPLICATE" in payload.message.upper() or payload.retcode in (0, 10009, 10008))
+        ):
+            await trade_cycle_manager.fail_closed_error_lock(
+                db,
+                broker_account=ctx.account,
+                reason=f"MARKET_ACK_AMBIGUOUS_OR_DUPLICATE:{payload.status}:{payload.retcode}:{payload.message}",
+                cycle=cycle,
+            )
+        elif payload.status in ("REJECTED", "EXPIRED") and cycle.state == CycleState.APPROVED.value:
+            open_pos_res = await db.execute(
+                select(Position.id).where(
+                    Position.broker_account_id == ctx.account.id,
+                    Position.status.in_(["OPEN", "PARTIAL", "CLOSING"]),
+                )
+            )
+            open_pend_res = await db.execute(
+                select(PendingOrder.id).where(
+                    PendingOrder.broker_account_id == ctx.account.id,
+                    PendingOrder.status == "PLACED",
+                )
+            )
+            if open_pos_res.first() is not None or open_pend_res.first() is not None:
+                await trade_cycle_manager.fail_closed_error_lock(
+                    db,
+                    broker_account=ctx.account,
+                    reason=f"MARKET_REJECTED_WITH_ACTIVE_EXPOSURE:{payload.retcode}",
+                    cycle=cycle,
+                )
+            else:
+                next_st = CycleState.EXPIRED if payload.status == "EXPIRED" else CycleState.REJECTED
+                await trade_cycle_manager.transition(
+                    db,
+                    cycle,
+                    next_st,
+                    reason=f"EA_MARKET_{payload.status}_RETCODE_{payload.retcode}",
+                    broker_verified_closed=True,
+                )
+        else:
+            await trade_cycle_manager.fail_closed_error_lock(
+                db,
+                broker_account=ctx.account,
+                reason=f"MARKET_ACK_UNCERTAIN:{payload.status}:{payload.message}",
+                cycle=cycle,
+            )
+    elif cycle is not None and cmd.action == "MODIFY_PENDING":
+        if payload.status == "EXECUTED":
+            po_res = await db.execute(
+                select(PendingOrder)
+                .where(PendingOrder.trade_cycle_id == cycle.id, PendingOrder.status == "PLACED")
+                .order_by(PendingOrder.created_at.desc())
+                .limit(1)
+            )
+            po = po_res.scalar_one_or_none()
+            if po is not None:
+                if cmd.entry_price is not None:
+                    po.price_open = cmd.entry_price
+                if cmd.stop_loss is not None:
+                    po.sl = cmd.stop_loss
+                if cmd.take_profit is not None:
+                    po.tp = cmd.take_profit
+                po.modification_count += 1
+                po.expiration_utc = cmd.expires_at
+                await record_audit(
+                    db,
+                    event_type="PENDING_ORDER_MODIFIED_CONFIRMED",
+                    resource_type="pending_order",
+                    actor_type="EA",
+                    user_id=ctx.account.user_id,
+                    broker_account_id=ctx.account.id,
+                    resource_id=po.id,
+                    details={
+                        "ticket": po.broker_ticket,
+                        "entry": po.price_open,
+                        "sl": po.sl,
+                        "tp": po.tp,
+                        "modification_count": po.modification_count,
+                    },
+                )
+        elif payload.status in ("FAILED", "REJECTED", "EXPIRED"):
+            await trade_cycle_manager.fail_closed_error_lock(
+                db,
+                broker_account=ctx.account,
+                reason=f"MODIFY_PENDING_FAILED_AT_MT5:{payload.status}:{payload.retcode}:{payload.message}",
+                cycle=cycle,
+            )
+            await create_notification(
+                db,
+                user_id=ctx.account.user_id,
+                broker_account_id=ctx.account.id,
+                category="PENDING_MODIFY_FAILED",
+                severity="CRITICAL",
+                title="Modifikasi Pending Order Gagal di MT5",
+                message=f"Retcode={payload.retcode}: {payload.message}. Siklus dikunci ke ERROR_LOCKED.",
+            )
     elif cycle is not None and cmd.action in ("CLOSE_POSITION", "CANCEL_PENDING"):
         # DBS-SEC-010: Never leave a cycle silently stuck in CLOSING if close/cancel failed at MT5!
         if payload.status in ("FAILED", "REJECTED", "EXPIRED"):
@@ -783,6 +995,74 @@ async def ea_ack_command(
                 title=f"Perintah {cmd.action} Gagal di MT5",
                 message=f"Retcode={payload.retcode}: {payload.message}. Siklus dikunci ke ERROR_LOCKED — periksa posisi di MT5.",
             )
+        elif cmd.action == "CANCEL_PENDING" and payload.status == "EXECUTED":
+            # Mark active pending order row(s) as CANCELLED now that MT5 confirmed cancellation
+            po_res = await db.execute(
+                select(PendingOrder).where(
+                    PendingOrder.trade_cycle_id == cycle.id,
+                    PendingOrder.status == "PLACED",
+                )
+            )
+            for po in po_res.scalars().all():
+                po.status = "CANCELLED"
+
+            # v2.0.2 CANCEL-FIRST REPLACEMENT / MARKET CONVERSION:
+            # Only AFTER old pending order is confirmed cancelled by MT5 do we queue the replacement!
+            locked = dict(cycle.locked_params_json or {})
+            repl = locked.pop("pending_replacement", None)
+            if (
+                isinstance(repl, dict)
+                and cycle.state == CycleState.ORDER_PENDING.value
+                and not ctx.account.emergency_stop_active
+                and ctx.account.auto_trading_enabled
+            ):
+                cycle.locked_params_json = locked
+                if repl.get("direction") in ("BUY", "SELL"):
+                    cycle.direction = repl["direction"]
+                await trade_cycle_manager.transition(
+                    db,
+                    cycle,
+                    CycleState.APPROVED,
+                    reason="CANCEL_CONFIRMED_BEFORE_REPLACEMENT",
+                )
+                repl_corr = str(repl.get("correlation_id") or "") or None
+                if repl.get("action") == "PLACE_MARKET_ORDER":
+                    live_mkt_ok = (
+                        ctx.account.environment.upper() != "LIVE"
+                        or ctx.account.live_market_execution_confirmed_at is not None
+                    )
+                    if ctx.account.market_execution_enabled and live_mkt_ok:
+                        await trade_cycle_manager.create_idempotent_market_command(
+                            db,
+                            cycle=cycle,
+                            order_type=str(repl.get("order_type", "BUY_NOW")),
+                            volume=float(repl.get("volume", 0.0)),
+                            entry_price=float(repl.get("entry_price", 0.0)),
+                            stop_loss=float(repl.get("stop_loss", 0.0)),
+                            take_profit=float(repl.get("take_profit", 0.0)),
+                            deviation_points=int(ctx.account.max_market_slippage_points),
+                            idempotency_suffix=repl_corr,
+                        )
+                    else:
+                        await trade_cycle_manager.transition(
+                            db,
+                            cycle,
+                            CycleState.CANCELLED,
+                            reason="MARKET_EXECUTION_DISABLED_AFTER_CANCEL",
+                            broker_verified_closed=True,
+                        )
+                else:
+                    await trade_cycle_manager.create_idempotent_pending_limit_command(
+                        db,
+                        cycle=cycle,
+                        order_type=str(repl.get("order_type", "BUY_LIMIT")),
+                        volume=float(repl.get("volume", 0.0)),
+                        entry_price=float(repl.get("entry_price", 0.0)),
+                        stop_loss=float(repl.get("stop_loss", 0.0)),
+                        take_profit=float(repl.get("take_profit", 0.0)),
+                        expiry_minutes=int(repl.get("expiry_minutes", 120)),
+                        idempotency_suffix=repl_corr,
+                    )
 
     await db.commit()
     return {"status": "acknowledged", "command_status": cmd.status, "cycle_state": cycle.state if cycle else None}
@@ -877,7 +1157,11 @@ async def ea_ingest_event(
                 await trade_cycle_manager.transition(
                     db, cycle, CycleState.POSITION_ACTIVE, reason="PENDING_CANCELLED_BUT_POSITION_OPEN"
                 )
-        elif payload.remaining_pending_orders == 0 and cycle.state == CycleState.ORDER_PENDING.value:
+        elif (
+            payload.remaining_pending_orders == 0
+            and cycle.state == CycleState.ORDER_PENDING.value
+            and not (cycle.locked_params_json or {}).get("pending_replacement")
+        ):
             target = CycleState.CANCELLED if payload.event_type == "ORDER_CANCELLED" else CycleState.EXPIRED
             await trade_cycle_manager.transition(
                 db, cycle, target, reason=f"MT5_VERIFIED_{payload.event_type}", broker_verified_closed=True
