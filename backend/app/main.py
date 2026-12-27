@@ -8,8 +8,12 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.api.v1 import ai as ai_router
 from app.api.v1 import auth as auth_router
+from app.api.v1 import mt5_bridge as mt5_bridge_router
+from app.api.v1 import strategies as strategies_router
 from app.api.v1 import system as system_router
+from app.api.v1 import trading as trading_router
 from app.core.config import get_settings
 from app.core.logging import configure_logging
 from app.database.seed import seed_ai_providers
@@ -19,8 +23,11 @@ from app.database.session import AsyncSessionLocal, Base, engine
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     configure_logging()
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
+    settings = get_settings()
+    # DBS-SEC-008: Only run metadata.create_all in local development/test; production uses Alembic
+    if settings.env in {"development", "test"}:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
     async with AsyncSessionLocal() as db:
         await seed_ai_providers(db)
     yield
@@ -28,6 +35,7 @@ async def lifespan(_app: FastAPI):
 
 def create_app() -> FastAPI:
     settings = get_settings()
+    is_prod = settings.env == "production"
     app = FastAPI(
         title="DBS TRADE API",
         description=(
@@ -36,9 +44,9 @@ def create_app() -> FastAPI:
             "and MT5 Expert Advisor Bridge."
         ),
         version=settings.app_version,
-        openapi_url=f"{settings.api_prefix}/openapi.json",
-        docs_url=f"{settings.api_prefix}/docs",
-        redoc_url=f"{settings.api_prefix}/redoc",
+        openapi_url=None if is_prod else f"{settings.api_prefix}/openapi.json",
+        docs_url=None if is_prod else f"{settings.api_prefix}/docs",
+        redoc_url=None if is_prod else f"{settings.api_prefix}/redoc",
         lifespan=lifespan,
     )
 
@@ -64,14 +72,10 @@ def create_app() -> FastAPI:
 
     app.include_router(auth_router.router, prefix=settings.api_prefix)
     app.include_router(system_router.router, prefix=settings.api_prefix)
-
-    # Optional phase routers registered dynamically as modules are added
-    for mod_name in ("ai", "strategies", "trading", "mt5_bridge"):
-        try:
-            mod = __import__(f"app.api.v1.{mod_name}", fromlist=["router"])
-            app.include_router(mod.router, prefix=settings.api_prefix)
-        except ImportError:
-            pass
+    app.include_router(ai_router.router, prefix=settings.api_prefix)
+    app.include_router(strategies_router.router, prefix=settings.api_prefix)
+    app.include_router(trading_router.router, prefix=settings.api_prefix)
+    app.include_router(mt5_bridge_router.router, prefix=settings.api_prefix)
 
     return app
 

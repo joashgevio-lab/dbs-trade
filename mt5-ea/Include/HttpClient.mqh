@@ -46,6 +46,13 @@ public:
          return -1;
       }
 
+      // DBS-SEC-018: Enforce HTTPS transport for EA-Backend communication
+      if(StringFind(InpBackendBaseUrl, "https://") != 0)
+      {
+         Print("[DBS TRADE] Refusing non-HTTPS InpBackendBaseUrl. Configure an https:// endpoint.");
+         return -1;
+      }
+
       string url = InpBackendBaseUrl + endpoint;
       string path = ExtractPathFromUrl(url);
       string ts_str = IntegerToString((long)TimeGMT());

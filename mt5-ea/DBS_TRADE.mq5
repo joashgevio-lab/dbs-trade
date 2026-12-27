@@ -29,6 +29,7 @@ CDbsOrderExecutor g_executor;
 datetime g_last_heartbeat  = 0;
 datetime g_last_poll       = 0;
 datetime g_last_reconcile  = 0;
+datetime g_last_m1_bar     = 0;
 datetime g_last_m5_bar     = 0;
 
 string FormatIsoUtc(datetime t)
@@ -36,6 +37,40 @@ string FormatIsoUtc(datetime t)
    MqlDateTime dt;
    TimeToStruct(t, dt);
    return StringFormat("%04d-%02d-%02dT%02d:%02d:%02dZ", dt.year, dt.mon, dt.day, dt.hour, dt.min, dt.sec);
+}
+
+// DBS-SEC-009: Escape special JSON characters before interpolating into JSON payloads
+string JsonEscape(const string s)
+{
+   string out = "";
+   int len = StringLen(s);
+   for(int i = 0; i < len; i++)
+   {
+      ushort ch = StringGetCharacter(s, i);
+      if(ch == '\\') out += "\\\\";
+      else if(ch == '"') out += "\\\"";
+      else if(ch == '\r') out += "\\r";
+      else if(ch == '\n') out += "\\n";
+      else if(ch == '\t') out += "\\t";
+      else if(ch >= 32) out += ShortToString(ch);
+   }
+   return out;
+}
+
+// DBS-SEC-004: Parse backend ISO-8601 UTC expiry and convert to MT5 broker server time (TimeTradeServer)
+datetime ParseIsoUtcToBrokerTime(const string iso_utc)
+{
+   datetime fallback = TimeTradeServer() + 1800;
+   if(StringLen(iso_utc) < 19) return fallback;
+   string date_part = StringSubstr(iso_utc, 0, 10);
+   string time_part = StringSubstr(iso_utc, 11, 8);
+   StringReplace(date_part, "-", ".");
+   datetime parsed_utc = StringToTime(date_part + " " + time_part);
+   if(parsed_utc <= 0) return fallback;
+   long delta_sec = (long)(parsed_utc - TimeGMT());
+   if(delta_sec < 60) delta_sec = 60;
+   if(delta_sec > 86400 * 7) delta_sec = 86400 * 7;
+   return (datetime)((long)TimeTradeServer() + delta_sec);
 }
 
 //+------------------------------------------------------------------+
@@ -74,6 +109,7 @@ void SendClosedCandlesForTf(ENUM_TIMEFRAMES tf, const string tf_label, int count
 
 void SyncAllTimeframeCandles(int count)
 {
+   SendClosedCandlesForTf(PERIOD_M1,  "M1",  MathMin(count, 20));
    SendClosedCandlesForTf(PERIOD_M5,  "M5",  count);
    SendClosedCandlesForTf(PERIOD_M15, "M15", count);
    SendClosedCandlesForTf(PERIOD_H1,  "H1",  count);
@@ -156,8 +192,8 @@ void SendHeartbeat()
       "\"balance\":%.2f,\"equity\":%.2f,\"margin\":%.2f,\"free_margin\":%.2f,\"margin_level\":%.2f,"
       "\"floating_pl\":%.2f,\"open_positions_count\":%d,\"pending_orders_count\":%d,"
       "\"current_spread_points\":%I64d,\"current_bid\":%.5f,\"current_ask\":%.5f}",
-      InpVpsHostname,
-      DBS_EA_VERSION,
+      JsonEscape(InpVpsHostname),
+      JsonEscape(DBS_EA_VERSION),
       (int)TerminalInfoInteger(TERMINAL_BUILD),
       ping_ms,
       TerminalInfoInteger(TERMINAL_CONNECTED) ? "true" : "false",
@@ -204,7 +240,8 @@ void PollAndProcessCommands()
    cmd.stop_loss        = JsonGetDouble(obj, "stop_loss");
    cmd.take_profit      = JsonGetDouble(obj, "take_profit");
    cmd.deviation_points = (int)JsonGetDouble(obj, "deviation_points");
-   cmd.expires_at_utc   = TimeGMT() + 3600; // Default safety fallback if ISO parse unavailable
+   string exp_iso       = JsonGetString(obj, "expires_at_utc");
+   cmd.expires_at_utc   = ParseIsoUtcToBrokerTime(exp_iso);
 
    if(StringLen(cmd.command_id) == 0) return;
 
@@ -217,6 +254,8 @@ void PollAndProcessCommands()
    {
       if(g_executor.ExecutePendingLimit(cmd, g_store, ticket, retcode, msg))
          ack_status = "EXECUTED";
+      else if(msg == "DUPLICATE_COMMAND_BLOCKED_LOCALLY")
+         ack_status = "DUPLICATE";
       else
          ack_status = "REJECTED";
    }
@@ -237,9 +276,9 @@ void PollAndProcessCommands()
 
    string ack_body = StringFormat(
       "{\"status\":\"%s\",\"retcode\":%u,\"message\":\"%s\",\"broker_order_ticket\":%I64u}",
-      ack_status,
+      JsonEscape(ack_status),
       retcode,
-      msg,
+      JsonEscape(msg),
       ticket
    );
    string ack_resp = "";
@@ -251,6 +290,8 @@ void PollAndProcessCommands()
 //+------------------------------------------------------------------+
 int OnInit()
 {
+   // DBS-SEC-018: Seed PRNG for nonce generation
+   MathSrand((uint)(GetTickCount64() ^ (ulong)TimeLocal()));
    Print("[DBS TRADE] Initializing DBS_TRADE.mq5 v", DBS_EA_VERSION);
    g_store.LoadFromDisk();
    g_executor.Init();
@@ -260,6 +301,7 @@ int OnInit()
    SendHeartbeat();
    SendReconcileSnapshot(g_http, InpSymbol);
    SyncAllTimeframeCandles(60);
+   g_last_m1_bar = iTime(InpSymbol, PERIOD_M1, 1);
    g_last_m5_bar = iTime(InpSymbol, PERIOD_M5, 1);
    return(INIT_SUCCEEDED);
 }
@@ -280,6 +322,13 @@ void OnTimer()
    {
       SendHeartbeat();
       g_last_heartbeat = now;
+   }
+   // Push newly closed M1 candles strictly for stale-pending monitoring & rolling spread (NOT entry signal)
+   datetime latest_m1 = iTime(InpSymbol, PERIOD_M1, 1);
+   if(latest_m1 > 0 && latest_m1 != g_last_m1_bar)
+   {
+      g_last_m1_bar = latest_m1;
+      SendClosedCandlesForTf(PERIOD_M1, "M1", 3);
    }
    // Push newly closed candles whenever a new M5 closed bar completes
    datetime latest_m5 = iTime(InpSymbol, PERIOD_M5, 1);

@@ -25,33 +25,19 @@ const SESSION_ACCESS_KEY = 'dbs_trade_access_token';
 const SESSION_REFRESH_KEY = 'dbs_trade_refresh_token';
 const SERVER_URL_KEY = 'dbs_trade_server_url';
 
-interface NativeAndroidBridge {
-  isNativeAndroid: () => boolean;
-  httpRequest: (
-    reqId: string,
-    url: string,
-    method: string,
-    headersJson: string,
-    body: string
-  ) => void;
-  getAccessToken: () => string | null;
-  getRefreshToken: () => string | null;
-  saveTokens: (access: string, refresh: string) => void;
-  clearTokens: () => void;
-  getApiBaseUrl: () => string | null;
-  setApiBaseUrl: (url: string) => void;
-  saveFile?: (filename: string, mimeType: string, content: string) => boolean;
+interface NativeWebMessageBridge {
+  postMessage: (message: string) => void;
+  onmessage: ((event: MessageEvent) => void) | null;
 }
 
 declare global {
   interface Window {
-    DbsNativeBridge?: NativeAndroidBridge;
-    __dbsNativeHttpCallback?: (reqId: string, status: number, body: string, errorMsg: string) => void;
+    dbsNative?: NativeWebMessageBridge;
   }
 }
 
-function getNativeBridge(): NativeAndroidBridge | undefined {
-  return typeof window !== 'undefined' ? window.DbsNativeBridge : undefined;
+function getNativeMessageBridge(): NativeWebMessageBridge | undefined {
+  return typeof window !== 'undefined' ? window.dbsNative : undefined;
 }
 
 type PendingNativeReq = {
@@ -63,16 +49,29 @@ type PendingNativeReq = {
 const pendingNativeReqs = new Map<string, PendingNativeReq>();
 let nativeReqSeq = 0;
 
-if (typeof window !== 'undefined') {
-  window.__dbsNativeHttpCallback = (reqId: string, status: number, body: string, errorMsg: string) => {
-    const pending = pendingNativeReqs.get(reqId);
-    if (!pending) return;
-    pendingNativeReqs.delete(reqId);
-    window.clearTimeout(pending.timer);
-    if (errorMsg) {
-      pending.reject(new ApiError(status || 0, errorMsg));
-    } else {
-      pending.resolve({ status, body });
+if (typeof window !== 'undefined' && window.dbsNative) {
+  window.dbsNative.onmessage = (event: MessageEvent) => {
+    try {
+      const msg = JSON.parse(String(event.data || '{}')) as {
+        type?: string;
+        reqId?: string;
+        status?: number;
+        body?: string;
+        error?: string;
+      };
+      if (msg.type === 'httpResponse' && msg.reqId) {
+        const pending = pendingNativeReqs.get(msg.reqId);
+        if (!pending) return;
+        pendingNativeReqs.delete(msg.reqId);
+        window.clearTimeout(pending.timer);
+        if (msg.error) {
+          pending.reject(new ApiError(msg.status || 0, msg.error));
+        } else {
+          pending.resolve({ status: msg.status || 0, body: msg.body || '' });
+        }
+      }
+    } catch {
+      // ignore malformed native message
     }
   };
 }
@@ -86,54 +85,65 @@ export class ApiError extends Error {
 }
 
 export function getApiBaseUrl(): string {
-  const bridge = getNativeBridge();
-  const nativeUrl = bridge?.getApiBaseUrl();
-  const normalizedNative =
-    nativeUrl && !nativeUrl.includes('api.dbstrade.local') ? nativeUrl : null;
   const saved =
-    normalizedNative || sessionStorage.getItem(SERVER_URL_KEY) || localStorage.getItem(SERVER_URL_KEY);
+    sessionStorage.getItem(SERVER_URL_KEY) || localStorage.getItem(SERVER_URL_KEY);
   return (saved || DEFAULT_API_BASE).replace(/\/+$/, '');
 }
 
 export function setApiBaseUrl(url: string): void {
   const clean = url.trim().replace(/\/+$/, '');
+  let parsed: URL;
+  try {
+    parsed = new URL(clean);
+  } catch {
+    throw new Error('URL server tidak valid.');
+  }
+  const isDevLocal =
+    Boolean(import.meta.env.DEV) &&
+    parsed.protocol === 'http:' &&
+    (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1');
+  if (parsed.protocol !== 'https:' && !isDevLocal) {
+    throw new Error('Hanya URL server HTTPS yang diizinkan.');
+  }
   localStorage.setItem(SERVER_URL_KEY, clean);
   sessionStorage.setItem(SERVER_URL_KEY, clean);
-  getNativeBridge()?.setApiBaseUrl(clean);
+  getNativeMessageBridge()?.postMessage(
+    JSON.stringify({ type: 'setApiBaseUrl', url: clean })
+  );
 }
 
 export function getAccessToken(): string | null {
-  const mem = sessionStorage.getItem(SESSION_ACCESS_KEY);
-  if (mem) return mem;
-  const nativeTok = getNativeBridge()?.getAccessToken() || null;
-  if (nativeTok) sessionStorage.setItem(SESSION_ACCESS_KEY, nativeTok);
-  return nativeTok;
+  return sessionStorage.getItem(SESSION_ACCESS_KEY);
 }
 
 export function getRefreshToken(): string | null {
-  const mem = sessionStorage.getItem(SESSION_REFRESH_KEY);
-  if (mem) return mem;
-  const nativeTok = getNativeBridge()?.getRefreshToken() || null;
-  if (nativeTok) sessionStorage.setItem(SESSION_REFRESH_KEY, nativeTok);
-  return nativeTok;
+  return sessionStorage.getItem(SESSION_REFRESH_KEY);
 }
 
 export function saveTokens(tokens: TokenResponse): void {
   sessionStorage.setItem(SESSION_ACCESS_KEY, tokens.access_token);
   sessionStorage.setItem(SESSION_REFRESH_KEY, tokens.refresh_token);
-  getNativeBridge()?.saveTokens(tokens.access_token, tokens.refresh_token);
+  getNativeMessageBridge()?.postMessage(
+    JSON.stringify({
+      type: 'saveTokens',
+      accessToken: tokens.access_token,
+      refreshToken: tokens.refresh_token,
+    })
+  );
 }
 
 export function clearTokens(): void {
   sessionStorage.removeItem(SESSION_ACCESS_KEY);
   sessionStorage.removeItem(SESSION_REFRESH_KEY);
-  getNativeBridge()?.clearTokens();
+  getNativeMessageBridge()?.postMessage(JSON.stringify({ type: 'clearTokens' }));
 }
 
 export function downloadTextFile(filename: string, mimeType: string, content: string): void {
-  const bridge = getNativeBridge();
-  if (bridge?.saveFile) {
-    bridge.saveFile(filename, mimeType, content);
+  const bridge = getNativeMessageBridge();
+  if (bridge) {
+    bridge.postMessage(
+      JSON.stringify({ type: 'saveFile', filename, mimeType, content })
+    );
     return;
   }
   const blob = new Blob([content], { type: `${mimeType};charset=utf-8;` });
@@ -152,8 +162,8 @@ async function rawHttpCall(
   body: string | undefined,
   timeoutMs: number
 ): Promise<{ status: number; body: string }> {
-  const bridge = getNativeBridge();
-  if (bridge?.isNativeAndroid?.()) {
+  const bridge = getNativeMessageBridge();
+  if (bridge) {
     const reqId = `nat_${++nativeReqSeq}_${Date.now()}`;
     return new Promise((resolve, reject) => {
       const timer = window.setTimeout(() => {
@@ -162,7 +172,17 @@ async function rawHttpCall(
       }, timeoutMs);
       pendingNativeReqs.set(reqId, { resolve, reject, timer });
       try {
-        bridge.httpRequest(reqId, url, method, JSON.stringify(headers), body ?? '');
+        // Native bridge injects Authorization Bearer header from Keystore (DBS-SEC-005)
+        bridge.postMessage(
+          JSON.stringify({
+            type: 'httpRequest',
+            reqId,
+            url,
+            method,
+            headers,
+            body: body ?? '',
+          })
+        );
       } catch (e) {
         pendingNativeReqs.delete(reqId);
         window.clearTimeout(timer);
@@ -491,44 +511,75 @@ export class DbsWebSocketManager {
 
   connect(): void {
     const token = getAccessToken();
-    if (!token) {
+    if (!token && !getNativeMessageBridge()) {
       this.onStatus(false);
       return;
     }
     this.intentionallyClosed = false;
     this.cleanupSocket();
 
-    const wsBase = getApiBaseUrl()
-      .replace(/^https:\/\//, 'wss://')
-      .replace(/^http:\/\//, 'ws://');
+    void this.connectWithTicket();
+  }
 
-    const socket = new WebSocket(`${wsBase}/ws?token=${encodeURIComponent(token)}`);
-    this.ws = socket;
-
-    socket.onopen = () => {
-      this.retryAttempt = 0;
-      this.onStatus(true);
-    };
-
-    socket.onmessage = (msg) => {
-      try {
-        const parsed = JSON.parse(msg.data);
-        if (parsed && typeof parsed.event === 'string') {
-          this.onEvent(parsed);
-        }
-      } catch {
-        // ignore ping/pong text
+  private async connectWithTicket(): Promise<void> {
+    try {
+      // DBS-SEC-014: Exchange Bearer token for a short-lived single-use WS ticket
+      const res = await rawHttpCall(
+        `${getApiBaseUrl()}/auth/ws-ticket`,
+        'POST',
+        {
+          'Content-Type': 'application/json',
+          ...(getAccessToken() ? { Authorization: `Bearer ${getAccessToken()}` } : {}),
+        },
+        '{}',
+        8000
+      );
+      if (this.intentionallyClosed || res.status < 200 || res.status >= 300) {
+        this.onStatus(false);
+        if (!this.intentionallyClosed) this.scheduleReconnect();
+        return;
       }
-    };
+      const parsed = JSON.parse(res.body) as { ticket?: string };
+      if (!parsed.ticket) {
+        this.onStatus(false);
+        return;
+      }
 
-    socket.onclose = () => {
+      const wsBase = getApiBaseUrl()
+        .replace(/^https:\/\//, 'wss://')
+        .replace(/^http:\/\//, 'ws://');
+
+      const socket = new WebSocket(`${wsBase}/ws?ticket=${encodeURIComponent(parsed.ticket)}`);
+      this.ws = socket;
+
+      socket.onopen = () => {
+        this.retryAttempt = 0;
+        this.onStatus(true);
+      };
+
+      socket.onmessage = (msg) => {
+        try {
+          const ev = JSON.parse(msg.data);
+          if (ev && typeof ev.event === 'string') {
+            this.onEvent(ev);
+          }
+        } catch {
+          // ignore ping/pong text
+        }
+      };
+
+      socket.onclose = () => {
+        this.onStatus(false);
+        if (!this.intentionallyClosed) this.scheduleReconnect();
+      };
+
+      socket.onerror = () => {
+        this.onStatus(false);
+      };
+    } catch {
       this.onStatus(false);
       if (!this.intentionallyClosed) this.scheduleReconnect();
-    };
-
-    socket.onerror = () => {
-      this.onStatus(false);
-    };
+    }
   }
 
   private scheduleReconnect(): void {

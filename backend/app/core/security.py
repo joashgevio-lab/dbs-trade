@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import ipaddress
 import secrets
+import socket
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from urllib.parse import urlparse
 
 import jwt
 from argon2 import PasswordHasher
@@ -136,3 +139,51 @@ def verify_ea_signature(
         body=body,
     )
     return hmac.compare_digest(expected, provided_signature.strip().lower())
+
+
+def validate_custom_ai_base_url(url: str, *, provider_slug: str) -> str:
+    """Validate user-supplied AI custom_base_url against SSRF (DBS-SEC-013).
+
+    Only permitted for `provider_slug == 'custom'`, requires `https://`, no embedded credentials,
+    and resolves DNS to verify all target IPs are globally routable.
+    """
+    if provider_slug != "custom":
+        raise ValueError("custom_base_url is only permitted for the 'custom' AI provider")
+
+    clean = url.strip().rstrip("/")
+    parsed = urlparse(clean)
+    if parsed.scheme.lower() != "https":
+        raise ValueError("custom_base_url must use https://")
+    if parsed.username or parsed.password:
+        raise ValueError("custom_base_url must not contain embedded credentials")
+    host = (parsed.hostname or "").strip().lower()
+    if not host or host in {"localhost", "localhost.localdomain"} or host.endswith(".local"):
+        raise ValueError("custom_base_url host is not permitted")
+
+    # Direct IP literal check first
+    try:
+        ip_obj = ipaddress.ip_address(host)
+        if not ip_obj.is_global:
+            raise ValueError("custom_base_url must resolve to a public global IP address")
+        return clean
+    except ValueError as exc:
+        if "public global IP" in str(exc):
+            raise
+
+    # DNS resolution check (reject private/loopback/link-local/reserved IPs)
+    port = parsed.port or 443
+    try:
+        addr_infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise ValueError(f"Unable to resolve custom_base_url host: {host}") from exc
+
+    if not addr_infos:
+        raise ValueError(f"No IP addresses resolved for custom_base_url host: {host}")
+
+    for info in addr_infos:
+        ip_str = str(info[4][0])
+        ip_obj = ipaddress.ip_address(ip_str)
+        if not ip_obj.is_global:
+            raise ValueError("custom_base_url resolved to a non-global/private IP address")
+
+    return clean

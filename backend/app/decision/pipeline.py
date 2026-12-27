@@ -219,7 +219,11 @@ async def run_decision_pipeline(
         max_weekly_loss_pct=risk_setting.max_weekly_loss_pct if risk_setting else None,
         max_drawdown_pct=risk_setting.max_drawdown_pct if risk_setting else None,
         max_consecutive_losses=risk_setting.max_consecutive_losses if risk_setting else None,
-        max_spread_points=risk_setting.max_spread_points if risk_setting else mode_config.max_spread_points,
+        max_spread_points=(
+            min(risk_setting.max_spread_points, float(setup.diagnostics.get("effective_spread_limit", mode_config.max_spread_points)))
+            if (risk_setting and risk_setting.max_spread_points is not None)
+            else float(setup.diagnostics.get("effective_spread_limit", mode_config.max_spread_points))
+        ),
         max_margin_usage_pct=risk_setting.max_margin_usage_pct if risk_setting else None,
         min_margin_level_pct=risk_setting.min_margin_level_pct if risk_setting else None,
         allow_overnight=risk_setting.allow_overnight if risk_setting else mode_config.allow_overnight,

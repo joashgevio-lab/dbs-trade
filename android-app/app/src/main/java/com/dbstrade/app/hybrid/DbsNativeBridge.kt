@@ -6,10 +6,13 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
-import android.webkit.JavascriptInterface
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.widget.Toast
+import androidx.webkit.JavaScriptReplyProxy
+import androidx.webkit.WebMessageCompat
+import androidx.webkit.WebViewCompat
+import com.dbstrade.app.BuildConfig
 import com.dbstrade.app.core.security.SecureTokenStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -108,17 +111,17 @@ object DbsWebAssetInterceptor {
 }
 
 /**
- * Secure native Android bridge for DBS TRADE V2.0 PRO Hybrid APK.
- * - Executes HTTPS backend calls via OkHttp (avoids WebView CORS blocks while enforcing TLS).
- * - Persists JWT/Refresh tokens in Android Keystore-backed EncryptedSharedPreferences.
- * - Never stores AI provider API keys or MT5 broker credentials on-device.
+ * Origin-restricted WebMessageListener bridge for DBS TRADE Hybrid APK (DBS-SEC-005).
+ * - Bound strictly to https://appassets.dbs.local via WebViewCompat.addWebMessageListener.
+ * - Never exposes raw access/refresh tokens back to JavaScript; injects Bearer token natively.
+ * - Enforces HTTPS and BuildConfig.ALLOWED_API_HOSTS allowlist for all outbound HTTP requests.
  */
 class DbsNativeBridge(
     private val context: Context,
     private val webView: WebView,
     private val tokenStore: SecureTokenStore,
     private val scope: CoroutineScope
-) {
+) : WebViewCompat.WebMessageListener {
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(35, TimeUnit.SECONDS)
@@ -126,36 +129,67 @@ class DbsNativeBridge(
         .retryOnConnectionFailure(true)
         .build()
 
-    @JavascriptInterface
-    fun isNativeAndroid(): Boolean = true
+    private val allowedHosts: Set<String> = BuildConfig.ALLOWED_API_HOSTS
+        .split(",")
+        .map { it.trim().lowercase() }
+        .filter { it.isNotBlank() }
+        .toSet()
 
-    @JavascriptInterface
-    fun getAccessToken(): String? = tokenStore.accessToken
-
-    @JavascriptInterface
-    fun getRefreshToken(): String? = tokenStore.refreshToken
-
-    @JavascriptInterface
-    fun saveTokens(access: String, refresh: String) {
-        tokenStore.accessToken = access
-        tokenStore.refreshToken = refresh
+    private fun isAllowedBackendUrl(rawUrl: String): Boolean {
+        val parsed = runCatching { Uri.parse(rawUrl) }.getOrNull() ?: return false
+        val scheme = parsed.scheme?.lowercase() ?: return false
+        val host = parsed.host?.lowercase() ?: return false
+        if (BuildConfig.DEBUG && scheme == "http" && (host == "localhost" || host == "127.0.0.1" || host == "10.0.2.2")) {
+            return true
+        }
+        return scheme == "https" && host in allowedHosts
     }
 
-    @JavascriptInterface
-    fun clearTokens() {
-        tokenStore.clearSession()
+    override fun onPostMessage(
+        view: WebView,
+        message: WebMessageCompat,
+        sourceOrigin: Uri,
+        isMainFrame: Boolean,
+        replyProxy: JavaScriptReplyProxy
+    ) {
+        if (!isMainFrame || sourceOrigin.scheme != "https" || !sourceOrigin.host.equals(DbsWebAssetInterceptor.VIRTUAL_HOST, ignoreCase = true)) {
+            return
+        }
+        val data = message.data ?: return
+        val json = runCatching { JSONObject(data) }.getOrNull() ?: return
+        when (json.optString("type")) {
+            "saveTokens" -> {
+                val access = json.optString("accessToken", "")
+                val refresh = json.optString("refreshToken", "")
+                if (access.isNotBlank()) tokenStore.accessToken = access
+                if (refresh.isNotBlank()) tokenStore.refreshToken = refresh
+            }
+            "clearTokens" -> tokenStore.clearSession()
+            "setApiBaseUrl" -> {
+                val url = json.optString("url", "")
+                if (isAllowedBackendUrl(url)) {
+                    tokenStore.apiBaseUrl = url
+                }
+            }
+            "saveFile" -> {
+                saveFile(
+                    json.optString("filename", "dbs-trade-export.csv"),
+                    json.optString("mimeType", "text/plain"),
+                    json.optString("content", "")
+                )
+            }
+            "httpRequest" -> {
+                val reqId = json.optString("reqId", "")
+                val url = json.optString("url", "")
+                val method = json.optString("method", "GET")
+                val headersObj = json.optJSONObject("headers")
+                val body = json.optString("body", "")
+                executeNativeHttp(reqId, url, method, headersObj, body, replyProxy)
+            }
+        }
     }
 
-    @JavascriptInterface
-    fun getApiBaseUrl(): String = tokenStore.apiBaseUrl
-
-    @JavascriptInterface
-    fun setApiBaseUrl(url: String) {
-        tokenStore.apiBaseUrl = url
-    }
-
-    @JavascriptInterface
-    fun saveFile(filename: String, mimeType: String, content: String): Boolean {
+    private fun saveFile(filename: String, mimeType: String, content: String): Boolean {
         val safeName = filename.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "dbs-trade-export.csv" }
         return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -185,21 +219,17 @@ class DbsNativeBridge(
         }
     }
 
-    @JavascriptInterface
-    fun httpRequest(
+    private fun executeNativeHttp(
         reqId: String,
         url: String,
         method: String,
-        headersJson: String,
-        body: String
+        headersObj: JSONObject?,
+        body: String,
+        replyProxy: JavaScriptReplyProxy
     ) {
         scope.launch(Dispatchers.IO) {
-            val parsed = runCatching { Uri.parse(url) }.getOrNull()
-            val scheme = parsed?.scheme?.lowercase() ?: ""
-            val host = parsed?.host?.lowercase() ?: ""
-            val allowedHttpLocal = scheme == "http" && (host == "localhost" || host == "127.0.0.1" || host == "10.0.2.2")
-            if (scheme != "https" && !allowedHttpLocal) {
-                deliverResponse(reqId, 0, "", "Only HTTPS backend URLs are permitted (or localhost for local testing).")
+            if (!isAllowedBackendUrl(url)) {
+                deliverResponse(replyProxy, reqId, 0, "", "Blocked disallowed backend host or non-HTTPS URL.")
                 return@launch
             }
 
@@ -207,16 +237,21 @@ class DbsNativeBridge(
                 val upperMethod = method.uppercase()
                 val reqBuilder = Request.Builder().url(url)
 
-                val headersObj = runCatching { JSONObject(headersJson) }.getOrNull()
                 if (headersObj != null) {
                     val keys = headersObj.keys()
                     while (keys.hasNext()) {
                         val k = keys.next()
+                        if (k.equals("Authorization", ignoreCase = true)) continue
                         val v = headersObj.optString(k, "")
                         if (k.isNotBlank() && v.isNotBlank()) {
                             reqBuilder.header(k, v)
                         }
                     }
+                }
+                // Inject Authorization Bearer token natively from Keystore-backed store
+                val tok = tokenStore.accessToken
+                if (!tok.isNullOrBlank()) {
+                    reqBuilder.header("Authorization", "Bearer $tok")
                 }
 
                 when (upperMethod) {
@@ -239,19 +274,30 @@ class DbsNativeBridge(
 
                 httpClient.newCall(reqBuilder.build()).execute().use { resp ->
                     val respText = resp.body?.string() ?: ""
-                    deliverResponse(reqId, resp.code, respText, "")
+                    deliverResponse(replyProxy, reqId, resp.code, respText, "")
                 }
             } catch (e: Exception) {
-                deliverResponse(reqId, 0, "", e.message ?: "Network error contacting backend")
+                deliverResponse(replyProxy, reqId, 0, "", e.message ?: "Network error contacting backend")
             }
         }
     }
 
-    private fun deliverResponse(reqId: String, status: Int, body: String, errorMsg: String) {
-        val js = "window.__dbsNativeHttpCallback && window.__dbsNativeHttpCallback(" +
-            "${JSONObject.quote(reqId)}, $status, ${JSONObject.quote(body)}, ${JSONObject.quote(errorMsg)});"
+    private fun deliverResponse(
+        replyProxy: JavaScriptReplyProxy,
+        reqId: String,
+        status: Int,
+        body: String,
+        errorMsg: String
+    ) {
+        val payload = JSONObject().apply {
+            put("type", "httpResponse")
+            put("reqId", reqId)
+            put("status", status)
+            put("body", body)
+            put("error", errorMsg)
+        }.toString()
         webView.post {
-            webView.evaluateJavascript(js, null)
+            runCatching { replyProxy.postMessage(payload) }
         }
     }
 

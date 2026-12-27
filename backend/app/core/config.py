@@ -62,7 +62,7 @@ class Settings(BaseSettings):
         return value
 
     @model_validator(mode="after")
-    def normalize_paas_urls(self) -> Settings:
+    def normalize_and_validate_security(self) -> Settings:
         # Support standard PaaS env vars (Render / Railway) if DBS_* not explicitly provided
         if "DBS_DATABASE_URL" not in os.environ and os.environ.get("DATABASE_URL"):
             self.database_url = os.environ["DATABASE_URL"]
@@ -74,6 +74,30 @@ class Settings(BaseSettings):
             self.database_url = self.database_url.replace("postgres://", "postgresql+psycopg://", 1)
         elif self.database_url.startswith("postgresql://"):
             self.database_url = self.database_url.replace("postgresql://", "postgresql+psycopg://", 1)
+
+        # DBS-SEC-011: Reject weak/default dev secrets in staging and production
+        if self.env in {"production", "staging"}:
+            weak_markers = ("dev-only", "change-me", "insecure", "placeholder")
+            jwt_lower = self.jwt_secret_key.lower()
+            if len(self.jwt_secret_key) < 32 or any(m in jwt_lower for m in weak_markers):
+                raise ValueError(
+                    "DBS_JWT_SECRET_KEY must be a strong secret (>=32 chars, non-default) in staging/production"
+                )
+            enc_lower = self.secret_encryption_key.lower()
+            if len(self.secret_encryption_key) < 32 or any(m in enc_lower for m in weak_markers):
+                raise ValueError(
+                    "DBS_SECRET_ENCRYPTION_KEY must be a valid 32-byte urlsafe base64 Fernet key in staging/production"
+                )
+            try:
+                decoded = base64.urlsafe_b64decode(self.secret_encryption_key.encode("utf-8"))
+            except Exception as exc:
+                raise ValueError(
+                    "DBS_SECRET_ENCRYPTION_KEY must be a valid urlsafe base64 Fernet key in staging/production"
+                ) from exc
+            if len(decoded) != 32:
+                raise ValueError(
+                    "DBS_SECRET_ENCRYPTION_KEY must decode to exactly 32 bytes (Fernet key) in staging/production"
+                )
         return self
 
     @property
@@ -88,8 +112,9 @@ class Settings(BaseSettings):
             if len(decoded) == 32:
                 return raw
         except ValueError:
-            # Non-Fernet seed string: derive a deterministic 32-byte key via SHA-256
             decoded = b""
+        if self.env in {"production", "staging"}:
+            raise ValueError("Invalid Fernet key in staging/production; SHA-256 fallback is disabled")
         digest = hashlib.sha256(raw).digest()
         return base64.urlsafe_b64encode(digest)
 

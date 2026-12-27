@@ -72,7 +72,7 @@ class RiskSettingsUpdate(BaseModel):
     emergency_close_positions_policy: str = Field(
         default="MANUAL_CONFIRM", pattern="^(MANUAL_CONFIRM|AUTO_ON_EMERGENCY)$"
     )
-    confirm_risk_parameters: bool = True
+    confirm_risk_parameters: bool = False
 
 
 class LotSettingsUpdate(BaseModel):
@@ -81,7 +81,7 @@ class LotSettingsUpdate(BaseModel):
     manual_lot_size: float | None = Field(default=None, gt=0.0, le=100.0)
     auto_lot_basis: str = Field(default="EQUITY", pattern="^(BALANCE|EQUITY)$")
     auto_risk_percent: float | None = Field(default=None, gt=0.0, le=10.0)
-    confirm_lot_parameters: bool = True
+    confirm_lot_parameters: bool = False
 
 
 class TradingToggleRequest(BaseModel):
@@ -758,9 +758,34 @@ async def emergency_stop(
 
     active_cycle = await trade_cycle_manager.get_active_cycle(db, acct.id)
     queued_commands: list[str] = []
+    cancelled_in_flight: list[str] = []
+
+    # DBS-SEC-001: Immediately cancel all in-flight PLACE_PENDING_LIMIT commands
+    inflight_res = await db.execute(
+        select(TradeCommand).where(
+            TradeCommand.broker_account_id == acct.id,
+            TradeCommand.action == "PLACE_PENDING_LIMIT",
+            TradeCommand.status.in_(["CREATED", "DISPATCHED"]),
+        )
+    )
+    for inflight_cmd in inflight_res.scalars().all():
+        inflight_cmd.status = "CANCELLED"
+        inflight_cmd.ea_message = "CANCELLED_BY_EMERGENCY_STOP"
+        cancelled_in_flight.append(inflight_cmd.command_id)
 
     if active_cycle is not None:
-        if payload.cancel_pending_orders and active_cycle.state == CycleState.ORDER_PENDING.value:
+        if active_cycle.state in (
+            CycleState.CANDIDATE_DETECTED.value,
+            CycleState.AI_PENDING.value,
+            CycleState.APPROVED.value,
+        ):
+            await trade_cycle_manager.transition(
+                db,
+                active_cycle,
+                CycleState.REJECTED,
+                reason="EMERGENCY_STOP_CANCELLED_PRE_BROKER_CYCLE",
+            )
+        elif payload.cancel_pending_orders and active_cycle.state == CycleState.ORDER_PENDING.value:
             cmd = TradeCommand(
                 command_id=f"cmd_{uuid.uuid4().hex[:16]}",
                 idempotency_key=f"emg_cancel:{active_cycle.id}:{uuid.uuid4().hex[:8]}",
@@ -801,7 +826,7 @@ async def emergency_stop(
         severity="CRITICAL",
         title="DBS TRADE Emergency Stop Diaktifkan",
         message=payload.reason,
-        metadata={"queued_commands": queued_commands},
+        metadata={"queued_commands": queued_commands, "cancelled_in_flight": cancelled_in_flight},
     )
     await record_audit(
         db,

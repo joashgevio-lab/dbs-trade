@@ -2,30 +2,38 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.audit.service import create_notification, record_audit
 from app.auth.dependencies import get_current_user, get_owned_account
+from app.core.config import get_settings
 from app.core.security import SecretCipher, generate_secure_token
-from app.database.session import get_db
+from app.database.session import AsyncSessionLocal, get_db
 from app.decision.pipeline import run_decision_pipeline
 from app.market_data.validator import Candle
 from app.models.entities import (
     AccountSnapshot,
+    BrokerAccount,
     Deal,
+    EAProcessedEvent,
     LotSetting,
     MarketData,
     MT5Connection,
     PendingOrder,
     Position,
     RiskSetting,
+    Strategy,
+    StrategyModeProfile,
     TradeCommand,
     TradeCycle,
     User,
@@ -34,17 +42,200 @@ from app.models.entities import (
 from app.monitoring.ws_hub import ws_hub
 from app.mt5_bridge.auth import EAAuthContext, verify_ea_request
 from app.mt5_bridge.reconciler import reconcile_mt5_snapshot
-from app.strategies.modes import default_mode_configs
+from app.strategies.execution.stale_pending import evaluate_stale_pending
+from app.strategies.modes import resolve_mode_config
+from app.strategies.smc.indicators import compute_atr
 from app.trade_cycle.manager import CycleState, trade_cycle_manager
 
+logger = logging.getLogger(__name__)
 router = APIRouter(tags=["MT5 Bridge & EA"])
 
-# Track processed EA event idempotency keys in memory (and via DB constraints for deals/orders)
-_processed_ea_event_keys: set[str] = set()
+# Per-account async lock to serialize background pipeline & stale-pending evaluation
+_account_eval_locks: dict[str, asyncio.Lock] = {}
+_background_tasks: set[asyncio.Task[Any]] = set()
 
+
+def _get_account_eval_lock(account_id: str) -> asyncio.Lock:
+    lock = _account_eval_locks.get(account_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _account_eval_locks[account_id] = lock
+    return lock
+
+
+async def _load_account_tf_candles(
+    db: AsyncSession,
+    *,
+    account_id: str,
+    symbol: str,
+    tf_name: str,
+    limit: int = 80,
+) -> list[Candle]:
+    """Load strictly closed candles for a specific broker account and timeframe."""
+    q = await db.execute(
+        select(MarketData)
+        .where(
+            MarketData.broker_account_id == account_id,
+            MarketData.symbol == symbol,
+            MarketData.timeframe == tf_name,
+            MarketData.is_closed.is_(True),
+        )
+        .order_by(MarketData.candle_time_utc.desc())
+        .limit(limit)
+    )
+    rows = list(reversed(q.scalars().all()))
+    return [
+        Candle(
+            time_utc=r.candle_time_utc if r.candle_time_utc.tzinfo else r.candle_time_utc.replace(tzinfo=UTC),
+            open=r.open,
+            high=r.high,
+            low=r.low,
+            close=r.close,
+            tick_volume=int(r.tick_volume),
+            spread_points=float(r.spread_points or 0.0),
+            is_closed=True,
+        )
+        for r in rows
+    ]
+
+
+async def _run_post_market_data_evaluation(account_id: str, inserted_tfs: set[str]) -> None:
+    """Run stale-pending check or decision pipeline asynchronously without blocking EA HTTP requests."""
+    lock = _get_account_eval_lock(account_id)
+    if lock.locked():
+        return
+
+    async with lock:
+        try:
+            async with AsyncSessionLocal() as db:
+                acct = await db.get(BrokerAccount, account_id)
+                if acct is None or not acct.auto_trading_enabled or acct.emergency_stop_active:
+                    return
+
+                mt5_res = await db.execute(
+                    select(MT5Connection).where(MT5Connection.broker_account_id == acct.id)
+                )
+                mt5_conn = mt5_res.scalar_one_or_none()
+
+                # Load user's custom StrategyModeProfile from DB if present, merged onto safe defaults
+                prof_res = await db.execute(
+                    select(StrategyModeProfile)
+                    .join(Strategy, StrategyModeProfile.strategy_id == Strategy.id)
+                    .where(
+                        Strategy.user_id == acct.user_id,
+                        Strategy.is_active.is_(True),
+                        StrategyModeProfile.mode == acct.active_mode,
+                    )
+                    .limit(1)
+                )
+                db_profile = prof_res.scalar_one_or_none()
+                mode_cfg = resolve_mode_config(acct.active_mode, db_profile)
+
+                entry_bars = await _load_account_tf_candles(
+                    db, account_id=acct.id, symbol=acct.active_symbol, tf_name=mode_cfg.entry_timeframe
+                )
+                if len(entry_bars) < 15:
+                    return
+
+                # 1. Check active cycle first: if ORDER_PENDING, evaluate stale pending invalidation
+                active_cycle = await trade_cycle_manager.get_active_cycle(db, acct.id)
+                if active_cycle is not None:
+                    if active_cycle.state == CycleState.ORDER_PENDING.value:
+                        pend_res = await db.execute(
+                            select(PendingOrder)
+                            .where(
+                                PendingOrder.trade_cycle_id == active_cycle.id,
+                                PendingOrder.status == "PLACED",
+                            )
+                            .limit(1)
+                        )
+                        pend = pend_res.scalar_one_or_none()
+                        if pend is not None:
+                            # Latest closed close from M1 (if available) or entry timeframe
+                            m1_bars = await _load_account_tf_candles(
+                                db, account_id=acct.id, symbol=acct.active_symbol, tf_name="M1", limit=5
+                            )
+                            latest_close = m1_bars[-1].close if m1_bars else entry_bars[-1].close
+                            atr_val = compute_atr(entry_bars, period=mode_cfg.atr_period)
+                            tf_minutes = {"M1": 1, "M5": 5, "M15": 15, "H1": 60, "H4": 240, "D1": 1440}.get(
+                                mode_cfg.entry_timeframe, 5
+                            )
+                            placed_at = (
+                                pend.created_at
+                                if pend.created_at.tzinfo
+                                else pend.created_at.replace(tzinfo=UTC)
+                            )
+                            bars_elapsed = max(0, int((datetime.now(UTC) - placed_at).total_seconds() // (tf_minutes * 60)))
+                            stale = evaluate_stale_pending(
+                                order_type=pend.order_type,
+                                entry_price=pend.price_open,
+                                stop_loss=pend.sl,
+                                current_close=latest_close,
+                                atr=atr_val,
+                                bars_elapsed=bars_elapsed,
+                                max_pending_bars=mode_cfg.stale_pending_max_bars,
+                                runaway_atr_mult=mode_cfg.stale_pending_runaway_atr,
+                            )
+                            if stale.should_cancel:
+                                idem_key = f"stale_cancel:{active_cycle.id}"
+                                existing_cancel = await db.execute(
+                                    select(TradeCommand.id).where(TradeCommand.idempotency_key == idem_key)
+                                )
+                                if existing_cancel.scalar_one_or_none() is None:
+                                    db.add(
+                                        TradeCommand(
+                                            command_id=f"cmd_{uuid.uuid4().hex[:16]}",
+                                            idempotency_key=idem_key,
+                                            trade_cycle_id=active_cycle.id,
+                                            broker_account_id=acct.id,
+                                            setup_id=active_cycle.setup_id,
+                                            action="CANCEL_PENDING",
+                                            symbol=active_cycle.symbol,
+                                            expires_at=datetime.now(UTC) + timedelta(minutes=10),
+                                            status="CREATED",
+                                            comment=f"DBS STALE CANCEL: {stale.reason or 'STALE'}"[:64],
+                                        )
+                                    )
+                                    await db.commit()
+                    return
+
+                # 2. IDLE -> Only evaluate new entry setup when the mode's entry timeframe closed
+                if mode_cfg.entry_timeframe not in inserted_tfs:
+                    return
+
+                conf_bars = await _load_account_tf_candles(
+                    db, account_id=acct.id, symbol=acct.active_symbol, tf_name=mode_cfg.confirmation_timeframe
+                )
+                htf_bars = await _load_account_tf_candles(
+                    db, account_id=acct.id, symbol=acct.active_symbol, tf_name=mode_cfg.higher_timeframe
+                )
+                snap_res = await db.execute(
+                    select(AccountSnapshot)
+                    .where(AccountSnapshot.broker_account_id == acct.id)
+                    .order_by(AccountSnapshot.created_at.desc())
+                    .limit(1)
+                )
+                risk_res = await db.execute(select(RiskSetting).where(RiskSetting.broker_account_id == acct.id))
+                lot_res = await db.execute(select(LotSetting).where(LotSetting.broker_account_id == acct.id))
+                await run_decision_pipeline(
+                    db,
+                    account=acct,
+                    mt5_conn=mt5_conn,
+                    latest_snapshot=snap_res.scalar_one_or_none(),
+                    risk_setting=risk_res.scalar_one_or_none(),
+                    lot_setting=lot_res.scalar_one_or_none(),
+                    mode_config=mode_cfg,
+                    entry_candles=entry_bars,
+                    confirmation_candles=conf_bars,
+                    higher_tf_candles=htf_bars,
+                )
+                await db.commit()
+        except Exception:
+            logger.exception("Async post-market-data evaluation failed for account %s", account_id)
 
 def clear_processed_event_keys() -> None:
-    _processed_ea_event_keys.clear()
+    """No-op compatibility hook: EA event dedup is now persisted in PostgreSQL/SQLite (DBS-SEC-003)."""
+    return None
 
 
 class MT5ConnectRequest(BaseModel):
@@ -108,7 +299,7 @@ class EAMarketDataPayload(BaseModel):
 
 
 class EACommandAckPayload(BaseModel):
-    status: str = Field(pattern="^(EXECUTED|REJECTED|EXPIRED|FAILED)$")
+    status: str = Field(pattern="^(EXECUTED|REJECTED|EXPIRED|FAILED|DUPLICATE)$")
     retcode: int
     message: str = ""
     broker_order_ticket: int | None = None
@@ -283,10 +474,47 @@ async def resolve_error_lock(
 
     mt5_res = await db.execute(select(MT5Connection).where(MT5Connection.broker_account_id == acct.id))
     mt5 = mt5_res.scalar_one_or_none()
-    if mt5 is None or mt5.reconciliation_status != "OK":
+    now = datetime.now(UTC)
+    settings = get_settings()
+    if mt5 is None or mt5.reconciliation_status != "OK" or mt5.last_reconciliation_at is None:
         raise HTTPException(
             status_code=400,
             detail="Cannot clear ERROR_LOCKED until MT5 reconciliation confirms OK with 0 exposure.",
+        )
+
+    # DBS-SEC-015: Ensure reconciliation is fresh and occurred AFTER the cycle was locked
+    last_rec = (
+        mt5.last_reconciliation_at
+        if mt5.last_reconciliation_at.tzinfo
+        else mt5.last_reconciliation_at.replace(tzinfo=UTC)
+    )
+    locked_at = (
+        cycle.locked_at
+        if cycle.locked_at.tzinfo
+        else cycle.locked_at.replace(tzinfo=UTC)
+    )
+    if last_rec <= locked_at or (now - last_rec).total_seconds() > settings.ea_heartbeat_stale_seconds:
+        raise HTTPException(
+            status_code=400,
+            detail="Cannot clear ERROR_LOCKED: MT5 reconciliation snapshot is stale or predates the error lock.",
+        )
+
+    open_pos_res = await db.execute(
+        select(Position.id).where(
+            Position.broker_account_id == acct.id,
+            Position.status.in_(["OPEN", "PARTIAL"]),
+        )
+    )
+    open_pend_res = await db.execute(
+        select(PendingOrder.id).where(
+            PendingOrder.broker_account_id == acct.id,
+            PendingOrder.status == "PLACED",
+        )
+    )
+    if open_pos_res.first() is not None or open_pend_res.first() is not None:
+        raise HTTPException(
+            status_code=400,
+            detail="Cannot clear ERROR_LOCKED while active positions or pending orders exist in DB.",
         )
 
     await trade_cycle_manager.transition(
@@ -386,14 +614,17 @@ async def ea_market_data(
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     inserted = 0
+    inserted_tfs: set[str] = set()
     for c in payload.candles:
         if not c.is_closed:
             continue
         ts = c.candle_time_utc if c.candle_time_utc.tzinfo else c.candle_time_utc.replace(tzinfo=UTC)
+        tf_upper = c.timeframe.upper()
         exists = await db.execute(
             select(MarketData.id).where(
+                MarketData.broker_account_id == ctx.account.id,
                 MarketData.symbol == payload.symbol.upper(),
-                MarketData.timeframe == c.timeframe.upper(),
+                MarketData.timeframe == tf_upper,
                 MarketData.candle_time_utc == ts,
                 MarketData.data_source == "MT5_EA",
             )
@@ -403,7 +634,7 @@ async def ea_market_data(
                 MarketData(
                     broker_account_id=ctx.account.id,
                     symbol=payload.symbol.upper(),
-                    timeframe=c.timeframe.upper(),
+                    timeframe=tf_upper,
                     candle_time_utc=ts,
                     open=c.open,
                     high=c.high,
@@ -416,6 +647,7 @@ async def ea_market_data(
                 )
             )
             inserted += 1
+            inserted_tfs.add(tf_upper)
     await db.commit()
 
     pipeline_status: str | None = None
@@ -427,62 +659,12 @@ async def ea_market_data(
             account_id=ctx.account.id,
         )
 
-        # Auto-evaluate 24/7 decision pipeline when Auto Trading is ON and lock is IDLE
+        # Schedule async pipeline / stale-pending evaluation so EA WebRequest never blocks on AI latency
         if ctx.account.auto_trading_enabled and not ctx.account.emergency_stop_active:
-            mode_cfg = default_mode_configs().get(ctx.account.active_mode, default_mode_configs()["INTRADAY"])
-
-            async def _load_tf(tf_name: str, limit: int = 80) -> list[Candle]:
-                q = await db.execute(
-                    select(MarketData)
-                    .where(
-                        MarketData.symbol == ctx.account.active_symbol,
-                        MarketData.timeframe == tf_name,
-                        MarketData.is_closed.is_(True),
-                    )
-                    .order_by(MarketData.candle_time_utc.desc())
-                    .limit(limit)
-                )
-                rows = list(reversed(q.scalars().all()))
-                return [
-                    Candle(
-                        time_utc=r.candle_time_utc if r.candle_time_utc.tzinfo else r.candle_time_utc.replace(tzinfo=UTC),
-                        open=r.open,
-                        high=r.high,
-                        low=r.low,
-                        close=r.close,
-                        tick_volume=int(r.tick_volume),
-                        spread_points=float(r.spread_points or 0.0),
-                        is_closed=True,
-                    )
-                    for r in rows
-                ]
-
-            entry_bars = await _load_tf(mode_cfg.entry_timeframe)
-            if len(entry_bars) >= 15:
-                conf_bars = await _load_tf(mode_cfg.confirmation_timeframe)
-                htf_bars = await _load_tf(mode_cfg.higher_timeframe)
-                snap_res = await db.execute(
-                    select(AccountSnapshot)
-                    .where(AccountSnapshot.broker_account_id == ctx.account.id)
-                    .order_by(AccountSnapshot.created_at.desc())
-                    .limit(1)
-                )
-                risk_res = await db.execute(select(RiskSetting).where(RiskSetting.broker_account_id == ctx.account.id))
-                lot_res = await db.execute(select(LotSetting).where(LotSetting.broker_account_id == ctx.account.id))
-                outcome = await run_decision_pipeline(
-                    db,
-                    account=ctx.account,
-                    mt5_conn=ctx.connection,
-                    latest_snapshot=snap_res.scalar_one_or_none(),
-                    risk_setting=risk_res.scalar_one_or_none(),
-                    lot_setting=lot_res.scalar_one_or_none(),
-                    mode_config=mode_cfg,
-                    entry_candles=entry_bars,
-                    confirmation_candles=conf_bars,
-                    higher_tf_candles=htf_bars,
-                )
-                pipeline_status = outcome.status
-                await db.commit()
+            task = asyncio.create_task(_run_post_market_data_evaluation(ctx.account.id, inserted_tfs))
+            _background_tasks.add(task)
+            task.add_done_callback(_background_tasks.discard)
+            pipeline_status = "SCHEDULED_ASYNC"
 
     return {"status": "ok", "inserted_closed_candles": inserted, "pipeline_status": pipeline_status}
 
@@ -503,6 +685,7 @@ async def get_live_market_candles(
     c_res = await db.execute(
         select(MarketData)
         .where(
+            MarketData.broker_account_id == acct.id,
             MarketData.symbol == target_symbol,
             MarketData.timeframe == target_tf,
             MarketData.is_closed.is_(True),
@@ -596,6 +779,13 @@ async def ea_poll_commands(
         if exp <= now:
             cmd.status = "EXPIRED"
             continue
+        # DBS-SEC-001: Never dispatch PLACE_PENDING_LIMIT when Emergency Stop is active or Auto Trading is OFF
+        if cmd.action == "PLACE_PENDING_LIMIT" and (
+            ctx.account.emergency_stop_active or not ctx.account.auto_trading_enabled
+        ):
+            cmd.status = "CANCELLED"
+            cmd.ea_message = "BLOCKED_BY_EMERGENCY_STOP_OR_AUTO_TRADING_OFF"
+            continue
         # Double-guard: NEVER dispatch a market order!
         if cmd.action == "PLACE_PENDING_LIMIT" and cmd.order_type not in ("BUY_LIMIT", "SELL_LIMIT"):
             cmd.status = "REJECTED"
@@ -676,20 +866,49 @@ async def ea_ack_command(
                     status="PLACED",
                 )
             )
+        elif payload.status == "DUPLICATE" or "DUPLICATE_COMMAND_BLOCKED_LOCALLY" in (payload.message or ""):
+            # DBS-SEC-002: Duplicate command means order may already exist on MT5 -> fail-closed ERROR_LOCKED until reconciliation
+            await trade_cycle_manager.fail_closed_error_lock(
+                db,
+                broker_account=ctx.account,
+                reason=f"DUPLICATE_COMMAND_ACK_AWAITING_MT5_RECONCILIATION:{payload.message}",
+                cycle=cycle,
+            )
         elif payload.status in ("REJECTED", "EXPIRED"):
-            if cycle.state == CycleState.APPROVED.value:
+            # DBS-SEC-002: Deterministic pre-execution rejections may release pre-broker APPROVED cycle;
+            # ambiguous/unknown retcodes fail-closed to ERROR_LOCKED until MT5 reconciliation verifies 0 exposure.
+            deterministic_reject_retcodes = {10013, 10014, 10015, 10016, 10017, 10018, 10019, 10022, 10027}
+            if cycle.state == CycleState.APPROVED.value and (
+                payload.status == "EXPIRED" or payload.retcode in deterministic_reject_retcodes
+            ):
                 next_st = CycleState.EXPIRED if payload.status == "EXPIRED" else CycleState.REJECTED
                 await trade_cycle_manager.transition(
                     db,
                     cycle,
                     next_st,
                     reason=f"EA_{payload.status}_RETCODE_{payload.retcode}",
-                    broker_verified_closed=True,
+                    broker_verified_closed=False,
+                )
+            else:
+                await trade_cycle_manager.fail_closed_error_lock(
+                    db,
+                    broker_account=ctx.account,
+                    reason=f"AMBIGUOUS_REJECT_RETCODE_{payload.retcode}:{payload.message}",
+                    cycle=cycle,
                 )
         else:
             # Uncertain FAILED outcome -> fail-closed ERROR_LOCKED until reconciliation!
             await trade_cycle_manager.fail_closed_error_lock(
                 db, broker_account=ctx.account, reason=f"COMMAND_ACK_UNCERTAIN:{payload.message}", cycle=cycle
+            )
+    elif cycle is not None and cmd.action in ("CLOSE_POSITION", "CANCEL_PENDING"):
+        # DBS-SEC-010: If close/cancel fails, never stay stuck in CLOSING -> fail-closed ERROR_LOCKED
+        if payload.status in ("FAILED", "REJECTED", "EXPIRED"):
+            await trade_cycle_manager.fail_closed_error_lock(
+                db,
+                broker_account=ctx.account,
+                reason=f"{cmd.action}_FAILED_RETCODE_{payload.retcode}:{payload.message}",
+                cycle=cycle,
             )
 
     await db.commit()
@@ -702,10 +921,17 @@ async def ea_ingest_event(
     ctx: EAAuthContext = Depends(verify_ea_request),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    dedup_key = f"{ctx.account.id}:{payload.event_idempotency_key}"
-    if dedup_key in _processed_ea_event_keys:
+    # DBS-SEC-003: Persistent DB-backed event deduplication
+    evt_rec = EAProcessedEvent(
+        broker_account_id=ctx.account.id,
+        event_idempotency_key=payload.event_idempotency_key,
+    )
+    try:
+        async with db.begin_nested():
+            db.add(evt_rec)
+            await db.flush()
+    except IntegrityError:
         return {"status": "deduplicated"}
-    _processed_ea_event_keys.add(dedup_key)
 
     cycle = await trade_cycle_manager.get_active_cycle(db, ctx.account.id)
     now = payload.broker_time_utc or datetime.now(UTC)

@@ -54,12 +54,6 @@ async def verify_ea_request(
             detail="EA request timestamp outside allowed drift window",
         )
 
-    if not nonce_guard.check_and_record(client_id, nonce):
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Replay detected: duplicate X-DBS-Nonce",
-        )
-
     res = await db.execute(
         select(MT5Connection).where(MT5Connection.ea_client_id == client_id)
     )
@@ -89,6 +83,18 @@ async def verify_ea_request(
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid EA HMAC signature",
+        )
+
+    # DBS-SEC-003: Record nonce persistently ONLY after HMAC signature verification succeeds
+    is_fresh = await nonce_guard.check_and_record_persistent(
+        db,
+        client_id=client_id,
+        nonce=nonce,
+    )
+    if not is_fresh:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Replay detected: duplicate X-DBS-Nonce",
         )
 
     return EAAuthContext(connection=conn, account=account, raw_body=raw_body)

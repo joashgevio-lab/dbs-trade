@@ -13,6 +13,8 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import com.dbstrade.app.core.security.SecureTokenStore
 import com.dbstrade.app.hybrid.DbsNativeBridge
 import com.dbstrade.app.hybrid.DbsWebAssetInterceptor
@@ -66,10 +68,15 @@ class MainActivity : ComponentActivity() {
                 cacheMode = WebSettings.LOAD_DEFAULT
             }
 
-            addJavascriptInterface(
-                DbsNativeBridge(applicationContext, this, tokenStore, activityScope),
-                "DbsNativeBridge"
-            )
+            // DBS-SEC-005: Bind native bridge strictly to https://appassets.dbs.local via WebMessageListener
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+                WebViewCompat.addWebMessageListener(
+                    this,
+                    "dbsNative",
+                    setOf("https://${DbsWebAssetInterceptor.VIRTUAL_HOST}"),
+                    DbsNativeBridge(applicationContext, this, tokenStore, activityScope)
+                )
+            }
 
             webChromeClient = WebChromeClient()
             webViewClient = object : WebViewClient() {
@@ -133,7 +140,9 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         activityScope.cancel()
         if (::webView.isInitialized) {
-            webView.removeJavascriptInterface("DbsNativeBridge")
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+                WebViewCompat.removeWebMessageListener(webView, "dbsNative")
+            }
             webView.destroy()
         }
         super.onDestroy()

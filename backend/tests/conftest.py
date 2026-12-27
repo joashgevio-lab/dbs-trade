@@ -19,7 +19,7 @@ os.environ["DBS_RATE_LIMIT_AUTH_PER_MINUTE"] = "1000"
 
 import app.database.session as db_mod
 from app.core.config import get_settings
-from app.core.rate_limit import nonce_guard, rate_limiter
+from app.core.rate_limit import nonce_guard, rate_limiter, ws_ticket_store
 from app.database.seed import seed_ai_providers
 from app.database.session import Base, configure_database, get_db
 from app.main import create_app
@@ -29,9 +29,11 @@ from app.main import create_app
 def reset_guards():
     rate_limiter.clear()
     nonce_guard.clear()
+    ws_ticket_store.clear()
     yield
     rate_limiter.clear()
     nonce_guard.clear()
+    ws_ticket_store.clear()
 
 
 @pytest_asyncio.fixture

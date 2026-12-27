@@ -27,6 +27,8 @@ from app.auth.schemas import (
     UserMeResponse,
 )
 from app.auth.service import login_user, logout_session, register_user, rotate_refresh_token
+from app.core.rate_limit import rate_limiter, ws_ticket_store
+from app.core.security import sha256_hex
 from app.database.session import get_db
 from app.models.entities import Device, SessionRecord, User
 
@@ -41,6 +43,13 @@ async def api_register(
     db: AsyncSession = Depends(get_db),
 ) -> UserMeResponse:
     ip = request.client.host if request.client else None
+    email_key = f"auth:email:register:{sha256_hex(payload.email.strip().lower())}"
+    allowed, _ = rate_limiter.allow(email_key, limit=10, window_seconds=900)
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many registration attempts for this email. Please wait and retry.",
+        )
     user = await register_user(db, payload, ip_address=ip)
     return UserMeResponse(
         id=user.id,
@@ -63,6 +72,14 @@ async def api_login(
 ) -> TokenResponse:
     ip = request.client.host if request.client else None
     ua = request.headers.get("user-agent")
+    # DBS-SEC-019: Secondary per-email rate limit (max 10 attempts / 15 min)
+    email_key = f"auth:email:login:{sha256_hex(payload.email.strip().lower())}"
+    allowed, _ = rate_limiter.allow(email_key, limit=10, window_seconds=900)
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many login attempts for this account. Please wait 15 minutes and retry.",
+        )
     return await login_user(db, payload, ip_address=ip, user_agent=ua)
 
 
@@ -94,6 +111,15 @@ async def api_logout(
         ip_address=ip,
     )
     return {"status": "logged_out"}
+
+
+@router.post("/auth/ws-ticket")
+async def api_issue_ws_ticket(
+    ctx: AuthContext = Depends(get_auth_context),
+) -> dict[str, str | int]:
+    """Issue a short-lived single-use WebSocket ticket so JWT is never exposed in URLs (DBS-SEC-014)."""
+    ticket = ws_ticket_store.issue(user_id=ctx.user.id, session_id=ctx.session_id)
+    return {"ticket": ticket, "expires_in_seconds": 30}
 
 
 @router.get("/users/me", response_model=UserMeResponse)

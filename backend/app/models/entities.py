@@ -406,8 +406,12 @@ class MarketData(Base):
 
     __table_args__ = (
         UniqueConstraint(
-            "symbol", "timeframe", "candle_time_utc", "data_source",
-            name="uq_market_data_bar",
+            "broker_account_id", "symbol", "timeframe", "candle_time_utc", "data_source",
+            name="uq_market_data_account_bar",
+        ),
+        Index(
+            "ix_market_data_account_sym_tf_time",
+            "broker_account_id", "symbol", "timeframe", "candle_time_utc",
         ),
     )
 
@@ -744,3 +748,36 @@ class Notification(Base):
     is_read: Mapped[bool] = mapped_column(Boolean, default=False, index=True, nullable=False)
     read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True, nullable=False)
+
+
+class EANonce(Base):
+    """Persistent anti-replay nonce storage for MT5 EA HMAC requests (DBS-SEC-003)."""
+
+    __tablename__ = "ea_nonces"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    client_id: Mapped[str] = mapped_column(String(128), index=True, nullable=False)
+    nonce: Mapped[str] = mapped_column(String(128), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("client_id", "nonce", name="uq_ea_nonces_client_nonce"),
+    )
+
+
+class EAProcessedEvent(Base):
+    """Persistent idempotency ledger for MT5 EA broker events (DBS-SEC-003)."""
+
+    __tablename__ = "ea_processed_events"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    broker_account_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("broker_accounts.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    event_idempotency_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("broker_account_id", "event_idempotency_key", name="uq_ea_processed_events_account_key"),
+    )

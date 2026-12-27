@@ -9,7 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.audit.service import create_notification, record_audit
-from app.models.entities import BrokerAccount, MT5Connection, PendingOrder, Position
+from app.models.entities import BrokerAccount, MT5Connection, PendingOrder, Position, TradeCommand
 from app.trade_cycle.manager import CycleState, trade_cycle_manager
 
 
@@ -97,7 +97,23 @@ async def reconcile_mt5_snapshot(
         pos_data = mt5_open_positions[0]
         ticket = int(pos_data["ticket"])
         active_cycle.broker_position_ticket = ticket
-        if cur_state != CycleState.POSITION_ACTIVE and cur_state != CycleState.CLOSING:
+        if cur_state == CycleState.CLOSING:
+            # DBS-SEC-010: If position is still open while no active CLOSE_POSITION command exists, fail-closed
+            active_close_res = await db.execute(
+                select(TradeCommand).where(
+                    TradeCommand.trade_cycle_id == active_cycle.id,
+                    TradeCommand.action == "CLOSE_POSITION",
+                    TradeCommand.status.in_(["CREATED", "DISPATCHED"]),
+                )
+            )
+            if active_close_res.scalar_one_or_none() is None:
+                await trade_cycle_manager.fail_closed_error_lock(
+                    db,
+                    broker_account=account,
+                    reason="CLOSING_POSITION_STILL_OPEN_NO_ACTIVE_CLOSE_COMMAND",
+                    cycle=active_cycle,
+                )
+        elif cur_state != CycleState.POSITION_ACTIVE:
             if cur_state in (CycleState.ORDER_PENDING, CycleState.ERROR_LOCKED):
                 await trade_cycle_manager.transition(
                     db, active_cycle, CycleState.POSITION_ACTIVE, reason="RECONCILED_OPEN_POSITION"

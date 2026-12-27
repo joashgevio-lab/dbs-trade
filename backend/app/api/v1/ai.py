@@ -23,7 +23,7 @@ from app.ai.schemas import (
 )
 from app.audit.service import record_audit
 from app.auth.dependencies import get_current_user
-from app.core.security import SecretCipher, mask_secret
+from app.core.security import SecretCipher, mask_secret, validate_custom_ai_base_url
 from app.database.session import get_db
 from app.models.entities import (
     AIActiveConfig,
@@ -99,6 +99,16 @@ async def upsert_ai_credential(
     if provider.slug == "custom" and not payload.custom_base_url:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Custom provider requires custom_base_url")
 
+    validated_base_url: str | None = None
+    if payload.custom_base_url:
+        try:
+            validated_base_url = validate_custom_ai_base_url(
+                payload.custom_base_url,
+                provider_slug=provider.slug,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
     cipher = SecretCipher()
     cred = AICredential(
         user_id=current_user.id,
@@ -106,7 +116,7 @@ async def upsert_ai_credential(
         label=payload.label.strip(),
         encrypted_api_key=cipher.encrypt(payload.api_key.strip()),
         key_masked_display=mask_secret(payload.api_key),
-        custom_base_url=payload.custom_base_url.strip() if payload.custom_base_url else None,
+        custom_base_url=validated_base_url,
         is_valid=False,
     )
     db.add(cred)
@@ -183,7 +193,13 @@ async def test_ai_connection(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Credential not found")
     cred, provider = row
     api_key = SecretCipher().decrypt(cred.encrypted_api_key)
-    adapter = build_adapter(provider.slug, api_key=api_key, base_url=cred.custom_base_url or provider.base_url_default)
+    target_base_url = provider.base_url_default
+    if cred.custom_base_url:
+        try:
+            target_base_url = validate_custom_ai_base_url(cred.custom_base_url, provider_slug=provider.slug)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    adapter = build_adapter(provider.slug, api_key=api_key, base_url=target_base_url)
     result = await adapter.test_connection(timeout_seconds=10)
 
     cred.is_valid = result.ok
@@ -267,46 +283,54 @@ async def refresh_ai_models(
         )
 
     api_key = SecretCipher().decrypt(cred.encrypted_api_key)
-    adapter = build_adapter(provider.slug, api_key=api_key, base_url=cred.custom_base_url or provider.base_url_default)
+    target_base_url = provider.base_url_default
+    if cred.custom_base_url:
+        try:
+            target_base_url = validate_custom_ai_base_url(cred.custom_base_url, provider_slug=provider.slug)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    adapter = build_adapter(provider.slug, api_key=api_key, base_url=target_base_url)
     fetched_models, source_type = await adapter.fetch_models(timeout_seconds=15)
 
     now = datetime.now(UTC)
-    for item in fetched_models:
-        existing_res = await db.execute(
-            select(AIModel).where(
-                AIModel.provider_id == provider.id,
-                AIModel.model_id == item.model_id,
-            )
-        )
-        existing = existing_res.scalar_one_or_none()
-        if existing is None:
-            db.add(
-                AIModel(
-                    provider_id=provider.id,
-                    model_id=item.model_id,
-                    display_name=item.display_name,
-                    source_type=item.source_type,
-                    context_window=item.context_window,
-                    max_output_tokens=item.max_output_tokens,
-                    input_price_per_1m=item.input_price_per_1m,
-                    output_price_per_1m=item.output_price_per_1m,
-                    supports_structured_output=item.supports_structured_output,
-                    supports_json_mode=item.supports_json_mode,
-                    is_available=item.is_available,
-                    capabilities_json=item.capabilities,
-                    last_synced_at=now,
+    # DBS-SEC-013: Never allow 'custom' user endpoints to overwrite global built-in AIModel catalog
+    if provider.slug != "custom":
+        for item in fetched_models:
+            existing_res = await db.execute(
+                select(AIModel).where(
+                    AIModel.provider_id == provider.id,
+                    AIModel.model_id == item.model_id,
                 )
             )
-        else:
-            existing.display_name = item.display_name
-            existing.source_type = item.source_type
-            existing.context_window = item.context_window
-            existing.max_output_tokens = item.max_output_tokens
-            existing.input_price_per_1m = item.input_price_per_1m
-            existing.output_price_per_1m = item.output_price_per_1m
-            existing.supports_structured_output = item.supports_structured_output
-            existing.is_available = item.is_available
-            existing.last_synced_at = now
+            existing = existing_res.scalar_one_or_none()
+            if existing is None:
+                db.add(
+                    AIModel(
+                        provider_id=provider.id,
+                        model_id=item.model_id,
+                        display_name=item.display_name,
+                        source_type=item.source_type,
+                        context_window=item.context_window,
+                        max_output_tokens=item.max_output_tokens,
+                        input_price_per_1m=item.input_price_per_1m,
+                        output_price_per_1m=item.output_price_per_1m,
+                        supports_structured_output=item.supports_structured_output,
+                        supports_json_mode=item.supports_json_mode,
+                        is_available=item.is_available,
+                        capabilities_json=item.capabilities,
+                        last_synced_at=now,
+                    )
+                )
+            else:
+                existing.display_name = item.display_name
+                existing.source_type = item.source_type
+                existing.context_window = item.context_window
+                existing.max_output_tokens = item.max_output_tokens
+                existing.input_price_per_1m = item.input_price_per_1m
+                existing.output_price_per_1m = item.output_price_per_1m
+                existing.supports_structured_output = item.supports_structured_output
+                existing.is_available = item.is_available
+                existing.last_synced_at = now
 
     snap = AIModelCatalogSnapshot(
         provider_id=provider.id,

@@ -23,6 +23,7 @@ android {
         // Configurable backend base URL (no secrets or API keys in APK)
         buildConfigField("String", "DEFAULT_API_BASE_URL", "\"https://dbs-trade-backend-production.up.railway.app/api/v1/\"")
         buildConfigField("String", "DEFAULT_WS_URL", "\"wss://dbs-trade-backend-production.up.railway.app/api/v1/ws\"")
+        buildConfigField("String", "ALLOWED_API_HOSTS", "\"dbs-trade-backend-production.up.railway.app\"")
     }
 
     signingConfigs {
@@ -43,7 +44,8 @@ android {
             isDebuggable = true
         }
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -104,6 +106,7 @@ dependencies {
 
     // Android Keystore Encrypted Storage for JWT / Refresh Tokens
     implementation("androidx.security:security-crypto:1.1.0-alpha06")
+    implementation("androidx.webkit:webkit:1.12.1")
 
     // WorkManager for non-trading background sync & alerts
     implementation("androidx.work:work-runtime-ktx:2.9.1")

@@ -11,12 +11,14 @@ Respects:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from app.market_data.validator import Candle, filter_closed_candles
 from app.strategies.builder.engine import evaluate_strategy_setup
+from app.strategies.execution.stale_pending import evaluate_stale_pending
 from app.strategies.modes import ModeConfig
+from app.strategies.smc.indicators import compute_atr, is_in_allowed_session
 
 
 @dataclass
@@ -74,6 +76,12 @@ class BacktestResult:
     equity_curve: list[dict[str, Any]]
     assumptions_and_limitations: list[str]
     ai_replay_metadata: dict[str, Any] = field(default_factory=dict)
+    # Extended execution & momentum capture diagnostics
+    total_setups_placed: int = 0
+    fill_rate_pct: float = 0.0
+    missed_move_rate_pct: float = 0.0
+    stale_cancelled_count: int = 0
+    avg_bars_to_fill: float = 0.0
 
 
 def run_backtest(
@@ -96,6 +104,12 @@ def run_backtest(
     trades: list[BacktestTrade] = []
     equity_curve: list[dict[str, Any]] = []
     pending_expired = 0
+    stale_cancelled = 0
+    total_setups_placed = 0
+    bars_to_fill_samples: list[int] = []
+    significant_moves_total = 0
+    significant_moves_missed = 0
+    last_move_counted_bar = -10
 
     # Single Active Trade Cycle state inside backtest
     active_pending: dict[str, Any] | None = None
@@ -178,6 +192,17 @@ def run_backtest(
                 active_position = None
             continue  # Active cycle locked -> do NOT scan new setups on this bar
 
+        # Track significant directional impulse moves (>= 2.0 ATR over 6 bars in allowed session)
+        if i >= 26 and (i - last_move_counted_bar) >= 6 and is_in_allowed_session(bar.time_utc, mode_config.allowed_sessions):
+            local_atr = compute_atr(candles[max(0, i - 20) : i + 1], period=mode_config.atr_period)
+            if local_atr > 0:
+                move_dist = abs(bar.close - candles[i - 6].close)
+                if move_dist >= 2.0 * local_atr:
+                    significant_moves_total += 1
+                    last_move_counted_bar = i
+                    if active_position is None:
+                        significant_moves_missed += 1
+
         # 2. Manage active pending limit order (Single Active Cycle: blocks new scans!)
         if active_pending is not None:
             pend = active_pending
@@ -195,6 +220,7 @@ def run_backtest(
                 filled = True
 
             if filled:
+                bars_to_fill_samples.append(max(1, i - pend["placed_at_bar"]))
                 active_position = {
                     "setup_id": pend["setup_id"],
                     "direction": pend["direction"],
@@ -204,6 +230,23 @@ def run_backtest(
                     "tp": pend["tp"],
                     "entry_time": bar.time_utc,
                 }
+                active_pending = None
+                continue
+
+            # Stale pending invalidation check (releases cycle on next bar after simulated cancel)
+            cur_atr = compute_atr(candles[max(0, i - 20) : i + 1], period=mode_config.atr_period)
+            stale_dec = evaluate_stale_pending(
+                order_type=pend["order_type"],
+                entry_price=pend["entry_price"],
+                stop_loss=pend["sl"],
+                current_close=bar.close,
+                atr=cur_atr,
+                bars_elapsed=i - pend["placed_at_bar"],
+                max_pending_bars=mode_config.stale_pending_max_bars,
+                runaway_atr_mult=mode_config.stale_pending_runaway_atr,
+            )
+            if stale_dec.should_cancel:
+                stale_cancelled += 1
                 active_pending = None
             continue
 
@@ -226,8 +269,7 @@ def run_backtest(
             if ai_dec != "APPROVE":
                 continue
 
-        from datetime import timedelta
-
+        total_setups_placed += 1
         active_pending = {
             "setup_id": setup.setup_id,
             "direction": setup.direction,
@@ -235,6 +277,7 @@ def run_backtest(
             "entry_price": setup.entry_price,
             "sl": setup.stop_loss_price,
             "tp": setup.take_profit_price,
+            "placed_at_bar": i,
             "active_from_bar": i + max(1, spec.execution_delay_bars),
             "expires_at": bar.time_utc + timedelta(minutes=mode_config.pending_order_expiry_minutes),
         }
@@ -249,6 +292,17 @@ def run_backtest(
     win_rate = round((wins / total) * 100.0, 2) if total else 0.0
     expectancy = round(sum(t.net_pnl for t in trades) / total, 2) if total else 0.0
     avg_r = round(sum(t.r_multiple for t in trades) / total, 3) if total else 0.0
+    fill_rate = round((total / total_setups_placed) * 100.0, 2) if total_setups_placed > 0 else 0.0
+    missed_move_rate = (
+        round((significant_moves_missed / significant_moves_total) * 100.0, 2)
+        if significant_moves_total > 0
+        else 0.0
+    )
+    avg_bars_to_fill = (
+        round(sum(bars_to_fill_samples) / len(bars_to_fill_samples), 2)
+        if bars_to_fill_samples
+        else 0.0
+    )
 
     return BacktestResult(
         mode=mode_config.mode,
@@ -279,4 +333,9 @@ def run_backtest(
             "disclaimer": "Controlled replay/local backtest is not identical to live real-time AI inference latency.",
             "evaluated_at_utc": datetime.now(UTC).isoformat(),
         },
+        total_setups_placed=total_setups_placed,
+        fill_rate_pct=fill_rate,
+        missed_move_rate_pct=missed_move_rate,
+        stale_cancelled_count=stale_cancelled,
+        avg_bars_to_fill=avg_bars_to_fill,
     )
