@@ -2,6 +2,28 @@
 
 Semua perubahan penting pada proyek **DBS TRADE** didokumentasikan secara inkremental di file ini.
 
+## [2.0.3] — 2026-12-27 (Advanced Strategy Management & Five-Mode Risk Control)
+
+### Ditambahkan (Additive)
+- **Complete Strategy Builder Management**:
+  - Operasi penuh `CREATE`, `READ`, `UPDATE` (dengan immutable versioning baru tanpa menulis ulang data historis), `DUPLICATE` (`POST /api/v1/strategies/{id}/duplicate`), `ENABLE` / `DISABLE` (`POST /api/v1/strategies/{id}/enable|disable`), dan `DELETE` / soft-archival (`DELETE /api/v1/strategies/{id}`).
+  - **Active Strategy Protection**: Memblokir penghapusan strategi yang sedang dipakai pada `TradeCycle` aktif (`HTTP 409 STRATEGY CURRENTLY IN USE`) tanpa menutup posisi atau membatalkan pending order broker.
+  - **Integritas Database**: Soft-delete (`is_deleted=True`, `status="ARCHIVED"`, `deleted_at`) menjaga 100% riwayat `strategy_versions`, `detected_setups`, `deals`, dan `audit_logs`.
+  - Kartu strategi diperkaya dengan versi (`v1/v2`), simbol broker eksak, tanggal buat/perbarui, status `ENABLED/DISABLED`, tombol aksi ringkas, dan modal konfirmasi `Hapus Strategi?`.
+- **Five-Mode Risk Management Control + Full Risk Management OFF**:
+  - Lima mode operasi yang ditegakkan oleh Backend (`PROTECTED`, `BALANCED`, `AGGRESSIVE`, `CUSTOM`, dan `OFF`) via `resolve_effective_risk_config()` di `backend/app/risk/engine.py`.
+  - Endpoint aditif: `GET /api/v1/risk/modes`, `POST /api/v1/risk/mode`, `GET /api/v1/risk/effective`, `GET /api/v1/risk/audit`, serta pengayaan `GET/PUT /api/v1/risk/settings` dan `GET /api/v1/dashboard`.
+  - Konfirmasi wajib dengan checkbox eksplisit di UI & validasi Backend untuk aktivasi `AGGRESSIVE` (`Aktifkan Aggressive Mode?`) dan `OFF` (`Matikan Risk Management?`).
+  - **Mode `RISK MANAGEMENT OFF`**: Menonaktifkan 13 kebijakan batas risiko strategi yang dapat dikonfigurasi, mencatat audit `RISK_MODE_OFF` (`RISK MANAGEMENT CHECKS DISABLED BY USER`), dan menampilkan banner peringatan merah persisten (`RISK MANAGEMENT DISABLED — HIGH RISK — TRADE AT YOUR OWN RISK`) di seluruh layar Web & Android — **sementara seluruh validasi teknis & broker wajib** (Auth/HMAC, simbol & spesifikasi broker, presisi/step volume tanpa pembulatan diam-diam, margin broker, stops_level, integritas/freshness data pasar, anti-duplikat/idempotency, Single Active Trade Cycle Lock, emergency stop, audit log) **tetap aktif 100%**.
+  - **Safe Active-Cycle Queuing**: Perubahan Risk Mode saat siklus aktif berlangsung disimpan di `pending_risk_mode` dan diterapkan otomatis saat siklus berakhir tanpa menyentuh order/posisi berjalan.
+- **Migrasi DB Aditif**: `backend/migrations/versions/0004_strategy_risk_modes.py` (dengan jalur `downgrade()` aman ke `0003_full_ai_analysis_mode`).
+- **Web Dashboard & Hybrid Android APK (`v2.0.3`, `versionCode = 6`)**: Sinkron penuh melalui sumber kebenaran tunggal di Backend.
+
+### Dipertahankan (100% Backward Compatible)
+- Seluruh fitur `v2.0.2` (FULL AI ANALYSIS MODE, Pending Order Auto Re-Analysis, Opt-In Market Execution), 19 kontrol keamanan `v2.0.1`, logo asli `dbs-trade-logo.png`, package ID `com.dbstrade.app`, domain `dbs-trade.my.id`, dan seluruh test regresi sebelumnya tetap utuh.
+
+---
+
 ## [2.0.2] — 2026-12-27 (FULL AI ANALYSIS MODE — Incremental Upgrade)
 
 ### Ditambahkan (Additive)

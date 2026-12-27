@@ -17,6 +17,8 @@ from app.auth.dependencies import get_current_user, get_owned_account
 from app.database.session import get_db
 from app.market_data.validator import Candle
 from app.models.entities import (
+    BrokerAccount,
+    DetectedSetup,
     Strategy,
     StrategyModeProfile,
     StrategyVersion,
@@ -41,11 +43,16 @@ class StrategyCreateRequest(BaseModel):
 class StrategyUpdateRequest(BaseModel):
     name: str | None = Field(default=None, min_length=2, max_length=120)
     description: str | None = None
+    instrument: str | None = Field(default=None, min_length=2, max_length=32)
     is_active: bool | None = None
     modules_config: dict[str, Any] | None = None
     weights: dict[str, float] | None = None
     thresholds: dict[str, Any] | None = None
     notes: str | None = Field(default=None, max_length=500)
+
+
+class StrategyDuplicateRequest(BaseModel):
+    name: str | None = Field(default=None, min_length=2, max_length=120)
 
 
 class ModeProfileUpdateRequest(BaseModel):
@@ -86,27 +93,90 @@ class BacktestRunRequest(BaseModel):
     candles: list[BacktestCandleInput] = Field(min_length=25)
 
 
+async def _is_strategy_in_active_cycle(db: AsyncSession, *, user_id: str, strategy_id: str) -> bool:
+    """Check if any active locked TradeCycle belonging to user currently uses this strategy."""
+    acct_ids_res = await db.execute(select(BrokerAccount.id).where(BrokerAccount.user_id == user_id))
+    acct_ids = list(acct_ids_res.scalars().all())
+    if not acct_ids:
+        return False
+
+    direct_res = await db.execute(
+        select(TradeCycle.id).where(
+            TradeCycle.broker_account_id.in_(acct_ids),
+            TradeCycle.is_active_lock.is_(True),
+            TradeCycle.strategy_id == strategy_id,
+        )
+    )
+    if direct_res.first() is not None:
+        return True
+
+    ver_ids_res = await db.execute(select(StrategyVersion.id).where(StrategyVersion.strategy_id == strategy_id))
+    ver_ids = list(ver_ids_res.scalars().all())
+    if not ver_ids:
+        return False
+
+    active_setup_res = await db.execute(
+        select(TradeCycle.setup_id).where(
+            TradeCycle.broker_account_id.in_(acct_ids),
+            TradeCycle.is_active_lock.is_(True),
+        )
+    )
+    active_setup_ids = list(active_setup_res.scalars().all())
+    if not active_setup_ids:
+        return False
+
+    via_setup = await db.execute(
+        select(DetectedSetup.id).where(
+            DetectedSetup.setup_id.in_(active_setup_ids),
+            DetectedSetup.strategy_version_id.in_(ver_ids),
+        )
+    )
+    return via_setup.first() is not None
+
+
 @router.get("/strategies")
 async def list_strategies(
+    include_archived: bool = Query(default=False),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> list[dict[str, Any]]:
-    res = await db.execute(
-        select(Strategy).where(Strategy.user_id == current_user.id).order_by(Strategy.created_at.desc())
-    )
+    query = select(Strategy).where(Strategy.user_id == current_user.id)
+    if not include_archived:
+        query = query.where(Strategy.is_deleted.is_(False))
+    query = query.order_by(Strategy.created_at.desc())
+    res = await db.execute(query)
     items = res.scalars().all()
-    return [
-        {
-            "id": s.id,
-            "name": s.name,
-            "description": s.description,
-            "instrument": s.instrument,
-            "is_active": s.is_active,
-            "current_version_id": s.current_version_id,
-            "created_at": s.created_at.isoformat(),
-        }
-        for s in items
-    ]
+
+    out: list[dict[str, Any]] = []
+    for s in items:
+        ver_res = await db.execute(
+            select(StrategyVersion)
+            .where(StrategyVersion.strategy_id == s.id)
+            .order_by(StrategyVersion.version_number.desc())
+            .limit(1)
+        )
+        latest_ver = ver_res.scalar_one_or_none()
+        in_use = await _is_strategy_in_active_cycle(db, user_id=current_user.id, strategy_id=s.id)
+        out.append(
+            {
+                "id": s.id,
+                "name": s.name,
+                "description": s.description,
+                "instrument": s.instrument,
+                "is_active": s.is_active,
+                "status": s.status,
+                "is_deleted": s.is_deleted,
+                "current_version_id": s.current_version_id,
+                "version_number": latest_ver.version_number if latest_ver else 1,
+                "config_hash": latest_ver.config_hash if latest_ver else None,
+                "modules_config": latest_ver.modules_config_json if latest_ver else {},
+                "thresholds": latest_ver.thresholds_json if latest_ver else {},
+                "in_active_cycle": in_use,
+                "created_at": s.created_at.isoformat(),
+                "updated_at": s.updated_at.isoformat() if s.updated_at else s.created_at.isoformat(),
+            }
+        )
+    return out
 
 
 @router.post("/strategies", status_code=status.HTTP_201_CREATED)
@@ -119,7 +189,7 @@ async def create_strategy(
         user_id=current_user.id,
         name=payload.name.strip(),
         description=payload.description,
-        instrument=payload.instrument.upper(),
+        instrument=payload.instrument.strip(),
         is_active=True,
     )
     db.add(strat)
@@ -248,7 +318,11 @@ async def update_strategy(
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     res = await db.execute(
-        select(Strategy).where(Strategy.id == strategy_id, Strategy.user_id == current_user.id)
+        select(Strategy).where(
+            Strategy.id == strategy_id,
+            Strategy.user_id == current_user.id,
+            Strategy.is_deleted.is_(False),
+        )
     )
     strat = res.scalar_one_or_none()
     if strat is None:
@@ -258,8 +332,11 @@ async def update_strategy(
         strat.name = payload.name.strip()
     if payload.description is not None:
         strat.description = payload.description
+    if payload.instrument is not None:
+        strat.instrument = payload.instrument.strip()
     if payload.is_active is not None:
         strat.is_active = payload.is_active
+        strat.status = "ENABLED" if payload.is_active else "DISABLED"
 
     latest_ver_res = await db.execute(
         select(StrategyVersion)
@@ -303,6 +380,15 @@ async def update_strategy(
     await db.flush()
     strat.current_version_id = new_ver.id
 
+    # Keep mode profiles synchronized when active_modules or score_threshold are edited
+    raw_mods = modules_cfg.get("active_modules") if isinstance(modules_cfg, dict) else None
+    if isinstance(raw_mods, list):
+        prof_res = await db.execute(select(StrategyModeProfile).where(StrategyModeProfile.strategy_id == strat.id))
+        for prof in prof_res.scalars().all():
+            prof.active_modules_json = [str(m) for m in raw_mods]
+            if isinstance(thresholds_cfg, dict) and thresholds_cfg.get("score_threshold") is not None:
+                prof.score_threshold = float(thresholds_cfg["score_threshold"])
+
     await record_audit(
         db,
         event_type="STRATEGY_UPDATED",
@@ -319,9 +405,283 @@ async def update_strategy(
         "description": strat.description,
         "instrument": strat.instrument,
         "is_active": strat.is_active,
+        "status": strat.status,
         "current_version_id": strat.current_version_id,
         "version_number": next_ver_num,
         "config_hash": cfg_hash,
+        "modules_config": modules_cfg,
+        "thresholds": thresholds_cfg,
+    }
+
+
+@router.post("/strategies/{strategy_id}/duplicate", status_code=status.HTTP_201_CREATED)
+async def duplicate_strategy(
+    strategy_id: str,
+    payload: StrategyDuplicateRequest | None = None,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    res = await db.execute(
+        select(Strategy).where(
+            Strategy.id == strategy_id,
+            Strategy.user_id == current_user.id,
+            Strategy.is_deleted.is_(False),
+        )
+    )
+    orig = res.scalar_one_or_none()
+    if orig is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Strategi tidak ditemukan.")
+
+    # Generate unique copy name while preserving original strategy untouched
+    existing_names_res = await db.execute(
+        select(Strategy.name).where(Strategy.user_id == current_user.id, Strategy.is_deleted.is_(False))
+    )
+    existing_names = set(existing_names_res.scalars().all())
+    if payload and payload.name:
+        copy_name = payload.name.strip()
+    else:
+        base = f"{orig.name} (Copy)"
+        copy_name = base
+        idx = 2
+        while copy_name in existing_names:
+            copy_name = f"{orig.name} (Copy {idx})"
+            idx += 1
+
+    orig_ver_res = await db.execute(
+        select(StrategyVersion)
+        .where(StrategyVersion.strategy_id == orig.id)
+        .order_by(StrategyVersion.version_number.desc())
+        .limit(1)
+    )
+    orig_ver = orig_ver_res.scalar_one_or_none()
+
+    dup = Strategy(
+        user_id=current_user.id,
+        name=copy_name[:120],
+        description=orig.description,
+        instrument=orig.instrument,
+        is_active=True,
+        status="ENABLED",
+        is_deleted=False,
+    )
+    db.add(dup)
+    await db.flush()
+
+    defaults = default_mode_configs()
+    modules_cfg = dict(orig_ver.modules_config_json) if orig_ver else {"non_repainting": True}
+    weights_cfg = dict(orig_ver.weights_json) if orig_ver else defaults["INTRADAY"].module_weights
+    thresholds_cfg = dict(orig_ver.thresholds_json) if orig_ver else {"score_threshold": 70.0, "confluence_threshold": 3}
+    cfg_hash = hashlib.sha256(
+        json.dumps({"modules": modules_cfg, "weights": weights_cfg, "thresholds": thresholds_cfg}, sort_keys=True).encode()
+    ).hexdigest()
+
+    dup_ver = StrategyVersion(
+        strategy_id=dup.id,
+        version_number=1,
+        config_hash=cfg_hash,
+        modules_config_json=modules_cfg,
+        weights_json=weights_cfg,
+        thresholds_json=thresholds_cfg,
+        non_repainting_enforced=True,
+        notes=f"Duplicated from strategy {orig.id}",
+    )
+    db.add(dup_ver)
+    await db.flush()
+    dup.current_version_id = dup_ver.id
+
+    prof_res = await db.execute(select(StrategyModeProfile).where(StrategyModeProfile.strategy_id == orig.id))
+    for p in prof_res.scalars().all():
+        db.add(
+            StrategyModeProfile(
+                strategy_id=dup.id,
+                mode=p.mode,
+                entry_timeframe=p.entry_timeframe,
+                confirmation_timeframe=p.confirmation_timeframe,
+                higher_timeframe=p.higher_timeframe,
+                active_modules_json=list(p.active_modules_json or []),
+                score_threshold=p.score_threshold,
+                confluence_threshold=p.confluence_threshold,
+                hard_filters_json=dict(p.hard_filters_json or {}),
+                optional_filters_json=dict(p.optional_filters_json or {}),
+                min_risk_reward=p.min_risk_reward,
+                sl_method=p.sl_method,
+                tp_method=p.tp_method,
+                atr_period=p.atr_period,
+                atr_multiplier=p.atr_multiplier,
+                max_spread_points=p.max_spread_points,
+                session_config_json=dict(p.session_config_json or {}),
+                max_holding_minutes=p.max_holding_minutes,
+                setup_expiry_minutes=p.setup_expiry_minutes,
+                pending_order_expiry_minutes=p.pending_order_expiry_minutes,
+                allow_overnight=p.allow_overnight,
+                allow_weekend=p.allow_weekend,
+                ai_prompt_profile=p.ai_prompt_profile,
+                ai_timeout_seconds=p.ai_timeout_seconds,
+            )
+        )
+
+    await record_audit(
+        db,
+        event_type="STRATEGY_DUPLICATED",
+        resource_type="strategy",
+        actor_type="USER",
+        user_id=current_user.id,
+        resource_id=dup.id,
+        details={"source_strategy_id": orig.id, "new_name": dup.name, "version": 1},
+    )
+    await db.commit()
+    return {
+        "id": dup.id,
+        "source_strategy_id": orig.id,
+        "name": dup.name,
+        "description": dup.description,
+        "instrument": dup.instrument,
+        "is_active": dup.is_active,
+        "status": dup.status,
+        "current_version_id": dup.current_version_id,
+        "version_number": 1,
+        "config_hash": cfg_hash,
+    }
+
+
+@router.post("/strategies/{strategy_id}/enable")
+async def enable_strategy(
+    strategy_id: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    res = await db.execute(
+        select(Strategy).where(
+            Strategy.id == strategy_id,
+            Strategy.user_id == current_user.id,
+            Strategy.is_deleted.is_(False),
+        )
+    )
+    strat = res.scalar_one_or_none()
+    if strat is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Strategi tidak ditemukan.")
+    strat.is_active = True
+    strat.status = "ENABLED"
+    await record_audit(
+        db,
+        event_type="STRATEGY_ENABLED",
+        resource_type="strategy",
+        actor_type="USER",
+        user_id=current_user.id,
+        resource_id=strat.id,
+        details={"name": strat.name},
+    )
+    await db.commit()
+    return {"id": strat.id, "is_active": True, "status": "ENABLED"}
+
+
+@router.post("/strategies/{strategy_id}/disable")
+async def disable_strategy(
+    strategy_id: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    res = await db.execute(
+        select(Strategy).where(
+            Strategy.id == strategy_id,
+            Strategy.user_id == current_user.id,
+            Strategy.is_deleted.is_(False),
+        )
+    )
+    strat = res.scalar_one_or_none()
+    if strat is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Strategi tidak ditemukan.")
+    strat.is_active = False
+    strat.status = "DISABLED"
+    await record_audit(
+        db,
+        event_type="STRATEGY_DISABLED",
+        resource_type="strategy",
+        actor_type="USER",
+        user_id=current_user.id,
+        resource_id=strat.id,
+        details={"name": strat.name},
+    )
+    await db.commit()
+    return {"id": strat.id, "is_active": False, "status": "DISABLED"}
+
+
+@router.delete("/strategies/{strategy_id}")
+async def delete_strategy(
+    strategy_id: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Soft-delete / archive a saved strategy with strict ownership & Active Strategy Protection.
+
+    NEVER deletes historical trades, execution records, StrategyVersion snapshots, or audit logs.
+    NEVER closes broker positions or cancels pending broker orders.
+    """
+    res = await db.execute(
+        select(Strategy).where(Strategy.id == strategy_id, Strategy.user_id == current_user.id)
+    )
+    strat = res.scalar_one_or_none()
+    if strat is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Strategi tidak ditemukan atau bukan milik Anda.")
+
+    if strat.is_deleted:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Strategi sudah dihapus sebelumnya.")
+
+    await record_audit(
+        db,
+        event_type="STRATEGY_DELETE_REQUESTED",
+        resource_type="strategy",
+        actor_type="USER",
+        user_id=current_user.id,
+        resource_id=strat.id,
+        details={"name": strat.name, "instrument": strat.instrument},
+    )
+
+    if await _is_strategy_in_active_cycle(db, user_id=current_user.id, strategy_id=strat.id):
+        await record_audit(
+            db,
+            event_type="STRATEGY_DELETE_BLOCKED",
+            resource_type="strategy",
+            actor_type="SYSTEM",
+            user_id=current_user.id,
+            resource_id=strat.id,
+            severity="WARNING",
+            details={"reason": "STRATEGY_CURRENTLY_IN_USE", "name": strat.name},
+        )
+        await db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="STRATEGY CURRENTLY IN USE — Strategi sedang digunakan pada siklus trading aktif. Nonaktifkan atau tunggu siklus selesai terlebih dahulu.",
+        )
+
+    now = datetime.now(UTC)
+    strat.is_deleted = True
+    strat.is_active = False
+    strat.status = "ARCHIVED"
+    strat.deleted_at = now
+
+    await record_audit(
+        db,
+        event_type="STRATEGY_DELETED",
+        resource_type="strategy",
+        actor_type="USER",
+        user_id=current_user.id,
+        resource_id=strat.id,
+        details={
+            "name": strat.name,
+            "instrument": strat.instrument,
+            "soft_deleted": True,
+            "historical_records_preserved": True,
+        },
+    )
+    await db.commit()
+    return {
+        "id": strat.id,
+        "status": "ARCHIVED",
+        "is_deleted": True,
+        "deleted_at": now.isoformat(),
+        "historical_records_preserved": True,
+        "message": "Strategi berhasil dihapus (diarsipkan dengan aman tanpa menghapus riwayat transaksi).",
     }
 
 

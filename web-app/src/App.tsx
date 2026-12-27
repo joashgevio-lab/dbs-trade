@@ -190,6 +190,27 @@ export const App: React.FC = () => {
         onRefresh={() => void refreshAll()}
         onLogout={() => void handleLogout()}
       >
+        {dashboard?.risk_status?.is_risk_off && (
+          <div className="mb-4 rounded-xl border-2 border-[#EA5B62] bg-[#EA5B62]/15 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+            <div className="space-y-0.5 text-xs">
+              <p className="font-display font-extrabold text-[#EA5B62] tracking-wide">
+                RISK MANAGEMENT DISABLED — HIGH RISK — TRADE AT YOUR OWN RISK
+              </p>
+              <p className="text-[#F0F4F8]">
+                RISK MANAGEMENT CHECKS DISABLED BY USER. Validasi teknis MT5, margin broker, &amp; Single Active Trade Cycle Lock tetap aktif.
+              </p>
+            </div>
+            {route !== 'risk' && (
+              <button
+                type="button"
+                onClick={() => setRoute('risk')}
+                className="rounded-lg bg-[#EA5B62] px-3 py-1.5 text-[11px] font-extrabold text-white hover:bg-[#EA5B62]/90"
+              >
+                Kelola Risk Mode
+              </button>
+            )}
+          </div>
+        )}
         {route === 'dashboard' && (
           <DashboardPage
             dashboard={dashboard}
@@ -209,7 +230,9 @@ export const App: React.FC = () => {
         {route === 'trading-mode' && (
           <TradingModePage onGlobalRefresh={() => void refreshAll()} onNotify={showToast} />
         )}
-        {route === 'strategies' && <StrategiesPage onNotify={showToast} />}
+        {route === 'strategies' && (
+          <StrategiesPage activeSymbol={dashboard?.active_symbol || 'XAUUSD'} onNotify={showToast} />
+        )}
         {route === 'ai-center' && (
           <AiCenterPage onGlobalRefresh={() => void refreshAll()} onNotify={showToast} />
         )}

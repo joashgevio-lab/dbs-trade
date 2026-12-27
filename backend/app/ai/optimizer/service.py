@@ -500,7 +500,13 @@ class AITokenOptimizerService:
             if prov:
                 provider_slug = prov.slug
 
-        system_prompt = build_full_ai_system_prompt(symbol, primary_tf, allow_market_execution=allow_market_execution)
+        risk_mode_ctx = str((market_context.get("risk_summary") or {}).get("risk_mode", "PROTECTED"))
+        system_prompt = build_full_ai_system_prompt(
+            symbol,
+            primary_tf,
+            allow_market_execution=allow_market_execution,
+            risk_mode=risk_mode_ctx,
+        )
         compact_json = json.dumps(market_context, separators=(",", ":"), sort_keys=True, default=str)
         est_input_tokens = estimate_token_count(system_prompt + compact_json)
 

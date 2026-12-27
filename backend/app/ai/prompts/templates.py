@@ -111,17 +111,27 @@ def build_full_ai_system_prompt(
     symbol: str,
     primary_tf: str = "M5",
     allow_market_execution: bool = False,
+    risk_mode: str = "PROTECTED",
 ) -> str:
     allowed = (
         "BUY_LIMIT, SELL_LIMIT, BUY_NOW, SELL_NOW, WAIT, NO_TRADE"
         if allow_market_execution
         else "BUY_LIMIT, SELL_LIMIT, WAIT, NO_TRADE (market execution is DISABLED — NEVER output BUY_NOW or SELL_NOW)"
     )
-    return FULL_AI_SYSTEM_PROMPT_TEMPLATE.format(
+    base = FULL_AI_SYSTEM_PROMPT_TEMPLATE.format(
         symbol=symbol.upper(),
         primary_tf=primary_tf.upper(),
         allowed_decisions=allowed,
     )
+    if (risk_mode or "PROTECTED").upper() == "OFF":
+        base += (
+            "\n7. ACTIVE RISK MODE IS 'OFF' (RISK MANAGEMENT DISABLED BY USER). "
+            "NEVER claim configurable Risk Guard approval or fabricate safety scores; "
+            "set risk_status='RISK_MANAGEMENT_OFF' and still enforce mandatory technical price/SL/TP validity."
+        )
+    else:
+        base += f"\n7. Active Risk Operating Mode: {(risk_mode or 'PROTECTED').upper()}."
+    return base
 
 
 def build_pending_reanalysis_system_prompt(

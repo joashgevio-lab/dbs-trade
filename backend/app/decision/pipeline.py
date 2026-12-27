@@ -34,10 +34,18 @@ from app.models.entities import (
     PendingOrderEvaluation,
     RiskAssessment,
     RiskSetting,
+    Strategy,
+    StrategyVersion,
     TradeCommand,
     TradeCycle,
 )
-from app.risk.engine import RiskDecision, RiskInputContext, risk_engine
+from app.risk.engine import (
+    RiskDecision,
+    RiskInputContext,
+    RiskOperatingMode,
+    resolve_effective_risk_config,
+    risk_engine,
+)
 from app.strategies.builder.engine import CandidateSetup, evaluate_strategy_setup
 from app.strategies.modes import ModeConfig
 from app.trade_cycle.manager import CycleState, trade_cycle_manager
@@ -243,10 +251,14 @@ async def run_decision_pipeline(
         manual_lot_size=lot_setting.manual_lot_size if lot_setting else None,
         auto_lot_basis=lot_setting.auto_lot_basis if lot_setting else "EQUITY",
         auto_risk_percent=lot_setting.auto_risk_percent if lot_setting else None,
+        risk_mode=risk_setting.risk_mode if risk_setting else RiskOperatingMode.PROTECTED.value,
+        parameter_states=dict(risk_setting.parameter_states_json or {}) if risk_setting else {},
+        off_acknowledged=bool(risk_setting and risk_setting.off_acknowledged),
         now_utc=now_utc or datetime.now(UTC),
     )
 
     risk_dec = risk_engine.evaluate(risk_ctx)
+    cycle.risk_mode_locked = risk_dec.risk_mode
     db.add(
         RiskAssessment(
             trade_cycle_id=cycle.id,
@@ -260,8 +272,36 @@ async def run_decision_pipeline(
             estimated_margin=risk_dec.lot_result.estimated_margin if risk_dec.lot_result else None,
             checks_passed_json=risk_dec.checks_passed,
             rejection_reasons_json=risk_dec.rejection_reasons,
+            risk_mode=risk_dec.risk_mode,
+            disabled_policies_json=risk_dec.disabled_policies,
+            mandatory_checks_json=risk_dec.mandatory_checks,
+            effective_config_json={
+                "audit_label": risk_dec.audit_label,
+                "display_notice": risk_dec.display_notice,
+            },
         )
     )
+    if risk_dec.risk_mode == RiskOperatingMode.OFF.value:
+        await record_audit(
+            db,
+            event_type="RISK_MODE_OFF_EXECUTION",
+            resource_type="trade_cycle",
+            actor_type="SYSTEM",
+            user_id=account.user_id,
+            broker_account_id=account.id,
+            resource_id=cycle.id,
+            severity="WARNING",
+            details={
+                "marker": "RISK_MODE_OFF",
+                "symbol": account.active_symbol,
+                "setup_id": setup.setup_id,
+                "risk_mode": "OFF",
+                "permitted": risk_dec.approved,
+                "disabled_policies": risk_dec.disabled_policies,
+                "mandatory_checks": risk_dec.mandatory_checks,
+                "rejections": risk_dec.rejection_reasons,
+            },
+        )
 
     if not risk_dec.approved or not risk_dec.lot_result or not risk_dec.lot_result.calculated_lot:
         await trade_cycle_manager.transition(
@@ -328,14 +368,70 @@ class PendingReanalysisOutcome:
 
 
 def _build_risk_summary_dict(risk_setting: RiskSetting | None, lot_setting: LotSetting | None) -> dict[str, Any]:
+    mode = risk_setting.risk_mode if risk_setting else RiskOperatingMode.PROTECTED.value
+    eff = resolve_effective_risk_config(
+        risk_mode=mode,
+        values={
+            "min_risk_reward": risk_setting.min_risk_reward if risk_setting else 2.0,
+            "max_risk_per_trade_pct": risk_setting.max_risk_per_trade_pct if risk_setting else 0.5,
+            "max_daily_loss_pct": risk_setting.max_daily_loss_pct if risk_setting else 2.0,
+            "max_drawdown_pct": risk_setting.max_drawdown_pct if risk_setting else 5.0,
+            "max_spread_points": risk_setting.max_spread_points if risk_setting else 35.0,
+        },
+        parameter_states=dict(risk_setting.parameter_states_json or {}) if risk_setting else {},
+    )
     return {
-        "configured": bool(risk_setting and risk_setting.configured_by_user),
+        "configured": bool(
+            risk_setting and (risk_setting.configured_by_user or (risk_setting.risk_mode == "OFF" and risk_setting.off_acknowledged))
+        ),
+        "risk_mode": eff.risk_mode,
+        "is_risk_off": eff.is_risk_off,
+        "status_banner": eff.status_banner,
+        "display_notice": eff.display_notice,
+        "enabled_policies": eff.enabled_policies,
+        "disabled_policies": eff.disabled_policies,
         "min_risk_reward": risk_setting.min_risk_reward if risk_setting else 2.0,
         "max_risk_per_trade_pct": risk_setting.max_risk_per_trade_pct if risk_setting else 0.5,
         "max_daily_loss_pct": risk_setting.max_daily_loss_pct if risk_setting else 2.0,
         "max_drawdown_pct": risk_setting.max_drawdown_pct if risk_setting else 5.0,
         "max_spread_points": risk_setting.max_spread_points if risk_setting else 35.0,
         "lot_mode": lot_setting.lot_mode if lot_setting else "MANUAL",
+    }
+
+
+async def _load_active_strategy_context(
+    db: AsyncSession, *, user_id: str, symbol: str
+) -> tuple[str | None, dict[str, Any] | None]:
+    res = await db.execute(
+        select(Strategy)
+        .where(
+            Strategy.user_id == user_id,
+            Strategy.is_deleted.is_(False),
+            Strategy.is_active.is_(True),
+        )
+        .order_by(Strategy.updated_at.desc())
+        .limit(5)
+    )
+    strategies = res.scalars().all()
+    chosen = next((s for s in strategies if s.instrument.upper() == symbol.upper()), None) or (
+        strategies[0] if strategies else None
+    )
+    if chosen is None:
+        return None, None
+    ver_res = await db.execute(
+        select(StrategyVersion)
+        .where(StrategyVersion.strategy_id == chosen.id)
+        .order_by(StrategyVersion.version_number.desc())
+        .limit(1)
+    )
+    ver = ver_res.scalar_one_or_none()
+    return chosen.id, {
+        "strategy_id": chosen.id,
+        "name": chosen.name,
+        "instrument": chosen.instrument,
+        "version_number": ver.version_number if ver else 1,
+        "modules": (ver.modules_config_json or {}).get("active_modules", []) if ver else [],
+        "thresholds": ver.thresholds_json if ver else {},
     }
 
 
@@ -405,11 +501,15 @@ async def run_full_ai_decision_pipeline(
         higher_tf_candles_raw=candles_by_tf.get("H1"),
         current_spread_points=spread,
     )
+    active_strategy_id, active_strategy_ctx = await _load_active_strategy_context(
+        db, user_id=account.user_id, symbol=account.active_symbol
+    )
     scanner_hint = {
         "valid": scanner_setup.valid,
         "direction": scanner_setup.direction,
         "confluence_score": scanner_setup.confluence_score,
         "modules_triggered": scanner_setup.modules_triggered,
+        "active_strategy": active_strategy_ctx,
     }
 
     market_ctx, payload_hash = build_full_ai_market_context(
@@ -517,6 +617,8 @@ async def run_full_ai_decision_pipeline(
         setup_id=corr_id,
         symbol=account.active_symbol,
         direction=direction,
+        strategy_id=active_strategy_id,
+        risk_mode_locked=risk_setting.risk_mode if risk_setting else RiskOperatingMode.PROTECTED.value,
         locked_params={
             "mode": "FULL_AI_ANALYSIS",
             "entry_price": ai_resp.entry_price,
@@ -589,10 +691,14 @@ async def run_full_ai_decision_pipeline(
         allow_market_execution=account.market_execution_enabled,
         live_market_execution_confirmed=account.live_market_execution_confirmed_at is not None,
         max_market_slippage_points=account.max_market_slippage_points,
+        risk_mode=risk_setting.risk_mode if risk_setting else RiskOperatingMode.PROTECTED.value,
+        parameter_states=dict(risk_setting.parameter_states_json or {}) if risk_setting else {},
+        off_acknowledged=bool(risk_setting and risk_setting.off_acknowledged),
         now_utc=now,
     )
 
     risk_dec = risk_engine.evaluate(risk_ctx)
+    cycle.risk_mode_locked = risk_dec.risk_mode
     db.add(
         RiskAssessment(
             trade_cycle_id=cycle.id,
@@ -606,10 +712,44 @@ async def run_full_ai_decision_pipeline(
             estimated_margin=risk_dec.lot_result.estimated_margin if risk_dec.lot_result else None,
             checks_passed_json=risk_dec.checks_passed,
             rejection_reasons_json=risk_dec.rejection_reasons,
+            risk_mode=risk_dec.risk_mode,
+            disabled_policies_json=risk_dec.disabled_policies,
+            mandatory_checks_json=risk_dec.mandatory_checks,
+            effective_config_json={
+                "audit_label": risk_dec.audit_label,
+                "display_notice": risk_dec.display_notice,
+            },
         )
     )
+    if risk_dec.risk_mode == RiskOperatingMode.OFF.value:
+        await record_audit(
+            db,
+            event_type="RISK_MODE_OFF_EXECUTION",
+            resource_type="trade_cycle",
+            actor_type="SYSTEM",
+            user_id=account.user_id,
+            broker_account_id=account.id,
+            resource_id=cycle.id,
+            severity="WARNING",
+            details={
+                "marker": "RISK_MODE_OFF",
+                "symbol": account.active_symbol,
+                "correlation_id": corr_id,
+                "order_type": order_type,
+                "risk_mode": "OFF",
+                "permitted": risk_dec.approved,
+                "disabled_policies": risk_dec.disabled_policies,
+                "mandatory_checks": risk_dec.mandatory_checks,
+                "rejections": risk_dec.rejection_reasons,
+            },
+        )
 
-    risk_status_str = "APPROVED" if (risk_dec.approved and risk_dec.lot_result and risk_dec.lot_result.calculated_lot) else "REJECTED"
+    risk_passed = bool(risk_dec.approved and risk_dec.lot_result and risk_dec.lot_result.calculated_lot)
+    risk_status_str = (
+        ("RISK_MANAGEMENT_OFF" if risk_dec.risk_mode == RiskOperatingMode.OFF.value else "APPROVED")
+        if risk_passed
+        else "REJECTED"
+    )
     ai_resp.risk_status = risk_status_str
     await ai_optimizer.persist_full_ai_analysis_record(
         db,
@@ -625,7 +765,7 @@ async def run_full_ai_decision_pipeline(
         latency_ms=latency_ms,
     )
 
-    if risk_status_str != "APPROVED" or not risk_dec.lot_result or not risk_dec.lot_result.calculated_lot:
+    if not risk_passed or not risk_dec.lot_result or not risk_dec.lot_result.calculated_lot:
         await trade_cycle_manager.transition(
             db,
             cycle,
@@ -930,6 +1070,9 @@ async def run_pending_order_reanalysis(
                 live_market_execution_confirmed=account.live_market_execution_confirmed_at is not None,
                 max_market_slippage_points=account.max_market_slippage_points,
                 is_pending_modification=True,
+                risk_mode=cycle.risk_mode_locked or (risk_setting.risk_mode if risk_setting else RiskOperatingMode.PROTECTED.value),
+                parameter_states=dict(risk_setting.parameter_states_json or {}) if risk_setting else {},
+                off_acknowledged=bool(risk_setting and risk_setting.off_acknowledged),
                 now_utc=now,
             )
             rdec = risk_engine.evaluate(risk_ctx)

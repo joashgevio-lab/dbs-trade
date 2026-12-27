@@ -120,6 +120,12 @@ export interface DashboardData {
     configured: boolean;
     single_active_cycle_enforced: boolean;
     market_order_disabled: boolean;
+    risk_mode?: 'PROTECTED' | 'BALANCED' | 'AGGRESSIVE' | 'CUSTOM' | 'OFF' | string;
+    pending_risk_mode?: string | null;
+    is_risk_off?: boolean;
+    status_banner?: string;
+    display_notice?: string;
+    disabled_policies_count?: number;
   };
   risk_guard?: {
     max_daily_loss_pct: number | null;
@@ -448,4 +454,49 @@ export interface FullAIAnalyzeResult {
   confidence?: number | null;
   command_id?: string | null;
   reason: string;
+}
+
+export interface StrategyRecord {
+  id: string;
+  name: string;
+  description: string | null;
+  instrument: string;
+  is_active: boolean;
+  status?: string;
+  is_deleted?: boolean;
+  current_version_id: string | null;
+  version_number?: number;
+  config_hash?: string | null;
+  modules_config?: { active_modules?: string[]; non_repainting?: boolean; [key: string]: unknown };
+  thresholds?: { score_threshold?: number; confluence_threshold?: number; [key: string]: unknown };
+  in_active_cycle?: boolean;
+  created_at: string;
+  updated_at?: string;
+  [key: string]: unknown;
+}
+
+export type RiskOperatingMode = 'PROTECTED' | 'BALANCED' | 'AGGRESSIVE' | 'CUSTOM' | 'OFF';
+
+export interface RiskModeInfo {
+  mode: RiskOperatingMode;
+  title: string;
+  banner: string;
+  color: 'green' | 'blue' | 'amber' | 'neutral' | 'red';
+  description: string;
+  behavior: string;
+  requires_confirmation: boolean;
+  suggested_preset?: Record<string, unknown>;
+}
+
+export interface EffectiveRiskConfig {
+  risk_mode: RiskOperatingMode;
+  status_banner: string;
+  is_risk_off: boolean;
+  display_notice: string;
+  enabled_policies: string[];
+  relaxed_policies: string[];
+  disabled_policies: string[];
+  mandatory_protections: string[];
+  effective_values: Record<string, unknown>;
+  parameter_states: Record<string, boolean>;
 }

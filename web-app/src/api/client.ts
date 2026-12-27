@@ -16,6 +16,7 @@ import type {
   NotificationItem,
   PendingEvaluationRecord,
   ReportsAnalyticsResponse,
+  StrategyRecord,
   SystemHealth,
   TokenResponse,
   TradeCycleRecord,
@@ -316,7 +317,7 @@ export const dbsApi = {
         device_identifier: `${isAndroid ? 'android' : 'web'}-${navigator.userAgent.slice(0, 44)}`,
         device_name: isAndroid ? 'DBS TRADE Android PRO' : 'DBS TRADE Web PRO',
         platform: isAndroid ? 'ANDROID' : 'WEB',
-        app_version: '2.0.2',
+        app_version: '2.0.3',
       }),
     });
   },
@@ -363,11 +364,22 @@ export const dbsApi = {
     reason: string;
   }) => request<Record<string, unknown>>('/trading/emergency-stop', { method: 'POST', body: JSON.stringify(payload) }),
 
-  strategies: () => request<Array<Record<string, unknown>>>('/strategies'),
+  strategies: () => request<StrategyRecord[]>('/strategies'),
   createStrategy: (payload: Record<string, unknown>) =>
     request<Record<string, unknown>>('/strategies', { method: 'POST', body: JSON.stringify(payload) }),
   updateStrategy: (id: string, payload: Record<string, unknown>) =>
     request<Record<string, unknown>>(`/strategies/${id}`, { method: 'PUT', body: JSON.stringify(payload) }),
+  duplicateStrategy: (id: string, name?: string) =>
+    request<Record<string, unknown>>(`/strategies/${id}/duplicate`, {
+      method: 'POST',
+      body: JSON.stringify(name ? { name } : {}),
+    }),
+  enableStrategy: (id: string) =>
+    request<Record<string, unknown>>(`/strategies/${id}/enable`, { method: 'POST', body: '{}' }),
+  disableStrategy: (id: string) =>
+    request<Record<string, unknown>>(`/strategies/${id}/disable`, { method: 'POST', body: '{}' }),
+  deleteStrategy: (id: string) =>
+    request<Record<string, unknown>>(`/strategies/${id}`, { method: 'DELETE' }),
   runBacktest: (strategyId: string, payload: Record<string, unknown>) =>
     request<Record<string, unknown>>(`/strategies/${strategyId}/backtest`, {
       method: 'POST',
@@ -420,6 +432,16 @@ export const dbsApi = {
   riskSettings: () => request<Record<string, unknown>>('/risk/settings'),
   updateRiskSettings: (payload: Record<string, unknown>) =>
     request<Record<string, unknown>>('/risk/settings', { method: 'PUT', body: JSON.stringify(payload) }),
+  riskModes: () => request<Record<string, unknown>>('/risk/modes'),
+  selectRiskMode: (payload: {
+    risk_mode: string;
+    apply_preset?: boolean;
+    acknowledge_aggressive?: boolean;
+    acknowledge_off?: boolean;
+    parameter_states?: Record<string, boolean>;
+  }) => request<Record<string, unknown>>('/risk/mode', { method: 'POST', body: JSON.stringify(payload) }),
+  riskEffective: () => request<Record<string, unknown>>('/risk/effective'),
+  riskAudit: () => request<Array<Record<string, unknown>>>('/risk/audit'),
 
   lotSettings: (previewEntry?: number, previewSl?: number) => {
     const qs =

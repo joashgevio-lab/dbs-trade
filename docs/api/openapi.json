@@ -3,7 +3,7 @@
   "info": {
     "title": "DBS TRADE API",
     "description": "DBS TRADE Automated Trading Control Center Backend \u2014 Strict Risk Engine, BYOK AI Decision Service, Single Active Trade Cycle Lock, and MT5 Expert Advisor Bridge.",
-    "version": "2.0.2"
+    "version": "2.0.3"
   },
   "paths": {
     "/api/v1/auth/register": {
@@ -1395,28 +1395,50 @@
         ],
         "summary": "List Strategies",
         "operationId": "list_strategies_api_v1_strategies_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "include_archived",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Include Archived"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {
-                  "items": {
-                    "additionalProperties": true,
-                    "type": "object"
-                  },
                   "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": true
+                  },
                   "title": "Response List Strategies Api V1 Strategies Get"
                 }
               }
             }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
           }
-        },
-        "security": [
-          {
-            "HTTPBearer": []
-          }
-        ]
+        }
       },
       "post": {
         "tags": [
@@ -1424,15 +1446,20 @@
         ],
         "summary": "Create Strategy",
         "operationId": "create_strategy_api_v1_strategies_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
         "requestBody": {
+          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/StrategyCreateRequest"
               }
             }
-          },
-          "required": true
+          }
         },
         "responses": {
           "201": {
@@ -1440,8 +1467,8 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "additionalProperties": true,
                   "type": "object",
+                  "additionalProperties": true,
                   "title": "Response Create Strategy Api V1 Strategies Post"
                 }
               }
@@ -1457,12 +1484,7 @@
               }
             }
           }
-        },
-        "security": [
-          {
-            "HTTPBearer": []
-          }
-        ]
+        }
       }
     },
     "/api/v1/strategies/{strategy_id}": {
@@ -1554,6 +1576,218 @@
                   "type": "object",
                   "additionalProperties": true,
                   "title": "Response Update Strategy Api V1 Strategies  Strategy Id  Put"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "Strategies & Trading Modes"
+        ],
+        "summary": "Delete Strategy",
+        "description": "Soft-delete / archive a saved strategy with strict ownership & Active Strategy Protection.\n\nNEVER deletes historical trades, execution records, StrategyVersion snapshots, or audit logs.\nNEVER closes broker positions or cancels pending broker orders.",
+        "operationId": "delete_strategy_api_v1_strategies__strategy_id__delete",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "strategy_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Strategy Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Delete Strategy Api V1 Strategies  Strategy Id  Delete"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/strategies/{strategy_id}/duplicate": {
+      "post": {
+        "tags": [
+          "Strategies & Trading Modes"
+        ],
+        "summary": "Duplicate Strategy",
+        "operationId": "duplicate_strategy_api_v1_strategies__strategy_id__duplicate_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "strategy_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Strategy Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/StrategyDuplicateRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Payload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Duplicate Strategy Api V1 Strategies  Strategy Id  Duplicate Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/strategies/{strategy_id}/enable": {
+      "post": {
+        "tags": [
+          "Strategies & Trading Modes"
+        ],
+        "summary": "Enable Strategy",
+        "operationId": "enable_strategy_api_v1_strategies__strategy_id__enable_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "strategy_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Strategy Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Enable Strategy Api V1 Strategies  Strategy Id  Enable Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/strategies/{strategy_id}/disable": {
+      "post": {
+        "tags": [
+          "Strategies & Trading Modes"
+        ],
+        "summary": "Disable Strategy",
+        "operationId": "disable_strategy_api_v1_strategies__strategy_id__disable_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "strategy_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Strategy Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Disable Strategy Api V1 Strategies  Strategy Id  Disable Post"
                 }
               }
             }
@@ -2024,6 +2258,237 @@
             }
           }
         }
+      }
+    },
+    "/api/v1/risk/modes": {
+      "get": {
+        "tags": [
+          "Dashboard, Trading, Risk & Lot"
+        ],
+        "summary": "Get Risk Modes",
+        "operationId": "get_risk_modes_api_v1_risk_modes_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "account_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Account Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Get Risk Modes Api V1 Risk Modes Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/risk/effective": {
+      "get": {
+        "tags": [
+          "Dashboard, Trading, Risk & Lot"
+        ],
+        "summary": "Get Effective Risk Configuration",
+        "operationId": "get_effective_risk_configuration_api_v1_risk_effective_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "account_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Account Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Get Effective Risk Configuration Api V1 Risk Effective Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/risk/audit": {
+      "get": {
+        "tags": [
+          "Dashboard, Trading, Risk & Lot"
+        ],
+        "summary": "Get Risk Audit History",
+        "operationId": "get_risk_audit_history_api_v1_risk_audit_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "account_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Account Id"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 100,
+              "minimum": 1,
+              "default": 30,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": true
+                  },
+                  "title": "Response Get Risk Audit History Api V1 Risk Audit Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/risk/mode": {
+      "post": {
+        "tags": [
+          "Dashboard, Trading, Risk & Lot"
+        ],
+        "summary": "Select Risk Mode",
+        "operationId": "select_risk_mode_api_v1_risk_mode_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RiskModeSelectRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Select Risk Mode Api V1 Risk Mode Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
       }
     },
     "/api/v1/lot/settings": {
@@ -5234,6 +5699,60 @@
         ],
         "title": "RegisterRequest"
       },
+      "RiskModeSelectRequest": {
+        "properties": {
+          "account_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Account Id"
+          },
+          "risk_mode": {
+            "type": "string",
+            "pattern": "^(PROTECTED|BALANCED|AGGRESSIVE|CUSTOM|OFF)$",
+            "title": "Risk Mode"
+          },
+          "apply_preset": {
+            "type": "boolean",
+            "title": "Apply Preset",
+            "default": false
+          },
+          "acknowledge_aggressive": {
+            "type": "boolean",
+            "title": "Acknowledge Aggressive",
+            "default": false
+          },
+          "acknowledge_off": {
+            "type": "boolean",
+            "title": "Acknowledge Off",
+            "default": false
+          },
+          "parameter_states": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "boolean"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Parameter States"
+          }
+        },
+        "type": "object",
+        "required": [
+          "risk_mode"
+        ],
+        "title": "RiskModeSelectRequest"
+      },
       "RiskSettingsUpdate": {
         "properties": {
           "account_id": {
@@ -5255,66 +5774,66 @@
           "min_risk_reward": {
             "type": "number",
             "maximum": 20.0,
-            "minimum": 1.0,
+            "minimum": 0.2,
             "title": "Min Risk Reward"
           },
           "max_risk_per_trade_pct": {
             "type": "number",
-            "maximum": 10.0,
+            "maximum": 50.0,
             "exclusiveMinimum": 0.0,
             "title": "Max Risk Per Trade Pct"
           },
           "max_daily_loss_pct": {
             "type": "number",
-            "maximum": 25.0,
+            "maximum": 80.0,
             "exclusiveMinimum": 0.0,
             "title": "Max Daily Loss Pct"
           },
           "max_weekly_loss_pct": {
             "type": "number",
-            "maximum": 50.0,
+            "maximum": 90.0,
             "exclusiveMinimum": 0.0,
             "title": "Max Weekly Loss Pct"
           },
           "max_drawdown_pct": {
             "type": "number",
-            "maximum": 60.0,
+            "maximum": 90.0,
             "exclusiveMinimum": 0.0,
             "title": "Max Drawdown Pct"
           },
           "max_consecutive_losses": {
             "type": "integer",
-            "maximum": 20.0,
+            "maximum": 50.0,
             "minimum": 1.0,
             "title": "Max Consecutive Losses"
           },
           "max_spread_points": {
             "type": "number",
-            "maximum": 500.0,
+            "maximum": 1000.0,
             "exclusiveMinimum": 0.0,
             "title": "Max Spread Points"
           },
           "max_slippage_points": {
             "type": "number",
-            "maximum": 200.0,
+            "maximum": 500.0,
             "minimum": 0.0,
             "title": "Max Slippage Points"
           },
           "max_margin_usage_pct": {
             "type": "number",
-            "maximum": 80.0,
+            "maximum": 95.0,
             "exclusiveMinimum": 0.0,
             "title": "Max Margin Usage Pct"
           },
           "min_margin_level_pct": {
             "type": "number",
             "maximum": 10000.0,
-            "minimum": 100.0,
+            "minimum": 50.0,
             "title": "Min Margin Level Pct"
           },
           "max_holding_minutes": {
             "type": "integer",
-            "maximum": 20160.0,
+            "maximum": 43200.0,
             "minimum": 5.0,
             "title": "Max Holding Minutes"
           },
@@ -5342,6 +5861,42 @@
           "confirm_risk_parameters": {
             "type": "boolean",
             "title": "Confirm Risk Parameters",
+            "default": false
+          },
+          "risk_mode": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^(PROTECTED|BALANCED|AGGRESSIVE|CUSTOM|OFF)$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Risk Mode"
+          },
+          "parameter_states": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "boolean"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Parameter States"
+          },
+          "acknowledge_aggressive": {
+            "type": "boolean",
+            "title": "Acknowledge Aggressive",
+            "default": false
+          },
+          "acknowledge_off": {
+            "type": "boolean",
+            "title": "Acknowledge Off",
             "default": false
           }
         },
@@ -5410,6 +5965,25 @@
         ],
         "title": "StrategyCreateRequest"
       },
+      "StrategyDuplicateRequest": {
+        "properties": {
+          "name": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 120,
+                "minLength": 2
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          }
+        },
+        "type": "object",
+        "title": "StrategyDuplicateRequest"
+      },
       "StrategyUpdateRequest": {
         "properties": {
           "name": {
@@ -5435,6 +6009,19 @@
               }
             ],
             "title": "Description"
+          },
+          "instrument": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 32,
+                "minLength": 2
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Instrument"
           },
           "is_active": {
             "anyOf": [

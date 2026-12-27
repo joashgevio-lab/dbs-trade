@@ -12,7 +12,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.audit.service import create_notification, record_audit
-from app.models.entities import BrokerAccount, TradeCommand, TradeCycle
+from app.models.entities import BrokerAccount, RiskSetting, TradeCommand, TradeCycle
 
 
 class CycleState(StrEnum):
@@ -82,6 +82,8 @@ class SingleActiveTradeCycleManager:
         symbol: str,
         direction: str,
         locked_params: dict[str, Any] | None = None,
+        strategy_id: str | None = None,
+        risk_mode_locked: str = "PROTECTED",
     ) -> TradeCycle | None:
         """Atomically acquire the persistent Single Active Trade Cycle Lock.
 
@@ -103,6 +105,8 @@ class SingleActiveTradeCycleManager:
             lock_reason="CANDIDATE_SETUP_LOCKED",
             broker_verified_closed=False,
             locked_params_json=locked_params or {},
+            strategy_id=strategy_id,
+            risk_mode_locked=risk_mode_locked,
         )
         try:
             async with db.begin_nested():
@@ -164,11 +168,34 @@ class SingleActiveTradeCycleManager:
             cycle.is_active_lock = False
             cycle.broker_verified_closed = broker_verified_closed or not needs_mt5_verification
             cycle.released_at = datetime.now(UTC)
-            # Apply queued mode change ONLY now that the cycle is verifiably finished
+            # Apply queued trading mode & risk mode changes ONLY now that the cycle is verifiably finished
             acct = await db.get(BrokerAccount, cycle.broker_account_id)
             if acct and acct.pending_next_mode:
                 acct.active_mode = acct.pending_next_mode
                 acct.pending_next_mode = None
+            rs_res = await db.execute(
+                select(RiskSetting).where(RiskSetting.broker_account_id == cycle.broker_account_id)
+            )
+            rs = rs_res.scalar_one_or_none()
+            if rs is not None and rs.pending_risk_mode:
+                prev_rm = rs.risk_mode
+                rs.risk_mode = rs.pending_risk_mode
+                rs.pending_risk_mode = None
+                rs.mode_updated_at = datetime.now(UTC)
+                await record_audit(
+                    db,
+                    event_type="RISK_MODE_CHANGED",
+                    resource_type="risk_settings",
+                    actor_type="SYSTEM",
+                    broker_account_id=cycle.broker_account_id,
+                    resource_id=rs.id,
+                    severity="WARNING" if rs.risk_mode in ("AGGRESSIVE", "OFF") else "INFO",
+                    details={
+                        "previous_mode": prev_rm,
+                        "new_mode": rs.risk_mode,
+                        "applied_at_cycle_boundary": cycle.id,
+                    },
+                )
 
         await record_audit(
             db,

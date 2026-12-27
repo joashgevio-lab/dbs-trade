@@ -20,6 +20,7 @@ from app.models.entities import (
     AIActiveConfig,
     AIAnalysis,
     AIProvider,
+    AuditLog,
     BrokerAccount,
     Deal,
     DetectedSetup,
@@ -32,6 +33,13 @@ from app.models.entities import (
     TradeCommand,
     TradeCycle,
     User,
+)
+from app.risk.engine import (
+    BALANCED_PRESET_VALUES,
+    CONFIGURABLE_RISK_POLICIES,
+    RISK_MODE_CATALOG,
+    RiskOperatingMode,
+    resolve_effective_risk_config,
 )
 from app.trade_cycle.manager import CycleState, trade_cycle_manager
 
@@ -56,17 +64,17 @@ class LiveActivationRequest(BaseModel):
 class RiskSettingsUpdate(BaseModel):
     account_id: str | None = None
     require_stop_loss: bool = True
-    min_risk_reward: float = Field(ge=1.0, le=20.0)
-    max_risk_per_trade_pct: float = Field(gt=0.0, le=10.0)
-    max_daily_loss_pct: float = Field(gt=0.0, le=25.0)
-    max_weekly_loss_pct: float = Field(gt=0.0, le=50.0)
-    max_drawdown_pct: float = Field(gt=0.0, le=60.0)
-    max_consecutive_losses: int = Field(ge=1, le=20)
-    max_spread_points: float = Field(gt=0.0, le=500.0)
-    max_slippage_points: float = Field(ge=0.0, le=200.0)
-    max_margin_usage_pct: float = Field(gt=0.0, le=80.0)
-    min_margin_level_pct: float = Field(ge=100.0, le=10000.0)
-    max_holding_minutes: int = Field(ge=5, le=20160)
+    min_risk_reward: float = Field(ge=0.2, le=20.0)
+    max_risk_per_trade_pct: float = Field(gt=0.0, le=50.0)
+    max_daily_loss_pct: float = Field(gt=0.0, le=80.0)
+    max_weekly_loss_pct: float = Field(gt=0.0, le=90.0)
+    max_drawdown_pct: float = Field(gt=0.0, le=90.0)
+    max_consecutive_losses: int = Field(ge=1, le=50)
+    max_spread_points: float = Field(gt=0.0, le=1000.0)
+    max_slippage_points: float = Field(ge=0.0, le=500.0)
+    max_margin_usage_pct: float = Field(gt=0.0, le=95.0)
+    min_margin_level_pct: float = Field(ge=50.0, le=10000.0)
+    max_holding_minutes: int = Field(ge=5, le=43200)
     allow_overnight: bool = False
     allow_weekend: bool = False
     news_filter_enabled: bool = False
@@ -74,6 +82,20 @@ class RiskSettingsUpdate(BaseModel):
         default="MANUAL_CONFIRM", pattern="^(MANUAL_CONFIRM|AUTO_ON_EMERGENCY)$"
     )
     confirm_risk_parameters: bool = False
+    # v2.0.3 additive five-mode & per-parameter controls
+    risk_mode: str | None = Field(default=None, pattern="^(PROTECTED|BALANCED|AGGRESSIVE|CUSTOM|OFF)$")
+    parameter_states: dict[str, bool] | None = None
+    acknowledge_aggressive: bool = False
+    acknowledge_off: bool = False
+
+
+class RiskModeSelectRequest(BaseModel):
+    account_id: str | None = None
+    risk_mode: str = Field(pattern="^(PROTECTED|BALANCED|AGGRESSIVE|CUSTOM|OFF)$")
+    apply_preset: bool = False
+    acknowledge_aggressive: bool = False
+    acknowledge_off: bool = False
+    parameter_states: dict[str, bool] | None = None
 
 
 class LotSettingsUpdate(BaseModel):
@@ -397,6 +419,26 @@ async def get_dashboard(
         and (acct.environment.upper() != "LIVE" or acct.live_market_execution_confirmed_at is not None)
     )
 
+    eff_risk = resolve_effective_risk_config(
+        risk_mode=risk_cfg.risk_mode if risk_cfg else RiskOperatingMode.PROTECTED.value,
+        values={
+            "max_risk_per_trade_pct": risk_cfg.max_risk_per_trade_pct if risk_cfg else None,
+            "max_daily_loss_pct": risk_cfg.max_daily_loss_pct if risk_cfg else None,
+            "max_weekly_loss_pct": risk_cfg.max_weekly_loss_pct if risk_cfg else None,
+            "max_drawdown_pct": risk_cfg.max_drawdown_pct if risk_cfg else None,
+            "min_risk_reward": risk_cfg.min_risk_reward if risk_cfg else None,
+            "max_consecutive_losses": risk_cfg.max_consecutive_losses if risk_cfg else None,
+            "max_spread_points": risk_cfg.max_spread_points if risk_cfg else None,
+            "max_slippage_points": risk_cfg.max_slippage_points if risk_cfg else None,
+            "max_margin_usage_pct": risk_cfg.max_margin_usage_pct if risk_cfg else None,
+            "min_margin_level_pct": risk_cfg.min_margin_level_pct if risk_cfg else None,
+            "max_holding_minutes": risk_cfg.max_holding_minutes if risk_cfg else None,
+            "allow_overnight": risk_cfg.allow_overnight if risk_cfg else False,
+            "allow_weekend": risk_cfg.allow_weekend if risk_cfg else False,
+        },
+        parameter_states=risk_cfg.parameter_states_json if risk_cfg else {},
+    )
+
     return {
         "app_name": "DBS TRADE",
         "has_account": True,
@@ -427,6 +469,7 @@ async def get_dashboard(
             "is_locked": active_cycle is not None,
             "setup_id": active_cycle.setup_id if active_cycle else None,
             "locked_mode": active_cycle.trading_mode_locked if active_cycle else None,
+            "risk_mode_locked": active_cycle.risk_mode_locked if active_cycle else None,
             "error_message": active_cycle.error_message if active_cycle else None,
         },
         "active_pending_order": (
@@ -475,9 +518,15 @@ async def get_dashboard(
             "latest_at": latest_fai.created_at.isoformat() if latest_fai else None,
         },
         "risk_status": {
-            "configured": bool(risk_cfg and risk_cfg.configured_by_user),
+            "configured": bool(risk_cfg and (risk_cfg.configured_by_user or (risk_cfg.risk_mode == "OFF" and risk_cfg.off_acknowledged))),
             "single_active_cycle_enforced": True,
             "market_order_disabled": not market_exec_active,
+            "risk_mode": eff_risk.risk_mode,
+            "pending_risk_mode": risk_cfg.pending_risk_mode if risk_cfg else None,
+            "is_risk_off": eff_risk.is_risk_off,
+            "status_banner": eff_risk.status_banner,
+            "display_notice": eff_risk.display_notice,
+            "disabled_policies_count": len(eff_risk.disabled_policies),
         },
         "risk_guard": {
             "max_daily_loss_pct": risk_cfg.max_daily_loss_pct if risk_cfg else None,
@@ -505,20 +554,38 @@ async def get_dashboard(
     }
 
 
-@router.get("/risk/settings")
-async def get_risk_settings(
-    account_id: str | None = Query(default=None),
-    current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
+def _risk_values_dict(cfg: RiskSetting) -> dict[str, Any]:
+    return {
+        "max_risk_per_trade_pct": cfg.max_risk_per_trade_pct,
+        "max_daily_loss_pct": cfg.max_daily_loss_pct,
+        "max_weekly_loss_pct": cfg.max_weekly_loss_pct,
+        "max_drawdown_pct": cfg.max_drawdown_pct,
+        "min_risk_reward": cfg.min_risk_reward,
+        "max_consecutive_losses": cfg.max_consecutive_losses,
+        "max_spread_points": cfg.max_spread_points,
+        "max_slippage_points": cfg.max_slippage_points,
+        "max_margin_usage_pct": cfg.max_margin_usage_pct,
+        "min_margin_level_pct": cfg.min_margin_level_pct,
+        "max_holding_minutes": cfg.max_holding_minutes,
+        "allow_overnight": cfg.allow_overnight,
+        "allow_weekend": cfg.allow_weekend,
+    }
+
+
+def _sanitize_parameter_states(raw: dict[str, bool] | None) -> dict[str, bool]:
+    if not raw:
+        return {}
+    return {k: bool(v) for k, v in raw.items() if k in CONFIGURABLE_RISK_POLICIES}
+
+
+def _build_risk_settings_payload(
+    acct: BrokerAccount, cfg: RiskSetting, active_cycle: TradeCycle | None
 ) -> dict[str, Any]:
-    acct = await get_owned_account(db, user_id=current_user.id, account_id=account_id)
-    res = await db.execute(select(RiskSetting).where(RiskSetting.broker_account_id == acct.id))
-    cfg = res.scalar_one_or_none()
-    if cfg is None:
-        cfg = RiskSetting(broker_account_id=acct.id, configured_by_user=False)
-        db.add(cfg)
-        await db.commit()
-        await db.refresh(cfg)
+    eff = resolve_effective_risk_config(
+        risk_mode=cfg.risk_mode,
+        values=_risk_values_dict(cfg),
+        parameter_states=cfg.parameter_states_json,
+    )
     return {
         "account_id": acct.id,
         "configured_by_user": cfg.configured_by_user,
@@ -540,7 +607,220 @@ async def get_risk_settings(
         "allow_weekend": cfg.allow_weekend,
         "news_filter_enabled": cfg.news_filter_enabled,
         "emergency_close_positions_policy": cfg.emergency_close_positions_policy,
+        # v2.0.3 Five-Mode Risk Control fields
+        "risk_mode": cfg.risk_mode,
+        "pending_risk_mode": cfg.pending_risk_mode,
+        "parameter_states": eff.parameter_states,
+        "aggressive_acknowledged": cfg.aggressive_acknowledged,
+        "aggressive_acknowledged_at": (
+            cfg.aggressive_acknowledged_at.isoformat() if cfg.aggressive_acknowledged_at else None
+        ),
+        "off_acknowledged": cfg.off_acknowledged,
+        "off_acknowledged_at": cfg.off_acknowledged_at.isoformat() if cfg.off_acknowledged_at else None,
+        "mode_updated_at": cfg.mode_updated_at.isoformat() if cfg.mode_updated_at else None,
+        "active_cycle_running": active_cycle is not None,
+        "active_cycle_state": active_cycle.state if active_cycle else "IDLE",
+        "effective_config": eff.to_dict(),
+        "modes": RISK_MODE_CATALOG,
     }
+
+
+@router.get("/risk/settings")
+async def get_risk_settings(
+    account_id: str | None = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    acct = await get_owned_account(db, user_id=current_user.id, account_id=account_id)
+    res = await db.execute(select(RiskSetting).where(RiskSetting.broker_account_id == acct.id))
+    cfg = res.scalar_one_or_none()
+    if cfg is None:
+        cfg = RiskSetting(broker_account_id=acct.id, configured_by_user=False)
+        db.add(cfg)
+        await db.commit()
+        await db.refresh(cfg)
+    active_cycle = await trade_cycle_manager.get_active_cycle(db, acct.id)
+    return _build_risk_settings_payload(acct, cfg, active_cycle)
+
+
+@router.get("/risk/modes")
+async def get_risk_modes(
+    account_id: str | None = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    acct = await get_owned_account(db, user_id=current_user.id, account_id=account_id)
+    res = await db.execute(select(RiskSetting).where(RiskSetting.broker_account_id == acct.id))
+    cfg = res.scalar_one_or_none()
+    active_cycle = await trade_cycle_manager.get_active_cycle(db, acct.id)
+    return {
+        "account_id": acct.id,
+        "active_risk_mode": cfg.risk_mode if cfg else RiskOperatingMode.PROTECTED.value,
+        "pending_risk_mode": cfg.pending_risk_mode if cfg else None,
+        "active_cycle_running": active_cycle is not None,
+        "modes": RISK_MODE_CATALOG,
+    }
+
+
+@router.get("/risk/effective")
+async def get_effective_risk_configuration(
+    account_id: str | None = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    acct = await get_owned_account(db, user_id=current_user.id, account_id=account_id)
+    res = await db.execute(select(RiskSetting).where(RiskSetting.broker_account_id == acct.id))
+    cfg = res.scalar_one_or_none()
+    if cfg is None:
+        eff = resolve_effective_risk_config(risk_mode=RiskOperatingMode.PROTECTED.value)
+        return {"account_id": acct.id, "configured": False, **eff.to_dict()}
+    eff = resolve_effective_risk_config(
+        risk_mode=cfg.risk_mode,
+        values=_risk_values_dict(cfg),
+        parameter_states=cfg.parameter_states_json,
+    )
+    return {
+        "account_id": acct.id,
+        "configured": cfg.configured_by_user,
+        "pending_risk_mode": cfg.pending_risk_mode,
+        **eff.to_dict(),
+    }
+
+
+@router.get("/risk/audit")
+async def get_risk_audit_history(
+    account_id: str | None = Query(default=None),
+    limit: int = Query(default=30, ge=1, le=100),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
+    acct = await get_owned_account(db, user_id=current_user.id, account_id=account_id)
+    risk_events = [
+        "RISK_SETTINGS_UPDATED",
+        "RISK_MODE_CHANGED",
+        "RISK_MODE_CHANGE_QUEUED",
+        "RISK_AGGRESSIVE_ACTIVATED",
+        "RISK_OFF_ACTIVATED",
+        "RISK_REENABLED",
+        "RISK_MODE_OFF_EXECUTION",
+    ]
+    res = await db.execute(
+        select(AuditLog)
+        .where(
+            AuditLog.broker_account_id == acct.id,
+            AuditLog.event_type.in_(risk_events),
+        )
+        .order_by(AuditLog.created_at.desc())
+        .limit(limit)
+    )
+    return [
+        {
+            "id": a.id,
+            "event_type": a.event_type,
+            "severity": a.severity,
+            "actor_type": a.actor_type,
+            "details": a.details_json,
+            "created_at": a.created_at.isoformat(),
+        }
+        for a in res.scalars().all()
+    ]
+
+
+@router.post("/risk/mode")
+async def select_risk_mode(
+    payload: RiskModeSelectRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    acct = await get_owned_account(db, user_id=current_user.id, account_id=payload.account_id)
+    res = await db.execute(select(RiskSetting).where(RiskSetting.broker_account_id == acct.id))
+    cfg = res.scalar_one_or_none()
+    if cfg is None:
+        cfg = RiskSetting(broker_account_id=acct.id, configured_by_user=False)
+        db.add(cfg)
+        await db.flush()
+
+    target_mode = payload.risk_mode.upper()
+    now = datetime.now(UTC)
+
+    # Mandatory acknowledgments for AGGRESSIVE & RISK MANAGEMENT OFF
+    if target_mode == RiskOperatingMode.AGGRESSIVE.value and not payload.acknowledge_aggressive:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Aktivasi Aggressive Mode mewajibkan persetujuan konfirmasi risiko eksplisit.",
+        )
+    if target_mode == RiskOperatingMode.OFF.value and not payload.acknowledge_off:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Menonaktifkan Risk Management (OFF) mewajibkan konfirmasi tanggung jawab eksplisit.",
+        )
+
+    prev_mode = cfg.risk_mode
+    active_cycle = await trade_cycle_manager.get_active_cycle(db, acct.id)
+
+    if target_mode == RiskOperatingMode.AGGRESSIVE.value:
+        cfg.aggressive_acknowledged = True
+        cfg.aggressive_acknowledged_at = now
+    elif target_mode == RiskOperatingMode.OFF.value:
+        cfg.off_acknowledged = True
+        cfg.off_acknowledged_at = now
+        cfg.off_activated_by_user_id = current_user.id
+        cfg.configured_by_user = True
+
+    if payload.parameter_states is not None:
+        cfg.parameter_states_json = _sanitize_parameter_states(payload.parameter_states)
+
+    if target_mode == RiskOperatingMode.BALANCED.value and payload.apply_preset:
+        for k, v in BALANCED_PRESET_VALUES.items():
+            setattr(cfg, k, v)
+        if cfg.max_spread_points is None:
+            cfg.max_spread_points = 35.0
+        if cfg.max_slippage_points is None:
+            cfg.max_slippage_points = 20.0
+        cfg.configured_by_user = True
+
+    applied_immediately = False
+    if active_cycle is not None:
+        # Section 15: NEVER silently mutate submitted orders or active positions! Queue for next cycle boundary.
+        cfg.pending_risk_mode = target_mode
+        event_name = "RISK_MODE_CHANGE_QUEUED"
+    else:
+        cfg.risk_mode = target_mode
+        cfg.pending_risk_mode = None
+        cfg.mode_updated_at = now
+        applied_immediately = True
+        if target_mode == RiskOperatingMode.OFF.value:
+            event_name = "RISK_OFF_ACTIVATED"
+        elif prev_mode == RiskOperatingMode.OFF.value and target_mode != RiskOperatingMode.OFF.value:
+            event_name = "RISK_REENABLED"
+        elif target_mode == RiskOperatingMode.AGGRESSIVE.value:
+            event_name = "RISK_AGGRESSIVE_ACTIVATED"
+        else:
+            event_name = "RISK_MODE_CHANGED"
+
+    await record_audit(
+        db,
+        event_type=event_name,
+        resource_type="risk_settings",
+        actor_type="USER",
+        user_id=current_user.id,
+        broker_account_id=acct.id,
+        resource_id=cfg.id,
+        severity="WARNING" if target_mode in ("AGGRESSIVE", "OFF") else "INFO",
+        details={
+            "previous_mode": prev_mode,
+            "requested_mode": target_mode,
+            "applied_immediately": applied_immediately,
+            "active_cycle_locked": active_cycle is not None,
+            "aggressive_acknowledged": cfg.aggressive_acknowledged,
+            "off_acknowledged": cfg.off_acknowledged,
+        },
+    )
+    await db.commit()
+    await db.refresh(cfg)
+    payload_out = _build_risk_settings_payload(acct, cfg, active_cycle)
+    payload_out["applied_immediately"] = applied_immediately
+    return payload_out
 
 
 @router.put("/risk/settings")
@@ -555,6 +835,10 @@ async def update_risk_settings(
     if cfg is None:
         cfg = RiskSetting(broker_account_id=acct.id)
         db.add(cfg)
+
+    prev_snapshot = _risk_values_dict(cfg)
+    prev_mode = cfg.risk_mode
+    now = datetime.now(UTC)
 
     cfg.require_stop_loss = True  # Mandatory Stop Loss cannot be disabled
     cfg.min_risk_reward = payload.min_risk_reward
@@ -576,6 +860,38 @@ async def update_risk_settings(
     cfg.emergency_close_positions_policy = payload.emergency_close_positions_policy
     cfg.configured_by_user = payload.confirm_risk_parameters
 
+    if payload.parameter_states is not None:
+        cfg.parameter_states_json = _sanitize_parameter_states(payload.parameter_states)
+
+    active_cycle = await trade_cycle_manager.get_active_cycle(db, acct.id)
+    if payload.risk_mode is not None:
+        req_mode = payload.risk_mode.upper()
+        if req_mode == RiskOperatingMode.AGGRESSIVE.value and not (
+            payload.acknowledge_aggressive or cfg.aggressive_acknowledged
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Aktivasi Aggressive Mode mewajibkan konfirmasi eksplisit.",
+            )
+        if req_mode == RiskOperatingMode.OFF.value and not (payload.acknowledge_off or cfg.off_acknowledged):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Menonaktifkan Risk Management (OFF) mewajibkan konfirmasi eksplisit.",
+            )
+        if req_mode == RiskOperatingMode.AGGRESSIVE.value and payload.acknowledge_aggressive:
+            cfg.aggressive_acknowledged = True
+            cfg.aggressive_acknowledged_at = now
+        if req_mode == RiskOperatingMode.OFF.value and payload.acknowledge_off:
+            cfg.off_acknowledged = True
+            cfg.off_acknowledged_at = now
+            cfg.off_activated_by_user_id = current_user.id
+        if active_cycle is not None and req_mode != cfg.risk_mode:
+            cfg.pending_risk_mode = req_mode
+        else:
+            cfg.risk_mode = req_mode
+            cfg.pending_risk_mode = None
+            cfg.mode_updated_at = now
+
     await record_audit(
         db,
         event_type="RISK_SETTINGS_UPDATED",
@@ -583,10 +899,20 @@ async def update_risk_settings(
         actor_type="USER",
         user_id=current_user.id,
         broker_account_id=acct.id,
-        details={"configured": cfg.configured_by_user, "max_risk_per_trade_pct": cfg.max_risk_per_trade_pct},
+        details={
+            "configured": cfg.configured_by_user,
+            "previous_mode": prev_mode,
+            "risk_mode": cfg.risk_mode,
+            "pending_risk_mode": cfg.pending_risk_mode,
+            "previous": prev_snapshot,
+            "updated": _risk_values_dict(cfg),
+        },
     )
     await db.commit()
-    return {"account_id": acct.id, "configured_by_user": cfg.configured_by_user, "status": "saved"}
+    await db.refresh(cfg)
+    out = _build_risk_settings_payload(acct, cfg, active_cycle)
+    out["status"] = "saved"
+    return out
 
 
 @router.get("/lot/settings")
@@ -741,7 +1067,10 @@ async def start_trading(
     lot_res = await db.execute(select(LotSetting).where(LotSetting.broker_account_id == acct.id))
     lot_cfg = lot_res.scalar_one_or_none()
 
-    if not risk_cfg or not risk_cfg.configured_by_user:
+    risk_ready = bool(
+        risk_cfg and (risk_cfg.configured_by_user or (risk_cfg.risk_mode == "OFF" and risk_cfg.off_acknowledged))
+    )
+    if not risk_ready:
         raise HTTPException(status_code=400, detail="Konfigurasi Risk Engine wajib diisi dan dikonfirmasi sebelum Start.")
     if not lot_cfg or not lot_cfg.configured_by_user:
         raise HTTPException(status_code=400, detail="Konfigurasi Manual/Auto Lot wajib diisi dan dikonfirmasi sebelum Start.")

@@ -458,12 +458,18 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
             </div>
             <span
               className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
-                dashboard.risk_status.configured
-                  ? 'bg-[#16C784]/15 text-[#16C784] border border-[#16C784]/40'
-                  : 'bg-[#E8B85C]/15 text-[#E8B85C] border border-[#E8B85C]/40'
+                dashboard.risk_status.is_risk_off
+                  ? 'bg-[#EA5B62]/20 text-[#EA5B62] border border-[#EA5B62]/60'
+                  : dashboard.risk_status.risk_mode === 'AGGRESSIVE'
+                    ? 'bg-[#E8B85C]/20 text-[#E8B85C] border border-[#E8B85C]/50'
+                    : dashboard.risk_status.configured
+                      ? 'bg-[#16C784]/15 text-[#16C784] border border-[#16C784]/40'
+                      : 'bg-[#E8B85C]/15 text-[#E8B85C] border border-[#E8B85C]/40'
               }`}
             >
-              {dashboard.risk_status.configured ? 'Dikonfirmasi' : 'Belum Diatur'}
+              {dashboard.risk_status.is_risk_off
+                ? 'RISK OFF'
+                : dashboard.risk_status.risk_mode || (dashboard.risk_status.configured ? 'Dikonfirmasi' : 'Belum Diatur')}
             </span>
           </div>
           <div className="space-y-2 text-xs tabular-nums">

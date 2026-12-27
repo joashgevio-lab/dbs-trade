@@ -332,6 +332,10 @@ class Strategy(Base, TimestampMixin):
     instrument: Mapped[str] = mapped_column(String(32), default="XAUUSD", nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     current_version_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    # v2.0.3 Strategy Management soft-delete & status tracking (preserves historical records)
+    status: Mapped[str] = mapped_column(String(24), default="ENABLED", nullable=False)  # ENABLED | DISABLED | ARCHIVED
+    is_deleted: Mapped[bool] = mapped_column(Boolean, default=False, index=True, nullable=False)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class StrategyVersion(Base):
@@ -472,6 +476,9 @@ class TradeCycle(Base, TimestampMixin):
     broker_position_ticket: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     locked_params_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # v2.0.3 Strategy & Risk Mode snapshot locked for this trade cycle
+    strategy_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
+    risk_mode_locked: Mapped[str] = mapped_column(String(24), default="PROTECTED", nullable=False)
 
     __table_args__ = (
         # Database-level guarantee: at most ONE active trade cycle per broker_account!
@@ -585,6 +592,11 @@ class RiskAssessment(Base):
     estimated_margin: Mapped[float | None] = mapped_column(Float, nullable=True)
     checks_passed_json: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
     rejection_reasons_json: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
+    # v2.0.3 Five-Mode Risk Control audit fields
+    risk_mode: Mapped[str] = mapped_column(String(24), default="PROTECTED", nullable=False)
+    disabled_policies_json: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
+    mandatory_checks_json: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
+    effective_config_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     evaluated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
@@ -740,6 +752,16 @@ class RiskSetting(Base, TimestampMixin):
         String(32), default="MANUAL_CONFIRM", nullable=False
     )
     configured_by_user: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    # v2.0.3 Five-Mode Risk Control (PROTECTED | BALANCED | AGGRESSIVE | CUSTOM | OFF)
+    risk_mode: Mapped[str] = mapped_column(String(24), default="PROTECTED", nullable=False)
+    pending_risk_mode: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    parameter_states_json: Mapped[dict[str, bool]] = mapped_column(JSON, default=dict, nullable=False)
+    aggressive_acknowledged: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    aggressive_acknowledged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    off_acknowledged: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    off_acknowledged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    off_activated_by_user_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    mode_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     broker_account: Mapped[BrokerAccount] = relationship(back_populates="risk_setting")
 
