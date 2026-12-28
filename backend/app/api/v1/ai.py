@@ -168,6 +168,12 @@ async def delete_ai_credential(
     cred = res.scalar_one_or_none()
     if cred is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Credential not found")
+    cfg_res = await db.execute(select(AIActiveConfig).where(AIActiveConfig.user_id == current_user.id))
+    cfg = cfg_res.scalar_one_or_none()
+    if cfg is not None and cfg.credential_id == credential_id:
+        cfg.credential_id = None
+        cfg.provider_id = None
+        cfg.model_id = None
     await db.execute(delete(AICredential).where(AICredential.id == credential_id))
     await record_audit(
         db,
@@ -375,14 +381,16 @@ async def get_active_ai_config(
         await db.refresh(cfg)
 
     provider_slug = None
-    if cfg.provider_id:
+    active_model_id = None
+    if cfg.credential_id and cfg.provider_id:
         p = await db.get(AIProvider, cfg.provider_id)
         provider_slug = p.slug if p else None
+        active_model_id = cfg.model_id
 
     return AIActiveConfigOut(
         provider_slug=provider_slug,
         credential_id=cfg.credential_id,
-        model_id=cfg.model_id,
+        model_id=active_model_id,
         fallback_enabled=cfg.fallback_enabled,
         max_input_tokens=cfg.max_input_tokens,
         max_output_tokens=cfg.max_output_tokens,

@@ -333,8 +333,9 @@ async def get_dashboard(
 
     ai_cfg_res = await db.execute(select(AIActiveConfig).where(AIActiveConfig.user_id == current_user.id))
     ai_cfg = ai_cfg_res.scalar_one_or_none()
+    ai_is_connected = bool(ai_cfg and ai_cfg.credential_id and ai_cfg.provider_id and ai_cfg.model_id)
     ai_provider_name = None
-    if ai_cfg and ai_cfg.provider_id:
+    if ai_is_connected and ai_cfg and ai_cfg.provider_id:
         p = await db.get(AIProvider, ai_cfg.provider_id)
         ai_provider_name = p.display_name if p else None
 
@@ -345,7 +346,7 @@ async def get_dashboard(
             "active_mode": "INTRADAY",
             "auto_trading_enabled": False,
             "ai_provider": ai_provider_name,
-            "ai_model": ai_cfg.model_id if ai_cfg else None,
+            "ai_model": ai_cfg.model_id if ai_is_connected and ai_cfg else None,
             "message": "Belum ada akun broker MT5 yang terhubung.",
         }
 
@@ -502,7 +503,7 @@ async def get_dashboard(
         ),
         "ai": {
             "provider": ai_provider_name,
-            "model": ai_cfg.model_id if ai_cfg else None,
+            "model": ai_cfg.model_id if ai_is_connected and ai_cfg else None,
             "monthly_budget_usd": ai_cfg.monthly_budget_usd if ai_cfg else 10.0,
         },
         "full_ai_mode": {
