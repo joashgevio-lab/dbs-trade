@@ -240,7 +240,7 @@ class PendingActionEnum(StrEnum):
 
 
 class FullAIAnalysisBreakdown(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")
 
     market_structure: str = Field(default="", max_length=400)
     liquidity: str = Field(default="", max_length=400)

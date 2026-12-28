@@ -182,8 +182,11 @@ class OpenAICompatibleBaseAdapter(AIProviderAdapter):
                 {"role": "user", "content": user_payload_json},
             ],
         }
-        if self.provider_slug in ("openai", "deepseek", "openrouter"):
+        if self.provider_slug in ("openai", "deepseek", "openrouter", "custom"):
             body["response_format"] = {"type": "json_object"}
+            # Keep reasoning models (e.g. deepseek-v4.1-flash, o3/o4, reasoner) concise so
+            # reasoning_content never exhausts max_tokens before emitting final JSON content.
+            body["reasoning_effort"] = "low"
 
         t0 = time.monotonic()
         try:
@@ -193,6 +196,16 @@ class OpenAICompatibleBaseAdapter(AIProviderAdapter):
                     headers=self._headers(),
                     json=body,
                 )
+                # Graceful fallback for strict OpenAI-compatible gateways that reject optional fields.
+                if resp.status_code in (400, 422) and ("reasoning_effort" in body or "response_format" in body):
+                    fallback_body = {
+                        k: v for k, v in body.items() if k not in ("reasoning_effort", "response_format")
+                    }
+                    resp = await client.post(
+                        f"{self.base_url}/chat/completions",
+                        headers=self._headers(),
+                        json=fallback_body,
+                    )
             latency = int((time.monotonic() - t0) * 1000)
             if resp.status_code == 429:
                 return NormalizedAICallResult(
@@ -224,13 +237,21 @@ class OpenAICompatibleBaseAdapter(AIProviderAdapter):
 
             payload = resp.json()
             choices = payload.get("choices") or []
-            raw_text = choices[0]["message"]["content"] if choices else ""
+            first_choice = choices[0] if choices else {}
+            first_msg = first_choice.get("message") or {}
+            raw_text = first_msg.get("content") or ""
+            finish_reason = first_choice.get("finish_reason")
             usage = payload.get("usage") or {}
             p_tok = int(usage.get("prompt_tokens") or 0)
             c_tok = int(usage.get("completion_tokens") or 0)
             t_tok = int(usage.get("total_tokens") or (p_tok + c_tok))
             parsed = _extract_json_object(raw_text)
             if parsed is None:
+                err_msg = (
+                    "Provider hit max_tokens before finishing JSON output"
+                    if finish_reason == "length"
+                    else "Provider response was not valid JSON"
+                )
                 return NormalizedAICallResult(
                     ok=False,
                     provider_slug=self.provider_slug,
@@ -241,7 +262,7 @@ class OpenAICompatibleBaseAdapter(AIProviderAdapter):
                     total_tokens=t_tok,
                     latency_ms=latency,
                     error_code="MALFORMED_JSON",
-                    error_message="Provider response was not valid JSON",
+                    error_message=err_msg,
                 )
             return NormalizedAICallResult(
                 ok=True,
