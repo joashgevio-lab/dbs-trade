@@ -701,6 +701,7 @@ async def get_live_market_candles(
 
 
 @router.get("/mt5/ea/commands")
+@router.post("/mt5/ea/commands/poll")
 async def ea_poll_commands(
     ctx: EAAuthContext = Depends(verify_ea_request),
     db: AsyncSession = Depends(get_db),

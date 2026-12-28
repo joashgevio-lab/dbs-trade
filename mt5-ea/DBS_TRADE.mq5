@@ -223,8 +223,16 @@ void SendHeartbeat()
 void PollAndProcessCommands()
 {
    string resp = "";
-   int code = g_http.Request("GET", "/mt5/ea/commands", "", resp);
-   if(code != 200 || StringLen(resp) < 5) return;
+   // Use POST with non-empty JSON body (same proven path as heartbeat/reconcile) to avoid
+   // MQL5 WebRequest empty-GET quirks across proxy/TLS layers.
+   int code = g_http.Request("POST", "/mt5/ea/commands/poll", "{\"poll\":true}", resp);
+   if(code != 200)
+   {
+      if(code > 0)
+         PrintFormat("[DBS TRADE] PollCommands HTTP %d: %s", code, StringSubstr(resp, 0, 160));
+      return;
+   }
+   if(StringLen(resp) < 5) return;
 
    // Process first command object in array (Single Active Cycle = at most 1 command)
    int obj_start = StringFind(resp, "{");

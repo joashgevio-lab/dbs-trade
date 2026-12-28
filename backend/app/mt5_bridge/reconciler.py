@@ -9,7 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.audit.service import create_notification, record_audit
-from app.models.entities import BrokerAccount, MT5Connection, PendingOrder, Position
+from app.models.entities import BrokerAccount, MT5Connection, PendingOrder, Position, TradeCommand
 from app.trade_cycle.manager import CycleState, trade_cycle_manager
 
 
@@ -250,6 +250,46 @@ async def reconcile_mt5_snapshot(
             "action_taken": "ZERO_EXPOSURE_CONFIRMED_AWAITING_ERROR_LOCK_CLEAR",
             "cycle_state": CycleState.ERROR_LOCKED.value,
         }
+
+    # Active cycle in APPROVED where command already expired/cancelled/rejected and MT5 has 0 exposure -> release lock!
+    if cur_state == CycleState.APPROVED:
+        should_expire = False
+        if active_cycle.active_command_id:
+            cmd_res = await db.execute(
+                select(TradeCommand).where(TradeCommand.command_id == active_cycle.active_command_id)
+            )
+            cmd = cmd_res.scalar_one_or_none()
+            if cmd is None:
+                should_expire = True
+            else:
+                exp = cmd.expires_at if cmd.expires_at.tzinfo else cmd.expires_at.replace(tzinfo=UTC)
+                if cmd.status in ("EXPIRED", "CANCELLED", "REJECTED"):
+                    should_expire = True
+                elif exp <= now:
+                    cmd.status = "EXPIRED"
+                    should_expire = True
+        else:
+            # No command attached for >5 minutes while MT5 confirms zero exposure
+            updated = active_cycle.updated_at if active_cycle.updated_at.tzinfo else active_cycle.updated_at.replace(tzinfo=UTC)
+            if (now - updated).total_seconds() > 300:
+                should_expire = True
+
+        if should_expire:
+            await trade_cycle_manager.transition(
+                db,
+                active_cycle,
+                CycleState.EXPIRED,
+                reason="RECONCILED_APPROVED_COMMAND_EXPIRED_ZERO_EXPOSURE",
+                broker_verified_closed=True,
+            )
+            connection.reconciliation_status = "OK"
+            connection.last_reconciliation_at = now
+            await db.commit()
+            return {
+                "reconciliation_status": "OK",
+                "action_taken": "VERIFIED_RELEASED_EXPIRED_APPROVED_TO_IDLE",
+                "cycle_state": "IDLE",
+            }
 
     # Active cycle in CANDIDATE_DETECTED / AI_PENDING / APPROVED (in-flight before placement)
     connection.reconciliation_status = "OK"

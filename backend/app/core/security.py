@@ -139,9 +139,11 @@ def verify_ea_signature(
     if hmac.compare_digest(expected, provided):
         return True
     # Backward compatibility for MQL5 EA builds where CryptEncode(CRYPT_HASH_SHA256)
-    # returns empty string on a 0-length uchar[] array for empty-body GET requests.
+    # on empty-body GET requests yields either "" or SHA256(b"\x00").
     if method.upper() == "GET" and len(body) == 0:
-        mql5_empty_canonical = f"GET\n{path}\n{timestamp}\n{nonce}\n".encode()
-        mql5_expected = hmac.new(secret.encode("utf-8"), mql5_empty_canonical, hashlib.sha256).hexdigest()
-        return hmac.compare_digest(mql5_expected, provided)
+        for alt_hash in ("", sha256_hex(b"\x00")):
+            alt_canonical = f"GET\n{path}\n{timestamp}\n{nonce}\n{alt_hash}".encode()
+            alt_expected = hmac.new(secret.encode("utf-8"), alt_canonical, hashlib.sha256).hexdigest()
+            if hmac.compare_digest(alt_expected, provided):
+                return True
     return False
