@@ -395,7 +395,11 @@ async def get_dashboard(
 
     notif_res = await db.execute(
         select(Notification)
-        .where(Notification.user_id == current_user.id, Notification.severity.in_(["WARNING", "ERROR", "CRITICAL"]))
+        .where(
+            Notification.user_id == current_user.id,
+            Notification.is_read.is_(False),
+            Notification.severity.in_(["WARNING", "ERROR", "CRITICAL"]),
+        )
         .order_by(Notification.created_at.desc())
         .limit(5)
     )
