@@ -67,8 +67,8 @@ bool ValidatePendingLimitCommand(const DbsTradeCommand &cmd, string &reject_reas
       return false;
    }
 
-   // Expiry guard
-   if(cmd.expires_at_utc > 0 && TimeGMT() >= cmd.expires_at_utc)
+   // Expiry guard (cmd.expires_at_utc is translated into MT5 TimeTradeServer())
+   if(cmd.expires_at_utc > 0 && TimeTradeServer() >= cmd.expires_at_utc)
    {
       reject_reason = "COMMAND_EXPIRED";
       return false;
@@ -192,7 +192,7 @@ bool ValidateModifyPendingCommand(const DbsTradeCommand &cmd, ulong &ticket_out,
       reject_reason = "SYMBOL_NOT_AVAILABLE";
       return false;
    }
-   if(cmd.expires_at_utc > 0 && TimeGMT() >= cmd.expires_at_utc)
+   if(cmd.expires_at_utc > 0 && TimeTradeServer() >= cmd.expires_at_utc)
    {
       reject_reason = "COMMAND_EXPIRED";
       return false;
@@ -298,7 +298,7 @@ bool ValidateMarketOrderCommand(const DbsTradeCommand &cmd, string &reject_reaso
       reject_reason = "SYMBOL_NOT_AVAILABLE";
       return false;
    }
-   if(cmd.expires_at_utc > 0 && TimeGMT() >= cmd.expires_at_utc)
+   if(cmd.expires_at_utc > 0 && TimeTradeServer() >= cmd.expires_at_utc)
    {
       reject_reason = "COMMAND_EXPIRED";
       return false;

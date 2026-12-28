@@ -16,6 +16,9 @@ string BytesToHexLower(const uchar &data[])
 
 string Sha256Hex(const string payload)
 {
+   // MQL5 CryptEncode(CRYPT_HASH_SHA256) returns 0 on a 0-length uchar[] array (e.g. GET requests).
+   if(StringLen(payload) == 0)
+      return "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
    uchar src[];
    int len = StringToCharArray(payload, src, 0, WHOLE_ARRAY, CP_UTF8);
    if(len > 0)

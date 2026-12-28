@@ -720,6 +720,16 @@ async def ea_poll_commands(
         exp = cmd.expires_at if cmd.expires_at.tzinfo else cmd.expires_at.replace(tzinfo=UTC)
         if exp <= now:
             cmd.status = "EXPIRED"
+            if cmd.trade_cycle_id:
+                cycle = await db.get(TradeCycle, cmd.trade_cycle_id)
+                if cycle is not None and cycle.state == CycleState.APPROVED.value:
+                    await trade_cycle_manager.transition(
+                        db,
+                        cycle,
+                        CycleState.EXPIRED,
+                        reason="COMMAND_EXPIRED_BEFORE_EA_EXECUTION",
+                        broker_verified_closed=True,
+                    )
             continue
         # DBS-SEC-001: NEVER dispatch PLACE_PENDING_LIMIT if Emergency Stop is active or Auto Trading is OFF!
         if cmd.action == "PLACE_PENDING_LIMIT" and (

@@ -296,6 +296,11 @@ void PollAndProcessCommands()
          ack_status = "FAILED";
    }
 
+   PrintFormat(
+      "[DBS TRADE] Command %s (%s %s %s %.2f @ %.2f SL=%.2f TP=%.2f) -> %s (ret=%u, order=%I64u, pos=%I64u, msg=%s)",
+      cmd.command_id, cmd.action, cmd.order_type, cmd.symbol, cmd.volume, cmd.entry_price, cmd.stop_loss, cmd.take_profit,
+      ack_status, retcode, ticket, pos_ticket, msg
+   );
    string ack_body = StringFormat(
       "{\"status\":\"%s\",\"retcode\":%u,\"message\":\"%s\",\"broker_order_ticket\":%I64u,\"broker_position_ticket\":%I64u}",
       JsonEscape(ack_status),

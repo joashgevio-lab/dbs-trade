@@ -93,6 +93,18 @@ public:
       message_out = m_trade.ResultRetcodeDescription();
       ticket_out  = m_trade.ResultOrder();
 
+      // Fallback to GTC if broker rejects ORDER_TIME_SPECIFIED expiration
+      if(!sent && retcode_out == TRADE_RETCODE_INVALID_EXPIRATION)
+      {
+         if(cmd.order_type == "BUY_LIMIT")
+            sent = m_trade.BuyLimit(cmd.volume, price, cmd.symbol, sl, tp, ORDER_TIME_GTC, 0, "DBS:" + StringSubstr(cmd.setup_id, 0, 16));
+         else if(cmd.order_type == "SELL_LIMIT")
+            sent = m_trade.SellLimit(cmd.volume, price, cmd.symbol, sl, tp, ORDER_TIME_GTC, 0, "DBS:" + StringSubstr(cmd.setup_id, 0, 16));
+         retcode_out = m_trade.ResultRetcode();
+         message_out = m_trade.ResultRetcodeDescription();
+         ticket_out  = m_trade.ResultOrder();
+      }
+
       if(sent && (retcode_out == TRADE_RETCODE_DONE || retcode_out == TRADE_RETCODE_PLACED))
       {
          store.MarkExecuted(cmd.command_id);
