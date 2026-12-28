@@ -45,7 +45,10 @@ export const LightweightXauChart: React.FC<LightweightXauChartProps> = ({
   const chartRef = useRef<IChartApi | null>(null);
   const [showEma, setShowEma] = useState(true);
 
-  const candles = chartData?.candles ?? [];
+  const candles =
+    chartData && chartData.timeframe.toUpperCase() === selectedTimeframe.toUpperCase()
+      ? chartData.candles
+      : [];
 
   useEffect(() => {
     const el = containerRef.current;
@@ -320,8 +323,8 @@ export const LightweightXauChart: React.FC<LightweightXauChartProps> = ({
             </h3>
             <p className="text-xs text-[#8998AC] leading-relaxed">
               {!eaOnline
-                ? 'Grafik tidak pernah menampilkan data harga palsu. Hubungkan DBS_TRADE.mq5 v1.1 di MT5 Windows VPS untuk mengalirkan candle closed XAUUSD secara real-time.'
-                : `EA tersambung, namun belum ada candle closed untuk timeframe ${selectedTimeframe}. EA v1.1 menyinkronkan M5, M15, H1, dan H4 secara otomatis saat bar baru tertutup.`}
+                ? 'Grafik tidak pernah menampilkan data harga palsu. Hubungkan DBS_TRADE.mq5 v2.0.3 di MT5 Windows VPS untuk mengalirkan candle closed secara real-time.'
+                : `EA tersambung, namun belum ada candle closed untuk timeframe ${selectedTimeframe}. EA v2.0.3 menyinkronkan M1, M5, M15, M30, H1, H4, dan D1 secara otomatis saat bar baru tertutup.`}
             </p>
           </div>
           <div className="flex flex-wrap items-center justify-center gap-2 text-[11px] tabular-nums">

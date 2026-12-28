@@ -45,6 +45,9 @@ export const App: React.FC = () => {
   const [toast, setToast] = useState<{ msg: string; isError: boolean } | null>(null);
 
   const wsRef = useRef<DbsWebSocketManager | null>(null);
+  const selectedTfRef = useRef(selectedTf);
+  selectedTfRef.current = selectedTf;
+  const chartReqSeqRef = useRef(0);
 
   const showToast = useCallback((msg: string, isError = false) => {
     setToast({ msg, isError });
@@ -56,15 +59,18 @@ export const App: React.FC = () => {
   const refreshChart = useCallback(
     async (symbol?: string, tf?: string) => {
       const targetSymbol = symbol || dashboard?.active_symbol || 'XAUUSD';
-      const targetTf = tf || selectedTf;
+      const targetTf = tf || selectedTfRef.current;
+      const reqId = ++chartReqSeqRef.current;
       try {
         const res = await dbsApi.candles(targetSymbol, targetTf, 100);
-        setChartData(res);
+        if (reqId === chartReqSeqRef.current && targetTf === selectedTfRef.current) {
+          setChartData(res);
+        }
       } catch {
         // Diagnostic state is rendered gracefully inside chart
       }
     },
-    [dashboard?.active_symbol, selectedTf]
+    [dashboard?.active_symbol]
   );
 
   const refreshAll = useCallback(async () => {
@@ -81,13 +87,16 @@ export const App: React.FC = () => {
       if (usage) setAiUsage(usage);
       if (cost) setAiCost(cost);
       setNotifications(notifs);
-      await refreshChart(dash.active_symbol, selectedTf);
+      await refreshChart(dash.active_symbol, selectedTfRef.current);
     } catch (err) {
       showToast((err as Error).message, true);
     } finally {
       setRefreshing(false);
     }
-  }, [user, refreshChart, selectedTf, showToast]);
+  }, [user, refreshChart, showToast]);
+
+  const refreshAllRef = useRef(refreshAll);
+  refreshAllRef.current = refreshAll;
 
   const handleSplashReady = useCallback((res: SplashBootResult) => {
     sessionStorage.setItem(WARM_BOOT_KEY, '1');
@@ -103,11 +112,11 @@ export const App: React.FC = () => {
       wsRef.current = null;
       return;
     }
-    void refreshAll();
+    void refreshAllRef.current();
     const mgr = new DbsWebSocketManager(
       (connected) => setWsConnected(connected),
       () => {
-        void refreshAll();
+        void refreshAllRef.current();
       }
     );
     wsRef.current = mgr;
@@ -118,6 +127,7 @@ export const App: React.FC = () => {
   }, [user]);
 
   const handleSelectTimeframe = (tf: string) => {
+    selectedTfRef.current = tf;
     setSelectedTf(tf);
     void refreshChart(dashboard?.active_symbol || 'XAUUSD', tf);
   };

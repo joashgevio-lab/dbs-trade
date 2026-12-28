@@ -116,6 +116,7 @@ void SyncAllTimeframeCandles(int count)
    SendClosedCandlesForTf(PERIOD_M30, "M30", count);
    SendClosedCandlesForTf(PERIOD_H1,  "H1",  count);
    SendClosedCandlesForTf(PERIOD_H4,  "H4",  count);
+   SendClosedCandlesForTf(PERIOD_D1,  "D1",  MathMin(count, 40));
 }
 
 //+------------------------------------------------------------------+
