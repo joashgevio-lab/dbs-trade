@@ -142,7 +142,7 @@ export const AppShell: React.FC<AppShellProps> = ({
                 </div>
                 <p className="text-[10px] text-[#8998AC] truncate">Institutional Control PRO</p>
                 <span className="mt-1 inline-flex items-center rounded-full border border-[#D6AE63]/45 bg-[#D6AE63]/15 px-2 py-0.5 text-[9px] font-bold tracking-wider text-[#D6AE63]">
-                  PREMIUM v2.0
+                  PRO v2.0.4
                 </span>
               </div>
             )}

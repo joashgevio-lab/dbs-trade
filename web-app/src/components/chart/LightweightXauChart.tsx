@@ -323,8 +323,8 @@ export const LightweightXauChart: React.FC<LightweightXauChartProps> = ({
             </h3>
             <p className="text-xs text-[#8998AC] leading-relaxed">
               {!eaOnline
-                ? 'Grafik tidak pernah menampilkan data harga palsu. Hubungkan DBS_TRADE.mq5 v2.0.3 di MT5 Windows VPS untuk mengalirkan candle closed secara real-time.'
-                : `EA tersambung, namun belum ada candle closed untuk timeframe ${selectedTimeframe}. EA v2.0.3 menyinkronkan M1, M5, M15, M30, H1, H4, dan D1 secara otomatis saat bar baru tertutup.`}
+                ? 'Grafik tidak pernah menampilkan data harga palsu. Hubungkan DBS_TRADE.mq5 v2.0.4 di MT5 Windows VPS untuk mengalirkan candle closed secara real-time.'
+                : `EA tersambung, namun belum ada candle closed untuk timeframe ${selectedTimeframe}. EA v2.0.4 menyinkronkan M1, M5, M15, M30, H1, H4, dan D1 secara otomatis saat bar baru tertutup.`}
             </p>
           </div>
           <div className="flex flex-wrap items-center justify-center gap-2 text-[11px] tabular-nums">

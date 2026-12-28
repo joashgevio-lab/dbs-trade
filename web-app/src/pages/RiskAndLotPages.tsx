@@ -124,6 +124,15 @@ export const RiskManagementPage: React.FC<RiskLotProps> = ({ onGlobalRefresh, on
   const [showOffModal, setShowOffModal] = useState(false);
   const [offChecked, setOffChecked] = useState(false);
 
+  // v2.0.4: Auto Break-Even & Trailing Stop (synced live to MT5 EA v2.0.4)
+  const [autoBeEnabled, setAutoBeEnabled] = useState(false);
+  const [beTriggerPct, setBeTriggerPct] = useState('50');
+  const [beOffsetPts, setBeOffsetPts] = useState('5');
+  const [trailingEnabled, setTrailingEnabled] = useState(false);
+  const [trailingDistPts, setTrailingDistPts] = useState('250');
+  const [trailingStepPts, setTrailingStepPts] = useState('50');
+  const [savingProt, setSavingProt] = useState(false);
+
   const hydrateFromBackend = (d: Record<string, unknown>) => {
     setRiskMode(((d.risk_mode as string) || 'PROTECTED') as RiskOperatingMode);
     setPendingRiskMode((d.pending_risk_mode as string | null) ?? null);
@@ -156,10 +165,50 @@ export const RiskManagementPage: React.FC<RiskLotProps> = ({ onGlobalRefresh, on
 
   const loadSettings = async () => {
     try {
-      const d = await dbsApi.riskSettings();
+      const [d, prot] = await Promise.all([
+        dbsApi.riskSettings(),
+        dbsApi.positionProtection().catch(() => null),
+      ]);
       hydrateFromBackend(d);
+      if (prot) {
+        setAutoBeEnabled(prot.auto_breakeven_enabled);
+        setBeTriggerPct(String(prot.breakeven_trigger_pct));
+        setBeOffsetPts(String(prot.breakeven_offset_points));
+        setTrailingEnabled(prot.trailing_stop_enabled);
+        setTrailingDistPts(String(prot.trailing_distance_points));
+        setTrailingStepPts(String(prot.trailing_step_points));
+      }
     } catch (e) {
       onNotify((e as Error).message, true);
+    }
+  };
+
+  const handleSaveProtection = async (overrides?: {
+    auto_breakeven_enabled?: boolean;
+    trailing_stop_enabled?: boolean;
+  }) => {
+    setSavingProt(true);
+    try {
+      const nextBe = overrides?.auto_breakeven_enabled ?? autoBeEnabled;
+      const nextTr = overrides?.trailing_stop_enabled ?? trailingEnabled;
+      const saved = await dbsApi.updatePositionProtection({
+        auto_breakeven_enabled: nextBe,
+        breakeven_trigger_pct: Math.max(10, Math.min(95, Number(beTriggerPct) || 50)),
+        breakeven_offset_points: Math.max(0, Math.min(200, Number(beOffsetPts) || 5)),
+        trailing_stop_enabled: nextTr,
+        trailing_distance_points: Math.max(20, Math.min(5000, Number(trailingDistPts) || 250)),
+        trailing_step_points: Math.max(5, Math.min(1000, Number(trailingStepPts) || 50)),
+      });
+      setAutoBeEnabled(saved.auto_breakeven_enabled);
+      setTrailingEnabled(saved.trailing_stop_enabled);
+      onNotify(
+        `Proteksi Posisi disimpan & disinkronkan ke MT5 EA (Auto BE: ${saved.auto_breakeven_enabled ? `ON @ ${saved.breakeven_trigger_pct}% TP` : 'OFF'}, Trailing: ${saved.trailing_stop_enabled ? `ON ${saved.trailing_distance_points} pts` : 'OFF'}).`
+      );
+      onGlobalRefresh();
+    } catch (e) {
+      onNotify((e as Error).message, true);
+    } finally {
+      setSavingProt(false);
     }
   };
 
@@ -503,6 +552,143 @@ export const RiskManagementPage: React.FC<RiskLotProps> = ({ onGlobalRefresh, on
           {busy ? 'Menyimpan...' : `Konfirmasi & Simpan Risk Settings (${riskMode})`}
         </button>
       </form>
+
+      {/* v2.0.4: Auto Break-Even (50% toward TP) & Trailing Stop Card (Independent ON/OFF Toggles) */}
+      <div className="dbs-card p-5 space-y-4 border-[#19C7C8]/30">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="font-display text-sm font-extrabold text-[#19C7C8] flex items-center gap-2">
+              <ShieldCheck className="h-4 w-4 text-[#16C784]" /> Auto Break-Even &amp; Trailing Stop (MT5 EA v2.0.4)
+            </h2>
+            <p className="text-[11px] text-[#8998AC]">
+              Menggeser SL otomatis ke titik Entry (BEP) saat profit mencapai target % menuju TP, dan mengunci profit dengan Trailing Stop. Disinkronkan ke MT5 VPS setiap 10 detik.
+            </p>
+          </div>
+          <div className="flex items-center gap-2 text-[11px] font-bold">
+            <span
+              className={`rounded-lg border px-2.5 py-1 ${
+                autoBeEnabled
+                  ? 'border-[#16C784]/50 bg-[#16C784]/15 text-[#16C784]'
+                  : 'border-[rgba(145,170,200,0.2)] bg-[#0B1422] text-[#8998AC]'
+              }`}
+            >
+              Auto BE: {autoBeEnabled ? `ON (${beTriggerPct}% TP)` : 'OFF'}
+            </span>
+            <span
+              className={`rounded-lg border px-2.5 py-1 ${
+                trailingEnabled
+                  ? 'border-[#D6AE63]/50 bg-[#D6AE63]/15 text-[#D6AE63]'
+                  : 'border-[rgba(145,170,200,0.2)] bg-[#0B1422] text-[#8998AC]'
+              }`}
+            >
+              Trailing: {trailingEnabled ? `ON (${trailingDistPts} pts)` : 'OFF'}
+            </span>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+          {/* Auto Break-Even Panel */}
+          <div className="rounded-xl border border-[rgba(145,170,200,0.16)] bg-[#0B1422] p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <p className="font-bold text-[#F0F4F8]">Auto Break-Even (BEP)</p>
+                <p className="text-[11px] text-[#8998AC]">Geser SL ke Entry begitu profit mencapai % target TP</p>
+              </div>
+              <button
+                type="button"
+                disabled={savingProt}
+                onClick={() => void handleSaveProtection({ auto_breakeven_enabled: !autoBeEnabled })}
+                className={`rounded-lg px-3 py-1.5 text-xs font-extrabold border transition ${
+                  autoBeEnabled
+                    ? 'border-[#16C784] bg-[#16C784]/20 text-[#16C784]'
+                    : 'border-[rgba(145,170,200,0.25)] bg-[#070D17] text-[#8998AC]'
+                }`}
+              >
+                {autoBeEnabled ? 'ON' : 'OFF'}
+              </button>
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-[11px] text-[#8998AC] mb-1">Trigger Profit (% ke TP)</label>
+                <input
+                  type="number"
+                  min={10}
+                  max={95}
+                  value={beTriggerPct}
+                  onChange={(e) => setBeTriggerPct(e.target.value)}
+                  className="w-full rounded-lg border border-[rgba(145,170,200,0.2)] bg-[#070D17] px-3 py-1.5 text-[#F0F4F8] tabular-nums"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-[#8998AC] mb-1">Buffer Offset BEP (pts)</label>
+                <input
+                  type="number"
+                  min={0}
+                  max={200}
+                  value={beOffsetPts}
+                  onChange={(e) => setBeOffsetPts(e.target.value)}
+                  className="w-full rounded-lg border border-[rgba(145,170,200,0.2)] bg-[#070D17] px-3 py-1.5 text-[#F0F4F8] tabular-nums"
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* Trailing Stop Panel */}
+          <div className="rounded-xl border border-[rgba(145,170,200,0.16)] bg-[#0B1422] p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <p className="font-bold text-[#F0F4F8]">Trailing Stop Otomatis</p>
+                <p className="text-[11px] text-[#8998AC]">Kunci profit bertahap saat harga terus bergerak searah</p>
+              </div>
+              <button
+                type="button"
+                disabled={savingProt}
+                onClick={() => void handleSaveProtection({ trailing_stop_enabled: !trailingEnabled })}
+                className={`rounded-lg px-3 py-1.5 text-xs font-extrabold border transition ${
+                  trailingEnabled
+                    ? 'border-[#D6AE63] bg-[#D6AE63]/20 text-[#D6AE63]'
+                    : 'border-[rgba(145,170,200,0.25)] bg-[#070D17] text-[#8998AC]'
+                }`}
+              >
+                {trailingEnabled ? 'ON' : 'OFF'}
+              </button>
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-[11px] text-[#8998AC] mb-1">Jarak Trailing (pts)</label>
+                <input
+                  type="number"
+                  min={20}
+                  max={5000}
+                  value={trailingDistPts}
+                  onChange={(e) => setTrailingDistPts(e.target.value)}
+                  className="w-full rounded-lg border border-[rgba(145,170,200,0.2)] bg-[#070D17] px-3 py-1.5 text-[#F0F4F8] tabular-nums"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-[#8998AC] mb-1">Step Pergerakan (pts)</label>
+                <input
+                  type="number"
+                  min={5}
+                  max={1000}
+                  value={trailingStepPts}
+                  onChange={(e) => setTrailingStepPts(e.target.value)}
+                  className="w-full rounded-lg border border-[rgba(145,170,200,0.2)] bg-[#070D17] px-3 py-1.5 text-[#F0F4F8] tabular-nums"
+                />
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          disabled={savingProt}
+          onClick={() => void handleSaveProtection()}
+          className="rounded-xl bg-[#19C7C8] px-5 py-2 text-xs font-extrabold text-[#070D17] hover:bg-[#19C7C8]/90 disabled:opacity-50"
+        >
+          {savingProt ? 'Menyimpan...' : 'Simpan Pengaturan Auto BE & Trailing Stop'}
+        </button>
+      </div>
 
       {/* Aggressive Mode Confirmation Modal (Exact Section 10.1 Spec) */}
       {showAggressiveModal && (

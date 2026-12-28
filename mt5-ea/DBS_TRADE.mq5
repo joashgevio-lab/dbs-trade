@@ -11,7 +11,7 @@
 //| 6. Preserves broker SL/TP protection when backend disconnects.   |
 //+------------------------------------------------------------------+
 #property copyright "DBS TRADE"
-#property version   "2.02"
+#property version   "2.04"
 #property strict
 
 #include "Include/Config.mqh"
@@ -30,6 +30,14 @@ datetime g_last_heartbeat  = 0;
 datetime g_last_poll       = 0;
 datetime g_last_reconcile  = 0;
 datetime g_last_m5_bar     = 0;
+
+// v2.0.4: Auto Break-Even & Trailing Stop config synced live from backend heartbeat
+bool     g_auto_be_enabled    = false;
+double   g_be_trigger_pct     = 50.0;
+double   g_be_offset_pts      = 5.0;
+bool     g_trailing_enabled   = false;
+double   g_trailing_dist_pts  = 250.0;
+double   g_trailing_step_pts  = 50.0;
 
 string FormatIsoUtc(datetime t)
 {
@@ -153,6 +161,18 @@ double JsonGetDouble(const string json, const string key)
    return StringToDouble(token);
 }
 
+bool JsonGetBool(const string json, const string key, bool fallback = false)
+{
+   string pattern = "\"" + key + "\":";
+   int start = StringFind(json, pattern);
+   if(start < 0) return fallback;
+   start += StringLen(pattern);
+   string sub = StringSubstr(json, start, 6);
+   if(StringFind(sub, "true") == 0) return true;
+   if(StringFind(sub, "false") == 0) return false;
+   return fallback;
+}
+
 //+------------------------------------------------------------------+
 //| Sync Actual Broker Symbol Specifications to Backend              |
 //+------------------------------------------------------------------+
@@ -214,7 +234,20 @@ void SendHeartbeat()
       ask
    );
    string resp = "";
-   g_http.Request("POST", "/mt5/ea/heartbeat", body, resp);
+   int code = g_http.Request("POST", "/mt5/ea/heartbeat", body, resp);
+   if(code == 200 && StringLen(resp) > 10)
+   {
+      g_auto_be_enabled   = JsonGetBool(resp, "auto_breakeven_enabled", g_auto_be_enabled);
+      double be_trig      = JsonGetDouble(resp, "breakeven_trigger_pct");
+      if(be_trig >= 10.0 && be_trig <= 95.0) g_be_trigger_pct = be_trig;
+      double be_off       = JsonGetDouble(resp, "breakeven_offset_points");
+      if(be_off >= 0.0 && be_off <= 200.0) g_be_offset_pts = be_off;
+      g_trailing_enabled  = JsonGetBool(resp, "trailing_stop_enabled", g_trailing_enabled);
+      double tr_dist      = JsonGetDouble(resp, "trailing_distance_points");
+      if(tr_dist >= 20.0 && tr_dist <= 5000.0) g_trailing_dist_pts = tr_dist;
+      double tr_step      = JsonGetDouble(resp, "trailing_step_points");
+      if(tr_step >= 5.0 && tr_step <= 1000.0) g_trailing_step_pts = tr_step;
+   }
 }
 
 //+------------------------------------------------------------------+
@@ -374,6 +407,19 @@ void OnTimer()
    {
       SendReconcileSnapshot(g_http, InpSymbol);
       g_last_reconcile = now;
+   }
+   // v2.0.4: Evaluate Auto Break-Even & Trailing Stop every timer tick while open positions exist
+   if(g_auto_be_enabled || g_trailing_enabled)
+   {
+      g_executor.ManageOpenPositionsProtection(
+         InpSymbol,
+         g_auto_be_enabled,
+         g_be_trigger_pct,
+         g_be_offset_pts,
+         g_trailing_enabled,
+         g_trailing_dist_pts,
+         g_trailing_step_pts
+      );
    }
 }
 

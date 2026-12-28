@@ -101,7 +101,15 @@ export const TradingPage: React.FC<TradingPageProps> = ({
             <CandlestickChart className="h-5 w-5 text-[#19C7C8]" /> Trading Execution Control
           </h1>
           <p className="text-xs text-[#8998AC]">
-            Hanya Pending Limit (BUY_LIMIT / SELL_LIMIT). Tidak ada jalur Market Order di UI maupun API.
+            {dashboard?.full_ai_mode?.market_execution_active
+              ? 'Mode Eksekusi: Direct Market Order (BUY_NOW / SELL_NOW) • Single Active Cycle Lock aktif.'
+              : 'Mode Eksekusi: Pending Limit (BUY_LIMIT / SELL_LIMIT) • Single Active Cycle Lock aktif.'}
+            {dashboard?.position_protection?.auto_breakeven_enabled
+              ? ` • Auto BEP: ON (${dashboard.position_protection.breakeven_trigger_pct}% TP)`
+              : ''}
+            {dashboard?.position_protection?.trailing_stop_enabled
+              ? ` • Trailing: ON (${dashboard.position_protection.trailing_distance_points} pts)`
+              : ''}
           </p>
         </div>
         <div className="flex items-center gap-2 flex-wrap">

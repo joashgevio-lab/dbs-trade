@@ -106,6 +106,26 @@ async def list_notifications(
     ]
 
 
+@router.post("/notifications/read-all")
+async def mark_all_notifications_read(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    now = datetime.now(UTC)
+    res = await db.execute(
+        select(Notification).where(
+            Notification.user_id == current_user.id,
+            Notification.is_read.is_(False),
+        )
+    )
+    rows = res.scalars().all()
+    for n in rows:
+        n.is_read = True
+        n.read_at = now
+    await db.commit()
+    return {"status": "ok", "marked_read": len(rows)}
+
+
 @router.post("/notifications/{notification_id}/read")
 async def mark_notification_read(
     notification_id: str,

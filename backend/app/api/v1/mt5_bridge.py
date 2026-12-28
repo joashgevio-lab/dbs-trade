@@ -150,6 +150,7 @@ class EAReconcileSnapshotPayload(BaseModel):
     terminal_connected: bool = True
     pending_orders: list[dict[str, Any]] = Field(default_factory=list)
     open_positions: list[dict[str, Any]] = Field(default_factory=list)
+    recent_deals: list[dict[str, Any]] = Field(default_factory=list, max_length=100)
 
 
 # ---------------------------------------------------------------------------
@@ -401,7 +402,17 @@ async def ea_heartbeat(
         },
         account_id=acct.id,
     )
-    return {"status": "ok", "server_time_utc": now.isoformat(), "auto_trading_enabled": acct.auto_trading_enabled}
+    return {
+        "status": "ok",
+        "server_time_utc": now.isoformat(),
+        "auto_trading_enabled": acct.auto_trading_enabled,
+        "auto_breakeven_enabled": bool(getattr(acct, "auto_breakeven_enabled", False)),
+        "breakeven_trigger_pct": float(getattr(acct, "breakeven_trigger_pct", 50.0)),
+        "breakeven_offset_points": float(getattr(acct, "breakeven_offset_points", 5.0)),
+        "trailing_stop_enabled": bool(getattr(acct, "trailing_stop_enabled", False)),
+        "trailing_distance_points": float(getattr(acct, "trailing_distance_points", 250.0)),
+        "trailing_step_points": float(getattr(acct, "trailing_step_points", 50.0)),
+    }
 
 
 @router.post("/mt5/ea/symbol-specs")
@@ -508,7 +519,15 @@ async def ea_market_data(
                     for r in rows
                 ]
 
-            if ctx.account.full_ai_mode_enabled:
+            if not getattr(ctx.account, "ai_enabled", True):
+                pipeline_status = "AI_PAUSED"
+            elif (
+                getattr(ctx.account, "ai_operating_mode", "STANDARD").upper() in ("FULL_AI", "HYBRID")
+                or ctx.account.full_ai_mode_enabled
+            ):
+                eff_ai_mode = getattr(ctx.account, "ai_operating_mode", "STANDARD").upper()
+                if eff_ai_mode == "STANDARD" and ctx.account.full_ai_mode_enabled:
+                    eff_ai_mode = "FULL_AI"
                 candles_by_tf = {
                     "H1": await _load_tf("H1", 80),
                     "M30": await _load_tf("M30", 80),
@@ -540,8 +559,9 @@ async def ea_market_data(
                         mode_config=mode_cfg,
                         candles_by_tf=candles_by_tf,
                         trigger_reason="CLOSED_CANDLE_SYNC",
+                        require_scanner_prefilter=(eff_ai_mode == "HYBRID"),
                     )
-                    pipeline_status = f"FULL_AI:{full_outcome.status}"
+                    pipeline_status = f"{eff_ai_mode}:{full_outcome.status}"
                     await db.commit()
             elif ctx.account.auto_trading_enabled:
                 entry_bars = await _load_tf(mode_cfg.entry_timeframe)
@@ -1302,6 +1322,61 @@ async def ea_reconcile_snapshot(
     ctx: EAAuthContext = Depends(verify_ea_request),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
+    # v2.0.4: Auto-sync recent closed MT5 deals idempotently so Trade History & Reports
+    # always match 100% of actual MT5 broker deals (even if a live event was missed).
+    deals_synced = 0
+    for item in payload.recent_deals[:100]:
+        try:
+            deal_ticket = int(item.get("deal_ticket") or item.get("ticket") or 0)
+            if deal_ticket <= 0:
+                continue
+            existing_res = await db.execute(
+                select(Deal.id).where(
+                    Deal.broker_account_id == ctx.account.id,
+                    Deal.broker_deal_ticket == deal_ticket,
+                )
+            )
+            if existing_res.scalar_one_or_none() is not None:
+                continue
+            raw_time = item.get("deal_time_utc")
+            if isinstance(raw_time, str) and raw_time:
+                try:
+                    deal_dt = datetime.fromisoformat(raw_time.replace("Z", "+00:00"))
+                    if deal_dt.tzinfo is None:
+                        deal_dt = deal_dt.replace(tzinfo=UTC)
+                except ValueError:
+                    deal_dt = datetime.now(UTC)
+            else:
+                deal_dt = datetime.now(UTC)
+            entry_t = str(item.get("entry_type") or "OUT").upper()[:16]
+            if entry_t not in ("IN", "OUT", "INOUT"):
+                entry_t = "OUT"
+            dir_val = str(item.get("direction") or "BUY").upper()[:8]
+            if dir_val not in ("BUY", "SELL"):
+                dir_val = "BUY"
+            db.add(
+                Deal(
+                    broker_account_id=ctx.account.id,
+                    broker_deal_ticket=deal_ticket,
+                    broker_order_ticket=int(item["order_ticket"]) if item.get("order_ticket") else None,
+                    broker_position_ticket=int(item["position_ticket"]) if item.get("position_ticket") else None,
+                    symbol=str(item.get("symbol") or ctx.account.active_symbol)[:32],
+                    entry_type=entry_t,
+                    direction=dir_val,
+                    volume=float(item.get("volume") or 0.0),
+                    price=float(item.get("price") or 0.0),
+                    commission=float(item.get("commission") or 0.0),
+                    swap=float(item.get("swap") or 0.0),
+                    profit=float(item.get("profit") or 0.0),
+                    fee=float(item.get("fee") or 0.0),
+                    deal_time_utc=deal_dt,
+                    comment=str(item.get("comment") or "MT5_RECONCILE_SYNC")[:128],
+                )
+            )
+            deals_synced += 1
+        except (TypeError, ValueError):
+            continue
+
     result = await reconcile_mt5_snapshot(
         db,
         account=ctx.account,
@@ -1310,4 +1385,5 @@ async def ea_reconcile_snapshot(
         mt5_pending_orders=payload.pending_orders,
         mt5_open_positions=payload.open_positions,
     )
+    result["deals_synced"] = deals_synced
     return result

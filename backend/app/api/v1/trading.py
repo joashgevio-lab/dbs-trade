@@ -506,11 +506,31 @@ async def get_dashboard(
             else None
         ),
         "ai": {
+            "enabled": bool(getattr(acct, "ai_enabled", True)),
+            "operating_mode": (
+                "FULL_AI"
+                if (getattr(acct, "ai_operating_mode", "STANDARD") == "STANDARD" and acct.full_ai_mode_enabled)
+                else str(getattr(acct, "ai_operating_mode", "STANDARD")).upper()
+            ),
             "provider": ai_provider_name,
             "model": ai_cfg.model_id if ai_is_connected and ai_cfg else None,
             "monthly_budget_usd": ai_cfg.monthly_budget_usd if ai_cfg else 10.0,
         },
+        "position_protection": {
+            "auto_breakeven_enabled": bool(getattr(acct, "auto_breakeven_enabled", False)),
+            "breakeven_trigger_pct": float(getattr(acct, "breakeven_trigger_pct", 50.0)),
+            "breakeven_offset_points": float(getattr(acct, "breakeven_offset_points", 5.0)),
+            "trailing_stop_enabled": bool(getattr(acct, "trailing_stop_enabled", False)),
+            "trailing_distance_points": float(getattr(acct, "trailing_distance_points", 250.0)),
+            "trailing_step_points": float(getattr(acct, "trailing_step_points", 50.0)),
+        },
         "full_ai_mode": {
+            "ai_enabled": bool(getattr(acct, "ai_enabled", True)),
+            "ai_operating_mode": (
+                "FULL_AI"
+                if (getattr(acct, "ai_operating_mode", "STANDARD") == "STANDARD" and acct.full_ai_mode_enabled)
+                else str(getattr(acct, "ai_operating_mode", "STANDARD")).upper()
+            ),
             "enabled": acct.full_ai_mode_enabled,
             "market_execution_enabled": acct.market_execution_enabled,
             "market_execution_active": market_exec_active,
@@ -1026,6 +1046,77 @@ async def update_lot_settings(
     )
     await db.commit()
     return {"account_id": acct.id, "lot_mode": cfg.lot_mode, "configured_by_user": cfg.configured_by_user}
+
+
+class PositionProtectionUpdate(BaseModel):
+    account_id: str | None = None
+    auto_breakeven_enabled: bool = False
+    breakeven_trigger_pct: float = Field(default=50.0, ge=10.0, le=95.0)
+    breakeven_offset_points: float = Field(default=5.0, ge=0.0, le=200.0)
+    trailing_stop_enabled: bool = False
+    trailing_distance_points: float = Field(default=250.0, ge=20.0, le=5000.0)
+    trailing_step_points: float = Field(default=50.0, ge=5.0, le=1000.0)
+
+
+@router.get("/trading/protection")
+async def get_position_protection(
+    account_id: str | None = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    acct = await get_owned_account(db, user_id=current_user.id, account_id=account_id)
+    return {
+        "account_id": acct.id,
+        "auto_breakeven_enabled": bool(getattr(acct, "auto_breakeven_enabled", False)),
+        "breakeven_trigger_pct": float(getattr(acct, "breakeven_trigger_pct", 50.0)),
+        "breakeven_offset_points": float(getattr(acct, "breakeven_offset_points", 5.0)),
+        "trailing_stop_enabled": bool(getattr(acct, "trailing_stop_enabled", False)),
+        "trailing_distance_points": float(getattr(acct, "trailing_distance_points", 250.0)),
+        "trailing_step_points": float(getattr(acct, "trailing_step_points", 50.0)),
+    }
+
+
+@router.put("/trading/protection")
+async def update_position_protection(
+    payload: PositionProtectionUpdate,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    acct = await get_owned_account(db, user_id=current_user.id, account_id=payload.account_id)
+    acct.auto_breakeven_enabled = payload.auto_breakeven_enabled
+    acct.breakeven_trigger_pct = payload.breakeven_trigger_pct
+    acct.breakeven_offset_points = payload.breakeven_offset_points
+    acct.trailing_stop_enabled = payload.trailing_stop_enabled
+    acct.trailing_distance_points = payload.trailing_distance_points
+    acct.trailing_step_points = payload.trailing_step_points
+
+    await record_audit(
+        db,
+        event_type="POSITION_PROTECTION_UPDATED",
+        resource_type="broker_account",
+        actor_type="USER",
+        user_id=current_user.id,
+        broker_account_id=acct.id,
+        resource_id=acct.id,
+        details={
+            "auto_breakeven_enabled": acct.auto_breakeven_enabled,
+            "breakeven_trigger_pct": acct.breakeven_trigger_pct,
+            "breakeven_offset_points": acct.breakeven_offset_points,
+            "trailing_stop_enabled": acct.trailing_stop_enabled,
+            "trailing_distance_points": acct.trailing_distance_points,
+            "trailing_step_points": acct.trailing_step_points,
+        },
+    )
+    await db.commit()
+    return {
+        "account_id": acct.id,
+        "auto_breakeven_enabled": acct.auto_breakeven_enabled,
+        "breakeven_trigger_pct": acct.breakeven_trigger_pct,
+        "breakeven_offset_points": acct.breakeven_offset_points,
+        "trailing_stop_enabled": acct.trailing_stop_enabled,
+        "trailing_distance_points": acct.trailing_distance_points,
+        "trailing_step_points": acct.trailing_step_points,
+    }
 
 
 @router.get("/trading/status")

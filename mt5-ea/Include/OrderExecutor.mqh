@@ -53,6 +53,7 @@ public:
       double tp    = NormalizeDouble(cmd.take_profit, digits);
 
       m_trade.SetDeviationInPoints(cmd.deviation_points);
+      m_trade.SetTypeFilling(ResolveFillingMode(cmd.symbol));
 
       bool sent = false;
       if(cmd.order_type == "BUY_LIMIT")
@@ -283,6 +284,118 @@ public:
          }
       }
       return ok;
+   }
+
+   // v2.0.4: Auto Break-Even (e.g. at 50% progress toward TP) & Trailing Stop for open positions
+   void ManageOpenPositionsProtection(
+      const string symbol,
+      bool auto_be_enabled,
+      double be_trigger_pct,
+      double be_offset_pts,
+      bool trailing_enabled,
+      double trail_dist_pts,
+      double trail_step_pts
+   )
+   {
+      if(!auto_be_enabled && !trailing_enabled) return;
+      if(!TerminalInfoInteger(TERMINAL_CONNECTED) || !TerminalInfoInteger(TERMINAL_TRADE_ALLOWED)) return;
+
+      double point = SymbolInfoDouble(symbol, SYMBOL_POINT);
+      int digits = (int)SymbolInfoInteger(symbol, SYMBOL_DIGITS);
+      if(point <= 0) return;
+
+      long stops_pts = SymbolInfoInteger(symbol, SYMBOL_TRADE_STOPS_LEVEL);
+      long freeze_pts = SymbolInfoInteger(symbol, SYMBOL_TRADE_FREEZE_LEVEL);
+      double min_dist = (double)MathMax(stops_pts, freeze_pts) * point;
+      double bid = SymbolInfoDouble(symbol, SYMBOL_BID);
+      double ask = SymbolInfoDouble(symbol, SYMBOL_ASK);
+      if(bid <= 0 || ask <= 0) return;
+
+      int total = PositionsTotal();
+      for(int i = 0; i < total; i++)
+      {
+         ulong ticket = PositionGetTicket(i);
+         if(ticket == 0) continue;
+         if(PositionGetString(POSITION_SYMBOL) != symbol || PositionGetInteger(POSITION_MAGIC) != InpMagicNumber)
+            continue;
+
+         long pos_type = PositionGetInteger(POSITION_TYPE);
+         double open_px = PositionGetDouble(POSITION_PRICE_OPEN);
+         double cur_sl  = PositionGetDouble(POSITION_SL);
+         double cur_tp  = PositionGetDouble(POSITION_TP);
+         double best_sl = cur_sl;
+         string reason  = "";
+
+         if(pos_type == POSITION_TYPE_BUY)
+         {
+            // 1. Auto Break-Even when profit reaches be_trigger_pct% toward TP
+            if(auto_be_enabled && cur_tp > open_px)
+            {
+               double target_dist = cur_tp - open_px;
+               double progress = bid - open_px;
+               if(progress >= target_dist * (be_trigger_pct / 100.0))
+               {
+                  double be_sl = NormalizeDouble(open_px + be_offset_pts * point, digits);
+                  if((best_sl <= 0.0 || be_sl > best_sl + (point * 0.5)) && (bid - be_sl) >= min_dist)
+                  {
+                     best_sl = be_sl;
+                     reason = "AUTO_BREAKEVEN";
+                  }
+               }
+            }
+            // 2. Trailing Stop (only moves SL higher into profit, never backward)
+            if(trailing_enabled && trail_dist_pts > 0)
+            {
+               double tr_sl = NormalizeDouble(bid - trail_dist_pts * point, digits);
+               double min_improve = (best_sl > 0.0) ? (best_sl + trail_step_pts * point) : open_px;
+               if(tr_sl > open_px && tr_sl >= min_improve && (bid - tr_sl) >= min_dist)
+               {
+                  best_sl = tr_sl;
+                  reason = (StringLen(reason) > 0) ? "BE+TRAILING" : "TRAILING_STOP";
+               }
+            }
+         }
+         else if(pos_type == POSITION_TYPE_SELL)
+         {
+            // 1. Auto Break-Even when profit reaches be_trigger_pct% toward TP
+            if(auto_be_enabled && cur_tp > 0.0 && open_px > cur_tp)
+            {
+               double target_dist = open_px - cur_tp;
+               double progress = open_px - ask;
+               if(progress >= target_dist * (be_trigger_pct / 100.0))
+               {
+                  double be_sl = NormalizeDouble(open_px - be_offset_pts * point, digits);
+                  if((best_sl <= 0.0 || be_sl < best_sl - (point * 0.5)) && (be_sl - ask) >= min_dist)
+                  {
+                     best_sl = be_sl;
+                     reason = "AUTO_BREAKEVEN";
+                  }
+               }
+            }
+            // 2. Trailing Stop (only moves SL lower into profit, never backward)
+            if(trailing_enabled && trail_dist_pts > 0)
+            {
+               double tr_sl = NormalizeDouble(ask + trail_dist_pts * point, digits);
+               double max_improve = (best_sl > 0.0) ? (best_sl - trail_step_pts * point) : open_px;
+               if(tr_sl < open_px && (best_sl <= 0.0 || tr_sl <= max_improve) && (tr_sl - ask) >= min_dist)
+               {
+                  best_sl = tr_sl;
+                  reason = (StringLen(reason) > 0) ? "BE+TRAILING" : "TRAILING_STOP";
+               }
+            }
+         }
+
+         if(StringLen(reason) > 0 && MathAbs(best_sl - cur_sl) >= (point * 0.5))
+         {
+            if(m_trade.PositionModify(ticket, best_sl, cur_tp))
+            {
+               PrintFormat(
+                  "[DBS TRADE] %s updated SL on position #%I64u: %.2f -> %.2f (TP=%.2f)",
+                  reason, ticket, cur_sl, best_sl, cur_tp
+               );
+            }
+         }
+      }
    }
 };
 

@@ -405,12 +405,18 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
             </div>
             <span
               className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
-                dashboard.ai.model
-                  ? 'bg-[#16C784]/15 text-[#16C784] border border-[#16C784]/40'
-                  : 'bg-[#E8B85C]/15 text-[#E8B85C] border border-[#E8B85C]/40'
+                dashboard.ai.enabled === false
+                  ? 'bg-[#EA5B62]/15 text-[#EA5B62] border border-[#EA5B62]/45'
+                  : dashboard.ai.model
+                    ? 'bg-[#16C784]/15 text-[#16C784] border border-[#16C784]/40'
+                    : 'bg-[#E8B85C]/15 text-[#E8B85C] border border-[#E8B85C]/40'
               }`}
             >
-              {dashboard.ai.model ? 'Aktif' : 'Belum Dipilih'}
+              {dashboard.ai.enabled === false
+                ? 'PAUSED (OFF)'
+                : dashboard.ai.model
+                  ? 'Aktif'
+                  : 'Belum Dipilih'}
             </span>
           </div>
           <div className="space-y-2 text-xs tabular-nums">
@@ -436,14 +442,24 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
             </div>
             <div className="flex justify-between">
               <span className="text-[#8998AC]">Status Analisis</span>
-              <span className={aiCost?.hard_stop_triggered ? 'text-[#EA5B62] font-bold' : 'text-[#16C784]'}>
-                {aiCost?.hard_stop_triggered
-                  ? 'Budget Hard-Stop'
-                  : dashboard.full_ai_mode?.enabled
-                    ? `FULL AI (${dashboard.full_ai_mode.latest_decision || 'SIAP'})`
-                    : dashboard.ai.model
-                      ? 'Siap (Konfirmasi)'
-                      : 'WAIT / No Trade'}
+              <span
+                className={
+                  dashboard.ai.enabled === false
+                    ? 'text-[#EA5B62] font-bold'
+                    : aiCost?.hard_stop_triggered && !dashboard.full_ai_mode?.enabled
+                      ? 'text-[#EA5B62] font-bold'
+                      : 'text-[#16C784]'
+                }
+              >
+                {dashboard.ai.enabled === false
+                  ? 'AI PAUSED (0 Token)'
+                  : dashboard.ai.operating_mode === 'HYBRID'
+                    ? `HYBRID (${dashboard.full_ai_mode?.latest_decision || 'SIAP'})`
+                    : dashboard.full_ai_mode?.enabled
+                      ? `FULL AI (${dashboard.full_ai_mode.latest_decision || 'SIAP'})`
+                      : dashboard.ai.model
+                        ? 'STANDARD (Konfirmasi)'
+                        : 'WAIT / No Trade'}
               </span>
             </div>
           </div>

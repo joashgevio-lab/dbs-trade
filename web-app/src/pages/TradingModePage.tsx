@@ -82,7 +82,7 @@ export const TradingModePage: React.FC<TradingModePageProps> = ({ onGlobalRefres
             <ShieldCheck className="h-3.5 w-3.5" /> DEFAULT: BUY LIMIT &amp; SELL LIMIT
           </span>
           <span className="inline-flex items-center gap-1.5 rounded-lg border border-[#19C7C8]/40 bg-[#19C7C8]/15 px-3 py-1 font-bold text-[#19C7C8]">
-            v2.0.2 FULL AI MODE (OPT-IN DI AI CENTER)
+            v2.0.4 FULL AI / HYBRID (ATUR DI AI CENTER)
           </span>
         </div>
       </div>

@@ -653,11 +653,17 @@ async def get_full_ai_mode_status(
     )
     latest_eval = latest_eval_res.scalar_one_or_none()
 
+    eff_mode = (acct.ai_operating_mode or "STANDARD").upper()
+    if eff_mode == "STANDARD" and acct.full_ai_mode_enabled:
+        eff_mode = "FULL_AI"
+
     return {
         "account_id": acct.id,
         "environment": acct.environment,
         "symbol": acct.active_symbol,
         "config": {
+            "ai_enabled": bool(getattr(acct, "ai_enabled", True)),
+            "ai_operating_mode": eff_mode,
             "full_ai_mode_enabled": acct.full_ai_mode_enabled,
             "market_execution_enabled": acct.market_execution_enabled,
             "live_market_execution_confirmed": acct.live_market_execution_confirmed_at is not None,
@@ -785,7 +791,14 @@ async def update_full_ai_mode_config(
     elif not payload.market_execution_enabled:
         acct.live_market_execution_confirmed_at = None
 
-    acct.full_ai_mode_enabled = payload.full_ai_mode_enabled
+    resolved_mode = (
+        payload.ai_operating_mode.upper()
+        if payload.ai_operating_mode
+        else ("FULL_AI" if payload.full_ai_mode_enabled else "STANDARD")
+    )
+    acct.ai_enabled = payload.ai_enabled
+    acct.ai_operating_mode = resolved_mode
+    acct.full_ai_mode_enabled = resolved_mode in ("FULL_AI", "HYBRID")
     acct.market_execution_enabled = payload.market_execution_enabled
     acct.max_pending_modifications = payload.max_pending_modifications
     acct.pending_reanalysis_cooldown_sec = payload.pending_reanalysis_cooldown_sec
@@ -802,6 +815,8 @@ async def update_full_ai_mode_config(
         resource_id=acct.id,
         severity="WARNING" if payload.market_execution_enabled else "INFO",
         details={
+            "ai_enabled": acct.ai_enabled,
+            "ai_operating_mode": acct.ai_operating_mode,
             "full_ai_mode_enabled": acct.full_ai_mode_enabled,
             "market_execution_enabled": acct.market_execution_enabled,
             "live_market_confirmed": acct.live_market_execution_confirmed_at is not None,
@@ -814,6 +829,8 @@ async def update_full_ai_mode_config(
     await db.commit()
     return {
         "account_id": acct.id,
+        "ai_enabled": acct.ai_enabled,
+        "ai_operating_mode": acct.ai_operating_mode,
         "full_ai_mode_enabled": acct.full_ai_mode_enabled,
         "market_execution_enabled": acct.market_execution_enabled,
         "live_market_execution_confirmed": acct.live_market_execution_confirmed_at is not None,
@@ -831,6 +848,18 @@ async def trigger_full_ai_analysis(
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     acct = await get_owned_account(db, user_id=current_user.id, account_id=account_id)
+    if not getattr(acct, "ai_enabled", True):
+        return {
+            "mode": "FULL_AI_ANALYSIS",
+            "status": "AI_PAUSED",
+            "correlation_id": "ai_paused",
+            "ai_called": False,
+            "decision": None,
+            "market_bias": None,
+            "confidence": None,
+            "command_id": None,
+            "reason": "AI Center sedang dimatikan (AI Aktif: OFF). Nyalakan toggle AI Aktif terlebih dahulu.",
+        }
     mt5_res = await db.execute(select(MT5Connection).where(MT5Connection.broker_account_id == acct.id))
     mt5 = mt5_res.scalar_one_or_none()
     snap_res = await db.execute(

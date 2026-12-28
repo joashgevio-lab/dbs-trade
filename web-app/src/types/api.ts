@@ -100,11 +100,16 @@ export interface DashboardData {
     floating_pl: number;
   } | null;
   ai: {
+    enabled?: boolean;
+    operating_mode?: 'STANDARD' | 'FULL_AI' | 'HYBRID' | string;
     provider: string | null;
     model: string | null;
     monthly_budget_usd: number;
   };
+  position_protection?: PositionProtectionConfig;
   full_ai_mode?: {
+    ai_enabled?: boolean;
+    ai_operating_mode?: 'STANDARD' | 'FULL_AI' | 'HYBRID' | string;
     enabled: boolean;
     market_execution_enabled: boolean;
     market_execution_active: boolean;
@@ -388,11 +393,25 @@ export interface PendingEvaluationRecord {
   created_at: string;
 }
 
+export type AIOperatingMode = 'STANDARD' | 'FULL_AI' | 'HYBRID';
+
+export interface PositionProtectionConfig {
+  account_id?: string;
+  auto_breakeven_enabled: boolean;
+  breakeven_trigger_pct: number;
+  breakeven_offset_points: number;
+  trailing_stop_enabled: boolean;
+  trailing_distance_points: number;
+  trailing_step_points: number;
+}
+
 export interface FullAIModeStatus {
   account_id: string;
   environment: string;
   symbol: string;
   config: {
+    ai_enabled?: boolean;
+    ai_operating_mode?: AIOperatingMode;
     full_ai_mode_enabled: boolean;
     market_execution_enabled: boolean;
     live_market_execution_confirmed: boolean;
@@ -434,6 +453,8 @@ export interface FullAIModeStatus {
 
 export interface FullAIModeConfigPayload {
   account_id?: string | null;
+  ai_enabled?: boolean;
+  ai_operating_mode?: AIOperatingMode;
   full_ai_mode_enabled: boolean;
   market_execution_enabled: boolean;
   confirm_live_market_execution?: boolean;

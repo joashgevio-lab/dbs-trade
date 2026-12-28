@@ -121,7 +121,9 @@ class BrokerAccount(Base, TimestampMixin):
     live_trading_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     live_risk_confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     emergency_stop_active: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
-    # v2.0.2 FULL AI ANALYSIS MODE & opt-in market execution safety controls (all OFF by default)
+    # v2.0.2–v2.0.4 AI operating mode, opt-in market execution, Auto Break-Even & Trailing Stop controls
+    ai_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    ai_operating_mode: Mapped[str] = mapped_column(String(16), default="STANDARD", nullable=False)  # STANDARD | FULL_AI | HYBRID
     full_ai_mode_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     market_execution_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     live_market_execution_confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -129,6 +131,13 @@ class BrokerAccount(Base, TimestampMixin):
     pending_reanalysis_cooldown_sec: Mapped[int] = mapped_column(Integer, default=120, nullable=False)
     max_market_slippage_points: Mapped[float] = mapped_column(Float, default=25.0, nullable=False)
     full_ai_min_confidence: Mapped[float] = mapped_column(Float, default=65.0, nullable=False)
+    # v2.0.4 Position Protection: Auto Break-Even & Trailing Stop (all OFF by default, synced to MT5 EA via heartbeat)
+    auto_breakeven_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    breakeven_trigger_pct: Mapped[float] = mapped_column(Float, default=50.0, nullable=False)
+    breakeven_offset_points: Mapped[float] = mapped_column(Float, default=5.0, nullable=False)
+    trailing_stop_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    trailing_distance_points: Mapped[float] = mapped_column(Float, default=250.0, nullable=False)
+    trailing_step_points: Mapped[float] = mapped_column(Float, default=50.0, nullable=False)
     symbol_specs_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
 
     user: Mapped[User] = relationship(back_populates="broker_accounts")

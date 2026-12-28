@@ -15,6 +15,7 @@ import type {
   MT5StatusResponse,
   NotificationItem,
   PendingEvaluationRecord,
+  PositionProtectionConfig,
   ReportsAnalyticsResponse,
   StrategyRecord,
   SystemHealth,
@@ -545,6 +546,14 @@ export const dbsApi = {
   notifications: () => request<NotificationItem[]>('/notifications'),
   markNotificationRead: (id: string) =>
     request<{ status: string }>(`/notifications/${id}/read`, { method: 'POST' }),
+  markAllNotificationsRead: () =>
+    request<{ status: string; marked_read: number }>('/notifications/read-all', { method: 'POST' }),
+  positionProtection: () => request<PositionProtectionConfig>('/trading/protection'),
+  updatePositionProtection: (payload: PositionProtectionConfig) =>
+    request<PositionProtectionConfig>('/trading/protection', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
   auditLogs: () => request<Array<Record<string, unknown>>>('/audit-logs'),
   devices: () => request<Array<Record<string, unknown>>>('/devices'),
   revokeDevice: (id: string) => request<{ status: string }>(`/devices/${id}`, { method: 'DELETE' }),

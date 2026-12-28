@@ -139,7 +139,19 @@ export const NotificationsPage: React.FC<{
           </h1>
           <p className="text-xs text-[#8998AC]">Alert kritis MT5, VPS, AI, Risk Guard, dan Rekonsiliasi.</p>
         </div>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
+          {notifications.some((n) => !n.is_read) && (
+            <button
+              type="button"
+              onClick={async () => {
+                await dbsApi.markAllNotificationsRead();
+                onGlobalRefresh();
+              }}
+              className="inline-flex items-center gap-1 rounded-lg border border-[#16C784]/45 bg-[#16C784]/15 px-3 py-1.5 text-xs font-bold text-[#16C784]"
+            >
+              <Check className="h-3.5 w-3.5" /> Tandai Semua Dibaca
+            </button>
+          )}
           {(['ALL', 'UNREAD', 'CRITICAL'] as const).map((f) => (
             <button
               key={f}
@@ -293,8 +305,8 @@ export const SettingsPage: React.FC<{
             Simpan API URL
           </button>
           <div className="pt-2 border-t border-[rgba(145,170,200,0.12)] space-y-1 text-[#8998AC]">
-            <p>Product: <strong className="text-[#F0F4F8]">DBS TRADE Institutional Control Center PRO v2.0</strong></p>
-            <p>Execution Policy: <strong className="text-[#16C784]">BUY_LIMIT / SELL_LIMIT ONLY</strong></p>
+            <p>Product: <strong className="text-[#F0F4F8]">DBS TRADE Institutional Control Center PRO v2.0.4</strong></p>
+            <p>Execution Policy: <strong className="text-[#16C784]">Pending Limit / Opt-In Direct Market (BUY_NOW / SELL_NOW)</strong></p>
             <p>Cycle Protection: <strong className="text-[#19C7C8]">Single Active Trade Cycle Lock (PostgreSQL)</strong></p>
           </div>
         </div>

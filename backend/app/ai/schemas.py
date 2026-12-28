@@ -365,11 +365,13 @@ class PendingReanalysisResponse(BaseModel):
 
 class FullAIModeConfigUpdate(BaseModel):
     account_id: str | None = None
+    ai_enabled: bool = True
+    ai_operating_mode: str | None = Field(default=None, pattern="^(STANDARD|FULL_AI|HYBRID)$")
     full_ai_mode_enabled: bool = False
     market_execution_enabled: bool = False
     confirm_live_market_execution: bool = False
     confirmation_phrase: str = ""
     max_pending_modifications: int = Field(default=3, ge=0, le=10)
     pending_reanalysis_cooldown_sec: int = Field(default=120, ge=30, le=3600)
-    max_market_slippage_points: float = Field(default=25.0, gt=0.0, le=200.0)
+    max_market_slippage_points: float = Field(default=25.0, gt=0.0, le=1000.0)
     min_confidence: float = Field(default=65.0, ge=0.0, le=100.0)

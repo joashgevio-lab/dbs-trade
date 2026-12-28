@@ -16,9 +16,9 @@ input int      InpReconcileSec         = 20;                                   /
 input int      InpHttpTimeoutMs        = 5000;                                 // HTTP WebRequest Timeout (ms)
 input int      InpMaxRetryBackoffSec   = 60;                                   // Max Reconnect Backoff (seconds)
 input string   InpVpsHostname          = "VPS-WIN-MT5-01";                     // VPS Identifier Label
-input bool     InpAllowMarketExecution = false;                                // v2.0.2 Opt-In Market Execution (BUY_NOW/SELL_NOW) - OFF by default
+input bool     InpAllowMarketExecution = false;                                // v2.0.4 Opt-In Market Execution (BUY_NOW/SELL_NOW) - OFF by default
 
-#define DBS_EA_VERSION                 "2.0.2"
+#define DBS_EA_VERSION                 "2.0.4"
 #define DBS_STATE_FILE                 "DBS_TRADE_state.dat"
 
 #endif // __DBS_TRADE_CONFIG_MQH__

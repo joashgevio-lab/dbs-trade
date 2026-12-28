@@ -85,6 +85,13 @@ async def run_decision_pipeline(
     now_utc: datetime | None = None,
 ) -> PipelineOutcome:
     """Execute the mandatory 16-step DBS TRADE decision flow."""
+    if not getattr(account, "ai_enabled", True):
+        return PipelineOutcome(
+            status="AI_PAUSED",
+            ai_called=False,
+            reason="AI Center dinonaktifkan oleh pengguna (AI Aktif: OFF). 0 token terpakai.",
+        )
+
     # Step 1: Check Single Active Trade Cycle Lock FIRST. If locked, NEVER scan or call AI.
     existing_lock = await trade_cycle_manager.get_active_cycle(db, account.id)
     if existing_lock is not None:
@@ -452,10 +459,11 @@ async def run_full_ai_decision_pipeline(
     drawdown_pct: float = 0.0,
     consecutive_losses: int = 0,
     trigger_reason: str = "M5_CLOSED_CANDLE",
+    require_scanner_prefilter: bool = False,
     adapter_override: AIProviderAdapter | None = None,
     now_utc: datetime | None = None,
 ) -> FullAIPipelineOutcome:
-    """DBS TRADE v2.0.2 Autonomous FULL AI ANALYSIS MODE pipeline.
+    """DBS TRADE v2.0.4 Autonomous FULL AI & HYBRID (Scanner Pre-Filter -> Full AI) pipeline.
 
     AI independently analyzes real multi-timeframe closed candles + SMC/ICT/CISD/FVG/ATR context
     and chooses BUY_LIMIT, SELL_LIMIT, BUY_NOW, SELL_NOW, WAIT, or NO_TRADE.
@@ -463,6 +471,14 @@ async def run_full_ai_decision_pipeline(
     """
     corr_id = f"fai_{uuid.uuid4().hex[:16]}"
     now = now_utc or datetime.now(UTC)
+
+    if not getattr(account, "ai_enabled", True):
+        return FullAIPipelineOutcome(
+            status="AI_PAUSED",
+            correlation_id=corr_id,
+            ai_called=False,
+            reason="AI Center dinonaktifkan oleh pengguna (AI Aktif: OFF). 0 token terpakai.",
+        )
 
     # 1. Single Active Trade Cycle Lock + Active Open Position check FIRST
     #    Guarantees AI NEVER analyzes or opens another trade until any open position is fully closed.
@@ -526,6 +542,23 @@ async def run_full_ai_decision_pipeline(
         higher_tf_candles_raw=candles_by_tf.get("H1"),
         current_spread_points=spread,
     )
+    if require_scanner_prefilter:
+        has_initial_structure = bool(
+            scanner_setup.valid
+            or scanner_setup.confluence_score >= 30.0
+            or len(scanner_setup.modules_triggered) >= 2
+        )
+        if not has_initial_structure:
+            return FullAIPipelineOutcome(
+                status="HYBRID_SCANNER_FILTERED",
+                correlation_id=corr_id,
+                ai_called=False,
+                reason=(
+                    f"Mode Hybrid (Opsi A): Scanner belum mendeteksi struktur/momentum awal "
+                    f"(score={scanner_setup.confluence_score:.0f}, modul={len(scanner_setup.modules_triggered)}). "
+                    "AI tidak dipanggil (hemat token)."
+                ),
+            )
     active_strategy_id, active_strategy_ctx = await _load_active_strategy_context(
         db, user_id=account.user_id, symbol=account.active_symbol
     )
