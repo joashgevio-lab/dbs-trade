@@ -131,6 +131,7 @@ def build_full_ai_system_prompt(
         )
     else:
         base += f"\n7. Active Risk Operating Mode: {(risk_mode or 'PROTECTED').upper()}."
+    base += "\n8. Keep any internal reasoning concise (under 300 tokens) and output ONLY the final valid JSON object immediately."
     return base
 
 
@@ -143,7 +144,10 @@ def build_pending_reanalysis_system_prompt(
         if allow_market_execution
         else "KEEP_PENDING, MODIFY_PENDING, CANCEL_PENDING, REPLACE_PENDING, WAIT, NO_TRADE (EXECUTE_MARKET is DISABLED)"
     )
-    return PENDING_REANALYSIS_SYSTEM_PROMPT_TEMPLATE.format(
-        symbol=symbol.upper(),
-        allowed_actions=allowed,
+    return (
+        PENDING_REANALYSIS_SYSTEM_PROMPT_TEMPLATE.format(
+            symbol=symbol.upper(),
+            allowed_actions=allowed,
+        )
+        + "\nKeep any internal reasoning concise (under 300 tokens) and output ONLY the final valid JSON object immediately."
     )

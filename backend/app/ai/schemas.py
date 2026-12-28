@@ -169,9 +169,9 @@ class AIActiveConfigUpdate(BaseModel):
     fallback_enabled: bool = False
     fallback_provider_slug: str | None = None
     fallback_model_id: str | None = None
-    max_input_tokens: int = Field(default=2000, ge=300, le=16000)
-    max_output_tokens: int = Field(default=350, ge=150, le=2000)
-    timeout_seconds: int = Field(default=15, ge=5, le=60)
+    max_input_tokens: int = Field(default=8000, ge=300, le=16000)
+    max_output_tokens: int = Field(default=1200, ge=150, le=8192)
+    timeout_seconds: int = Field(default=45, ge=5, le=120)
     daily_request_limit: int = Field(default=100, ge=1, le=5000)
     daily_token_limit: int = Field(default=200000, ge=5000, le=50_000_000)
     monthly_budget_usd: float = Field(default=10.0, ge=0.1, le=10000.0)

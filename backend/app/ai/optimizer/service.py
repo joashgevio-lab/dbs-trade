@@ -123,6 +123,7 @@ class AITokenOptimizerService:
         user_id: str,
         config: AIActiveConfig,
         estimated_input_tokens: int,
+        max_input_tokens_override: int | None = None,
     ) -> BudgetStatus:
         now = datetime.now(UTC)
         day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -148,7 +149,8 @@ class AITokenOptimizerService:
         )
         monthly_cost = float(month_res.scalar_one() or 0.0)
 
-        if estimated_input_tokens > config.max_input_tokens:
+        effective_max_input = max(config.max_input_tokens, max_input_tokens_override or 0)
+        if estimated_input_tokens > effective_max_input:
             return BudgetStatus(False, "INPUT_TOKEN_LIMIT_EXCEEDED", int(daily_req), int(daily_tok), monthly_cost)
         if int(daily_req) >= config.daily_request_limit:
             return BudgetStatus(False, "DAILY_REQUEST_LIMIT_REACHED", int(daily_req), int(daily_tok), monthly_cost)
@@ -511,7 +513,11 @@ class AITokenOptimizerService:
         est_input_tokens = estimate_token_count(system_prompt + compact_json)
 
         budget = await self.check_budget_limits(
-            db, user_id=user_id, config=config, estimated_input_tokens=est_input_tokens
+            db,
+            user_id=user_id,
+            config=config,
+            estimated_input_tokens=est_input_tokens,
+            max_input_tokens_override=8000,
         )
         if not budget.allowed:
             db.add(
@@ -541,8 +547,8 @@ class AITokenOptimizerService:
             model_id=model_id,
             system_prompt=system_prompt,
             user_payload_json=compact_json,
-            max_output_tokens=max(config.max_output_tokens, 600),
-            timeout_seconds=config.timeout_seconds,
+            max_output_tokens=max(config.max_output_tokens, 4096),
+            timeout_seconds=max(config.timeout_seconds, 60),
         )
 
         est_cost = call_result.estimated_cost_usd
@@ -675,7 +681,11 @@ class AITokenOptimizerService:
         est_input_tokens = estimate_token_count(system_prompt + compact_json)
 
         budget = await self.check_budget_limits(
-            db, user_id=user_id, config=config, estimated_input_tokens=est_input_tokens
+            db,
+            user_id=user_id,
+            config=config,
+            estimated_input_tokens=est_input_tokens,
+            max_input_tokens_override=8000,
         )
         if not budget.allowed:
             return _fail_wait(f"Pending re-analysis blocked by budget guard ({budget.reason})."), provider_slug, model_id, 0
@@ -694,8 +704,8 @@ class AITokenOptimizerService:
             model_id=model_id,
             system_prompt=system_prompt,
             user_payload_json=compact_json,
-            max_output_tokens=max(config.max_output_tokens, 550),
-            timeout_seconds=config.timeout_seconds,
+            max_output_tokens=max(config.max_output_tokens, 3072),
+            timeout_seconds=max(config.timeout_seconds, 60),
         )
         if not call_result.ok or call_result.parsed_json is None:
             return (
