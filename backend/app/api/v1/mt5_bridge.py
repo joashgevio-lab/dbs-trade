@@ -475,9 +475,11 @@ async def ea_market_data(
             account_id=ctx.account.id,
         )
 
-        # Auto-evaluate 24/7 decision pipeline (v2.0.2 FULL AI ANALYSIS MODE or v2.0.1 classic pipeline)
-        if not ctx.account.emergency_stop_active:
-            mode_cfg = default_mode_configs().get(ctx.account.active_mode, default_mode_configs()["INTRADAY"])
+        # Auto-evaluate 24/7 decision pipeline ONLY when the primary entry timeframe candle closed
+        # (prevents redundant back-to-back AI calls when M1/M15/M30/H1/H4/D1 sync in the same tick).
+        synced_tfs = {item.timeframe.upper() for item in payload.candles if item.is_closed}
+        mode_cfg = default_mode_configs().get(ctx.account.active_mode, default_mode_configs()["INTRADAY"])
+        if not ctx.account.emergency_stop_active and mode_cfg.entry_timeframe.upper() in synced_tfs:
 
             async def _load_tf(tf_name: str, limit: int = 80) -> list[Candle]:
                 q = await db.execute(
@@ -890,6 +892,16 @@ async def ea_ack_command(
                     reason=f"EA_{payload.status}_RETCODE_{payload.retcode}",
                     broker_verified_closed=True,
                 )
+                await create_notification(
+                    db,
+                    user_id=ctx.account.user_id,
+                    broker_account_id=ctx.account.id,
+                    category="EA_ORDER_REJECTED",
+                    severity="WARNING",
+                    title=f"Order {cmd.order_type or ''} Ditolak MT5 ({payload.status})".strip(),
+                    message=f"Retcode {payload.retcode}: {payload.message or 'Tanpa pesan tambahan'} (Entry {cmd.entry_price}, SL {cmd.stop_loss}, TP {cmd.take_profit}).",
+                    metadata={"command_id": cmd.command_id, "retcode": payload.retcode, "message": payload.message},
+                )
         else:
             # Uncertain FAILED outcome -> fail-closed ERROR_LOCKED until reconciliation!
             await trade_cycle_manager.fail_closed_error_lock(
@@ -969,6 +981,16 @@ async def ea_ack_command(
                     next_st,
                     reason=f"EA_MARKET_{payload.status}_RETCODE_{payload.retcode}",
                     broker_verified_closed=True,
+                )
+                await create_notification(
+                    db,
+                    user_id=ctx.account.user_id,
+                    broker_account_id=ctx.account.id,
+                    category="EA_ORDER_REJECTED",
+                    severity="WARNING",
+                    title=f"Market Order {cmd.order_type or ''} Ditolak MT5 ({payload.status})".strip(),
+                    message=f"Retcode {payload.retcode}: {payload.message or 'Tanpa pesan tambahan'} (SL {cmd.stop_loss}, TP {cmd.take_profit}).",
+                    metadata={"command_id": cmd.command_id, "retcode": payload.retcode, "message": payload.message},
                 )
         else:
             await trade_cycle_manager.fail_closed_error_lock(

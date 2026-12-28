@@ -184,9 +184,9 @@ class OpenAICompatibleBaseAdapter(AIProviderAdapter):
         }
         if self.provider_slug in ("openai", "deepseek", "openrouter", "custom"):
             body["response_format"] = {"type": "json_object"}
-            # Keep reasoning models (e.g. deepseek-v4.1-flash, o3/o4, reasoner) concise so
-            # reasoning_content never exhausts max_tokens before emitting final JSON content.
-            body["reasoning_effort"] = "low"
+            # Disable excessive internal chain-of-thought on reasoning models (e.g. deepseek-v4.1-flash)
+            # so reasoning_content never exhausts max_tokens before emitting final JSON content.
+            body["reasoning_effort"] = "none"
 
         t0 = time.monotonic()
         try:
