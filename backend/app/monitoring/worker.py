@@ -89,9 +89,8 @@ async def check_stale_heartbeats_once() -> int:
 
 
 async def check_pending_order_reanalyses_once() -> int:
-    """v2.0.2: Re-evaluate active untouched pending orders on Full AI Mode accounts when near expiry or periodic interval elapsed."""
-    now = datetime.now(UTC)
-    reanalyzed = 0
+    """Background pending auto-reanalysis disabled: orders are never auto-cancelled; AI waits until close."""
+    return 0
     async with AsyncSessionLocal() as db:
         res = await db.execute(
             select(BrokerAccount).where(

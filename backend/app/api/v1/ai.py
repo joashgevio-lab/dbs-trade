@@ -852,30 +852,20 @@ async def trigger_full_ai_analysis(
     }
 
     active_cycle = await trade_cycle_manager.get_active_cycle(db, acct.id)
-    if active_cycle is not None and active_cycle.state == CycleState.ORDER_PENDING.value:
-        re_out = await run_pending_order_reanalysis(
-            db,
-            account=acct,
-            mt5_conn=mt5,
-            latest_snapshot=snap_res.scalar_one_or_none(),
-            risk_setting=risk_res.scalar_one_or_none(),
-            lot_setting=lot_res.scalar_one_or_none(),
-            mode_config=mode_cfg,
-            candles_by_tf=candles_by_tf,
-            trigger_reason="MANUAL_USER_REANALYSIS",
-            force=True,
-        )
-        await db.commit()
+    if active_cycle is not None:
         return {
-            "mode": "PENDING_REANALYSIS",
-            "status": re_out.status,
-            "correlation_id": re_out.correlation_id,
-            "ai_called": re_out.ai_called,
-            "action": re_out.reanalysis.action.value if re_out.reanalysis else None,
-            "thesis_status": re_out.reanalysis.thesis_status if re_out.reanalysis else None,
-            "confidence": re_out.reanalysis.confidence if re_out.reanalysis else None,
-            "command_id": re_out.command.command_id if re_out.command else None,
-            "reason": re_out.reason,
+            "mode": "FULL_AI_ANALYSIS",
+            "status": "BLOCKED_LOCK",
+            "correlation_id": active_cycle.setup_id,
+            "ai_called": False,
+            "decision": None,
+            "market_bias": None,
+            "confidence": None,
+            "command_id": active_cycle.active_command_id,
+            "reason": (
+                f"Order/posisi aktif sedang berjalan ({active_cycle.state}). "
+                "Tidak dilakukan cancel/re-analisa; AI menunggu posisi close dulu agar hemat token."
+            ),
         }
 
     out = await run_full_ai_decision_pipeline(

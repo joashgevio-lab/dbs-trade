@@ -512,28 +512,9 @@ class AITokenOptimizerService:
             min_confidence=min_confidence,
         )
         compact_json = json.dumps(market_context, separators=(",", ":"), sort_keys=True, default=str)
-        est_input_tokens = estimate_token_count(system_prompt + compact_json)
 
-        budget = await self.check_budget_limits(
-            db,
-            user_id=user_id,
-            config=config,
-            estimated_input_tokens=est_input_tokens,
-            max_input_tokens_override=8000,
-        )
-        if not budget.allowed:
-            db.add(
-                AIUsage(
-                    user_id=user_id,
-                    broker_account_id=broker_account_id,
-                    setup_id=correlation_id,
-                    provider_slug=provider_slug,
-                    model_id=model_id,
-                    status="BUDGET_BLOCKED",
-                    error_code=budget.reason,
-                )
-            )
-            return _fail_wait(f"AI call blocked by Token Optimizer ({budget.reason}).", "BUDGET_BLOCKED"), provider_slug, model_id, 0
+        # Full AI Analysis Mode runs without Token Optimizer blocking caps (unlimited tokens/requests/budget);
+        # AIUsage is still recorded for full observability & analytics.
 
         adapter = adapter_override
         if adapter is None:
@@ -680,17 +661,6 @@ class AITokenOptimizerService:
 
         system_prompt = build_pending_reanalysis_system_prompt(symbol, allow_market_execution=allow_market_execution)
         compact_json = json.dumps(market_context, separators=(",", ":"), sort_keys=True, default=str)
-        est_input_tokens = estimate_token_count(system_prompt + compact_json)
-
-        budget = await self.check_budget_limits(
-            db,
-            user_id=user_id,
-            config=config,
-            estimated_input_tokens=est_input_tokens,
-            max_input_tokens_override=8000,
-        )
-        if not budget.allowed:
-            return _fail_wait(f"Pending re-analysis blocked by budget guard ({budget.reason})."), provider_slug, model_id, 0
 
         adapter = adapter_override
         if adapter is None:

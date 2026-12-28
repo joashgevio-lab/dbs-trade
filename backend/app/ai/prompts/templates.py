@@ -115,7 +115,7 @@ def build_full_ai_system_prompt(
     min_confidence: float = 65.0,
 ) -> str:
     allowed = (
-        "BUY_LIMIT, SELL_LIMIT, BUY_NOW, SELL_NOW, WAIT, NO_TRADE"
+        "BUY_NOW, SELL_NOW, WAIT, NO_TRADE (DIRECT MARKET EXECUTION ONLY — NEVER output BUY_LIMIT or SELL_LIMIT; always open positions directly via BUY_NOW or SELL_NOW!)"
         if allow_market_execution
         else "BUY_LIMIT, SELL_LIMIT, WAIT, NO_TRADE (market execution is DISABLED — NEVER output BUY_NOW or SELL_NOW)"
     )
@@ -133,19 +133,35 @@ def build_full_ai_system_prompt(
     else:
         base += f"\n7. Active Risk Operating Mode: {(risk_mode or 'PROTECTED').upper()}."
     if min_confidence <= 40.0:
+        if allow_market_execution:
+            base += (
+                f"\n8. USER DIRECT MARKET ENTRY MODE (min_confidence={min_confidence:.0f}%): "
+                "When directional bias and structural context (OB/FVG/liquidity/trend/momentum) are identifiable on M5/M15/H1 "
+                "(including Asia session), proactively open a position directly using BUY_NOW or SELL_NOW (NEVER BUY_LIMIT or SELL_LIMIT) "
+                "with valid structural SL/TP instead of defaulting to WAIT. "
+                "Only return WAIT/NO_TRADE if candle/quote data is missing or no valid SL/TP geometry exists."
+            )
+        else:
+            base += (
+                f"\n8. USER ACTIVE ENTRY MODE (min_confidence={min_confidence:.0f}%): "
+                "When directional bias and structural levels (OB/FVG/liquidity/swing high-low) are identifiable on M5/M15/H1 "
+                "(including Asia session), proactively issue an actionable entry (BUY_LIMIT or SELL_LIMIT) "
+                "with technically valid SL/TP and proper geometry instead of defaulting to WAIT. "
+                "Only return WAIT/NO_TRADE if candle/quote data is missing or no valid SL/TP geometry exists."
+            )
+    if allow_market_execution:
         base += (
-            f"\n8. USER ACTIVE ENTRY MODE (min_confidence={min_confidence:.0f}%): "
-            "When directional bias and structural levels (OB/FVG/liquidity/swing high-low) are identifiable on M5/M15/H1 "
-            "(including Asia session), proactively issue an actionable entry (BUY_LIMIT, SELL_LIMIT, or BUY_NOW/SELL_NOW if permitted) "
-            "with technically valid SL/TP and proper geometry instead of defaulting to WAIT. "
-            "Only return WAIT/NO_TRADE if candle/quote data is missing or no valid SL/TP geometry exists."
+            "\n9. STRICT DIRECT MARKET ORDER GEOMETRY (NO PENDING ORDERS): "
+            "DO NOT output BUY_LIMIT or SELL_LIMIT under any circumstance. "
+            "For BUY_NOW: set entry_type='MARKET', entry_price=current_ask, and stop_loss < current_ask < take_profit (SL and TP at least 2.00 away from current_ask on Gold). "
+            "For SELL_NOW: set entry_type='MARKET', entry_price=current_bid, and take_profit < current_bid < stop_loss (SL and TP at least 2.00 away from current_bid on Gold)."
         )
-    base += (
-        "\n9. STRICT MT5 PRICE-SIDE GEOMETRY (violating this causes automatic Risk Engine rejection): "
-        "For SELL_LIMIT, entry_price MUST be strictly ABOVE current_bid + broker stops_level (at least +0.50 above current_bid on Gold) and take_profit < entry_price < stop_loss. "
-        "For BUY_LIMIT, entry_price MUST be strictly BELOW current_ask - broker stops_level (at least -0.50 below current_ask on Gold) and stop_loss < entry_price < take_profit. "
-        "If price is already inside your target entry zone and market execution is permitted, emit SELL_NOW (entry_type='MARKET', entry_price=current_bid) or BUY_NOW (entry_type='MARKET', entry_price=current_ask) instead of a wrong-side limit order."
-    )
+    else:
+        base += (
+            "\n9. STRICT MT5 PRICE-SIDE GEOMETRY (violating this causes automatic Risk Engine rejection): "
+            "For SELL_LIMIT, entry_price MUST be strictly ABOVE current_bid + broker stops_level (at least +0.50 above current_bid on Gold) and take_profit < entry_price < stop_loss. "
+            "For BUY_LIMIT, entry_price MUST be strictly BELOW current_ask - broker stops_level (at least -0.50 below current_ask on Gold) and stop_loss < entry_price < take_profit."
+        )
     base += "\n10. Keep any internal reasoning concise (under 300 tokens) and output ONLY the final valid JSON object immediately."
     return base
 

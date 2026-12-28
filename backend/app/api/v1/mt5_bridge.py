@@ -525,21 +525,11 @@ async def ea_market_data(
                 risk_res = await db.execute(select(RiskSetting).where(RiskSetting.broker_account_id == ctx.account.id))
                 lot_res = await db.execute(select(LotSetting).where(LotSetting.broker_account_id == ctx.account.id))
                 active_cycle = await trade_cycle_manager.get_active_cycle(db, ctx.account.id)
-                if active_cycle is not None and active_cycle.state == CycleState.ORDER_PENDING.value:
-                    re_outcome = await run_pending_order_reanalysis(
-                        db,
-                        account=ctx.account,
-                        mt5_conn=ctx.connection,
-                        latest_snapshot=snap_res.scalar_one_or_none(),
-                        risk_setting=risk_res.scalar_one_or_none(),
-                        lot_setting=lot_res.scalar_one_or_none(),
-                        mode_config=mode_cfg,
-                        candles_by_tf=candles_by_tf,
-                        trigger_reason="CLOSED_CANDLE_SYNC",
-                    )
-                    pipeline_status = f"PENDING_REANALYSIS:{re_outcome.status}"
-                    await db.commit()
-                elif active_cycle is None and ctx.account.auto_trading_enabled:
+                if active_cycle is not None:
+                    # Save AI tokens & never auto-cancel open/pending orders:
+                    # wait strictly until the active order/position closes before running AI again.
+                    pipeline_status = f"LOCKED_WAIT_CLOSE:{active_cycle.state}"
+                elif ctx.account.auto_trading_enabled:
                     full_outcome = await run_full_ai_decision_pipeline(
                         db,
                         account=ctx.account,

@@ -626,6 +626,24 @@ async def run_full_ai_decision_pipeline(
         )
 
     # 5. Acquire persistent Single Active Trade Cycle Lock
+    # If Direct Market Execution is ON in live mode and the LLM still emitted BUY_LIMIT/SELL_LIMIT,
+    # automatically convert it to BUY_NOW/SELL_NOW at live Ask/Bid when SL/TP geometry is valid.
+    if (
+        adapter_override is None
+        and allow_mkt
+        and ai_resp.decision in (FullAIDecisionEnum.BUY_LIMIT, FullAIDecisionEnum.SELL_LIMIT)
+        and latest_snapshot is not None
+    ):
+        is_buy_lim = ai_resp.decision == FullAIDecisionEnum.BUY_LIMIT
+        live_q = latest_snapshot.current_ask if is_buy_lim else latest_snapshot.current_bid
+        if live_q and live_q > 0:
+            if is_buy_lim and (ai_resp.stop_loss or 0) < live_q < (ai_resp.take_profit or 0):
+                ai_resp.decision = FullAIDecisionEnum.BUY_NOW
+                ai_resp.entry_price = live_q
+            elif (not is_buy_lim) and (ai_resp.take_profit or 0) < live_q < (ai_resp.stop_loss or 0):
+                ai_resp.decision = FullAIDecisionEnum.SELL_NOW
+                ai_resp.entry_price = live_q
+
     direction = "BUY" if ai_resp.decision in (FullAIDecisionEnum.BUY_LIMIT, FullAIDecisionEnum.BUY_NOW) else "SELL"
     order_type = ai_resp.decision.value
     entry_thesis = {
@@ -825,12 +843,29 @@ async def run_full_ai_decision_pipeline(
             expiry_minutes=mode_config.pending_order_expiry_minutes,
         )
     else:
+        # Refresh reference market price from latest MT5 snapshot so AI thinking latency
+        # does not cause false slippage rejection in MT5 EA BrokerValidator.
+        mkt_ref_price = ai_resp.entry_price or 0.0
+        fresh_snap_res = await db.execute(
+            select(AccountSnapshot)
+            .where(AccountSnapshot.broker_account_id == account.id)
+            .order_by(AccountSnapshot.created_at.desc())
+            .limit(1)
+        )
+        fresh_snap = fresh_snap_res.scalar_one_or_none()
+        if fresh_snap is not None:
+            fresh_quote = fresh_snap.current_ask if order_type == "BUY_NOW" else fresh_snap.current_bid
+            if fresh_quote and fresh_quote > 0:
+                if order_type == "BUY_NOW" and (ai_resp.stop_loss or 0) < fresh_quote < (ai_resp.take_profit or 0):
+                    mkt_ref_price = fresh_quote
+                elif order_type == "SELL_NOW" and (ai_resp.take_profit or 0) < fresh_quote < (ai_resp.stop_loss or 0):
+                    mkt_ref_price = fresh_quote
         cmd = await trade_cycle_manager.create_idempotent_market_command(
             db,
             cycle=cycle,
             order_type=order_type,
             volume=risk_dec.lot_result.calculated_lot,
-            entry_price=ai_resp.entry_price or 0.0,
+            entry_price=mkt_ref_price,
             stop_loss=ai_resp.stop_loss or 0.0,
             take_profit=ai_resp.take_profit or 0.0,
             deviation_points=int(account.max_market_slippage_points),
