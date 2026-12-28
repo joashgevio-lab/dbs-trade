@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.audit.service import create_notification, record_audit
 from app.core.config import get_settings
@@ -152,7 +152,7 @@ async def check_pending_order_reanalyses_once() -> int:
                     select(MarketData)
                     .where(
                         MarketData.broker_account_id == acct.id,
-                        MarketData.symbol == acct.active_symbol,
+                        func.upper(MarketData.symbol) == acct.active_symbol.strip().upper(),
                         MarketData.timeframe == tf_name,
                         MarketData.is_closed.is_(True),
                     )

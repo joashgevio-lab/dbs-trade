@@ -550,7 +550,7 @@ async def _load_account_tf_candles(
         select(MarketData)
         .where(
             MarketData.broker_account_id == account_id,
-            MarketData.symbol == symbol,
+            func.upper(MarketData.symbol) == symbol.strip().upper(),
             MarketData.timeframe == timeframe,
             MarketData.is_closed.is_(True),
         )
@@ -558,6 +558,31 @@ async def _load_account_tf_candles(
         .limit(limit)
     )
     rows = list(reversed(res.scalars().all()))
+    if not rows:
+        latest_sym_res = await db.execute(
+            select(MarketData.symbol)
+            .where(
+                MarketData.broker_account_id == account_id,
+                MarketData.timeframe == timeframe,
+                MarketData.is_closed.is_(True),
+            )
+            .order_by(MarketData.candle_time_utc.desc())
+            .limit(1)
+        )
+        alt_sym = latest_sym_res.scalar_one_or_none()
+        if alt_sym:
+            res2 = await db.execute(
+                select(MarketData)
+                .where(
+                    MarketData.broker_account_id == account_id,
+                    func.upper(MarketData.symbol) == alt_sym.upper(),
+                    MarketData.timeframe == timeframe,
+                    MarketData.is_closed.is_(True),
+                )
+                .order_by(MarketData.candle_time_utc.desc())
+                .limit(limit)
+            )
+            rows = list(reversed(res2.scalars().all()))
     return [
         Candle(
             time_utc=r.candle_time_utc if r.candle_time_utc.tzinfo else r.candle_time_utc.replace(tzinfo=UTC),

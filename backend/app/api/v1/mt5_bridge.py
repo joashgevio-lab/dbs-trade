@@ -8,7 +8,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.audit.service import create_notification, record_audit
@@ -410,10 +410,15 @@ async def ea_symbol_specs(
     ctx: EAAuthContext = Depends(verify_ea_request),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    ctx.account.symbol_specs_json = payload.model_dump()
+    clean_sym = payload.symbol.strip()
+    specs = payload.model_dump()
+    if clean_sym:
+        specs["symbol"] = clean_sym
+        ctx.account.active_symbol = clean_sym
+    ctx.account.symbol_specs_json = specs
     ctx.account.leverage = payload.leverage
     await db.commit()
-    return {"status": "synced", "symbol": payload.symbol}
+    return {"status": "synced", "symbol": clean_sym or payload.symbol}
 
 
 @router.post("/mt5/ea/market-data")
@@ -422,6 +427,11 @@ async def ea_market_data(
     ctx: EAAuthContext = Depends(verify_ea_request),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
+    clean_sym = payload.symbol.strip()
+    if clean_sym and ctx.account.active_symbol != clean_sym:
+        ctx.account.active_symbol = clean_sym
+    sym_upper = (clean_sym or ctx.account.active_symbol).upper()
+
     inserted = 0
     for c in payload.candles:
         if not c.is_closed:
@@ -430,7 +440,7 @@ async def ea_market_data(
         exists = await db.execute(
             select(MarketData.id).where(
                 MarketData.broker_account_id == ctx.account.id,
-                MarketData.symbol == payload.symbol.upper(),
+                func.upper(MarketData.symbol) == sym_upper,
                 MarketData.timeframe == c.timeframe.upper(),
                 MarketData.candle_time_utc == ts,
                 MarketData.data_source == "MT5_EA",
@@ -440,7 +450,7 @@ async def ea_market_data(
             db.add(
                 MarketData(
                     broker_account_id=ctx.account.id,
-                    symbol=payload.symbol.upper(),
+                    symbol=sym_upper,
                     timeframe=c.timeframe.upper(),
                     candle_time_utc=ts,
                     open=c.open,
@@ -474,7 +484,7 @@ async def ea_market_data(
                     select(MarketData)
                     .where(
                         MarketData.broker_account_id == ctx.account.id,
-                        MarketData.symbol == ctx.account.active_symbol,
+                        func.upper(MarketData.symbol) == sym_upper,
                         MarketData.timeframe == tf_name,
                         MarketData.is_closed.is_(True),
                     )
@@ -582,21 +592,50 @@ async def get_live_market_candles(
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     acct = await get_owned_account(db, user_id=current_user.id, account_id=account_id)
-    target_symbol = (symbol or acct.active_symbol).upper()
+    display_symbol = (symbol or acct.active_symbol).strip()
+    target_symbol = display_symbol.upper()
     target_tf = timeframe.upper()
 
-    c_res = await db.execute(
-        select(MarketData)
-        .where(
-            MarketData.broker_account_id == acct.id,
-            MarketData.symbol == target_symbol,
-            MarketData.timeframe == target_tf,
-            MarketData.is_closed.is_(True),
+    async def _query_candles(sym_upper_val: str) -> list[MarketData]:
+        c_res = await db.execute(
+            select(MarketData)
+            .where(
+                MarketData.broker_account_id == acct.id,
+                func.upper(MarketData.symbol) == sym_upper_val,
+                MarketData.timeframe == target_tf,
+                MarketData.is_closed.is_(True),
+            )
+            .order_by(MarketData.candle_time_utc.desc())
+            .limit(limit)
         )
-        .order_by(MarketData.candle_time_utc.desc())
-        .limit(limit)
-    )
-    rows = list(reversed(c_res.scalars().all()))
+        return list(reversed(c_res.scalars().all()))
+
+    rows = await _query_candles(target_symbol)
+    if not rows:
+        # Fallback for broker-suffixed symbols (e.g. XAUUSD -> XAUUSD.vx) already synced from MT5 EA
+        spec_sym = str((acct.symbol_specs_json or {}).get("symbol") or "").strip()
+        if spec_sym and spec_sym.upper() != target_symbol:
+            rows = await _query_candles(spec_sym.upper())
+            if rows:
+                display_symbol = spec_sym
+                target_symbol = spec_sym.upper()
+    if not rows:
+        latest_sym_res = await db.execute(
+            select(MarketData.symbol)
+            .where(
+                MarketData.broker_account_id == acct.id,
+                MarketData.timeframe == target_tf,
+                MarketData.is_closed.is_(True),
+            )
+            .order_by(MarketData.candle_time_utc.desc())
+            .limit(1)
+        )
+        latest_sym = latest_sym_res.scalar_one_or_none()
+        if latest_sym and latest_sym.upper() != target_symbol:
+            rows = await _query_candles(latest_sym.upper())
+            if rows:
+                display_symbol = latest_sym
+                target_symbol = latest_sym.upper()
 
     snap_res = await db.execute(
         select(AccountSnapshot)
