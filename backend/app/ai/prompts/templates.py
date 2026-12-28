@@ -140,7 +140,13 @@ def build_full_ai_system_prompt(
             "with technically valid SL/TP and proper geometry instead of defaulting to WAIT. "
             "Only return WAIT/NO_TRADE if candle/quote data is missing or no valid SL/TP geometry exists."
         )
-    base += "\n9. Keep any internal reasoning concise (under 300 tokens) and output ONLY the final valid JSON object immediately."
+    base += (
+        "\n9. STRICT MT5 PRICE-SIDE GEOMETRY (violating this causes automatic Risk Engine rejection): "
+        "For SELL_LIMIT, entry_price MUST be strictly ABOVE current_bid + broker stops_level (at least +0.50 above current_bid on Gold) and take_profit < entry_price < stop_loss. "
+        "For BUY_LIMIT, entry_price MUST be strictly BELOW current_ask - broker stops_level (at least -0.50 below current_ask on Gold) and stop_loss < entry_price < take_profit. "
+        "If price is already inside your target entry zone and market execution is permitted, emit SELL_NOW (entry_type='MARKET', entry_price=current_bid) or BUY_NOW (entry_type='MARKET', entry_price=current_ask) instead of a wrong-side limit order."
+    )
+    base += "\n10. Keep any internal reasoning concise (under 300 tokens) and output ONLY the final valid JSON object immediately."
     return base
 
 

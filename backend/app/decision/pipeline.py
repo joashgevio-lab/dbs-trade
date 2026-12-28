@@ -777,6 +777,9 @@ async def run_full_ai_decision_pipeline(
         else "REJECTED"
     )
     ai_resp.risk_status = risk_status_str
+    if not risk_passed and risk_dec.rejection_reasons:
+        rej_summary = ", ".join(risk_dec.rejection_reasons[:3])
+        ai_resp.reason = f"[RISK REJECTED: {rej_summary}] {ai_resp.reason}"[:1000]
     await ai_optimizer.persist_full_ai_analysis_record(
         db,
         broker_account_id=account.id,
