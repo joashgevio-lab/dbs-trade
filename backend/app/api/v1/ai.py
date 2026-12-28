@@ -669,6 +669,7 @@ async def get_full_ai_mode_status(
             "max_pending_modifications": acct.max_pending_modifications,
             "pending_reanalysis_cooldown_sec": acct.pending_reanalysis_cooldown_sec,
             "max_market_slippage_points": acct.max_market_slippage_points,
+            "min_confidence": acct.full_ai_min_confidence,
         },
         "safety_status": {
             "risk_engine_active": bool(risk_cfg and risk_cfg.configured_by_user),
@@ -789,6 +790,7 @@ async def update_full_ai_mode_config(
     acct.max_pending_modifications = payload.max_pending_modifications
     acct.pending_reanalysis_cooldown_sec = payload.pending_reanalysis_cooldown_sec
     acct.max_market_slippage_points = payload.max_market_slippage_points
+    acct.full_ai_min_confidence = payload.min_confidence
 
     await record_audit(
         db,
@@ -806,6 +808,7 @@ async def update_full_ai_mode_config(
             "max_pending_modifications": acct.max_pending_modifications,
             "pending_reanalysis_cooldown_sec": acct.pending_reanalysis_cooldown_sec,
             "max_market_slippage_points": acct.max_market_slippage_points,
+            "min_confidence": acct.full_ai_min_confidence,
         },
     )
     await db.commit()
@@ -817,6 +820,7 @@ async def update_full_ai_mode_config(
         "max_pending_modifications": acct.max_pending_modifications,
         "pending_reanalysis_cooldown_sec": acct.pending_reanalysis_cooldown_sec,
         "max_market_slippage_points": acct.max_market_slippage_points,
+        "min_confidence": acct.full_ai_min_confidence,
     }
 
 

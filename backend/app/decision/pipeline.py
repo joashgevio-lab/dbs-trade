@@ -32,6 +32,7 @@ from app.models.entities import (
     MT5Connection,
     PendingOrder,
     PendingOrderEvaluation,
+    Position,
     RiskAssessment,
     RiskSetting,
     Strategy,
@@ -445,7 +446,7 @@ async def run_full_ai_decision_pipeline(
     lot_setting: LotSetting | None,
     mode_config: ModeConfig,
     candles_by_tf: dict[str, list[Candle]],
-    min_ai_confidence: float = 65.0,
+    min_ai_confidence: float | None = None,
     daily_loss_pct: float = 0.0,
     weekly_loss_pct: float = 0.0,
     drawdown_pct: float = 0.0,
@@ -463,7 +464,8 @@ async def run_full_ai_decision_pipeline(
     corr_id = f"fai_{uuid.uuid4().hex[:16]}"
     now = now_utc or datetime.now(UTC)
 
-    # 1. Single Active Trade Cycle Lock check FIRST
+    # 1. Single Active Trade Cycle Lock + Active Open Position check FIRST
+    #    Guarantees AI NEVER analyzes or opens another trade until any open position is fully closed.
     existing_lock = await trade_cycle_manager.get_active_cycle(db, account.id)
     if existing_lock is not None:
         return FullAIPipelineOutcome(
@@ -473,6 +475,29 @@ async def run_full_ai_decision_pipeline(
             cycle=existing_lock,
             reason=f"Single Active Trade Cycle Lock active (state={existing_lock.state}, setup={existing_lock.setup_id})",
         )
+
+    open_pos_res = await db.execute(
+        select(Position)
+        .where(
+            Position.broker_account_id == account.id,
+            Position.status.in_(["OPEN", "PARTIAL", "CLOSING"]),
+        )
+        .limit(1)
+    )
+    open_pos = open_pos_res.scalar_one_or_none()
+    if open_pos is not None:
+        return FullAIPipelineOutcome(
+            status="BLOCKED_OPEN_POSITION",
+            correlation_id=corr_id,
+            ai_called=False,
+            reason=f"Posisi terbuka aktif di MT5 (ticket={open_pos.broker_position_ticket}). Menunggu posisi close sebelum analisa ulang.",
+        )
+
+    effective_min_confidence = (
+        float(min_ai_confidence)
+        if min_ai_confidence is not None
+        else float(getattr(account, "full_ai_min_confidence", 65.0))
+    )
 
     # 2. Verify real closed candles exist (NEVER fabricate market data!)
     m5_closed = filter_closed_candles(candles_by_tf.get("M5") or [], allow_intrabar_risky=False)
@@ -539,6 +564,7 @@ async def run_full_ai_decision_pipeline(
         payload_hash=payload_hash,
         correlation_id=corr_id,
         allow_market_execution=allow_mkt,
+        min_confidence=effective_min_confidence,
         adapter_override=adapter_override,
     )
 
@@ -576,7 +602,7 @@ async def run_full_ai_decision_pipeline(
             reason=ai_resp.reason or f"AI decided {ai_resp.decision.value}",
         )
 
-    if ai_resp.confidence < min_ai_confidence:
+    if effective_min_confidence > 0.0 and ai_resp.confidence < effective_min_confidence:
         ai_resp.risk_status = "REJECTED_LOW_CONFIDENCE"
         await ai_optimizer.persist_full_ai_analysis_record(
             db,
@@ -596,7 +622,7 @@ async def run_full_ai_decision_pipeline(
             correlation_id=corr_id,
             ai_called=True,
             decision=ai_resp,
-            reason=f"AI confidence {ai_resp.confidence:.1f} below threshold {min_ai_confidence:.1f}",
+            reason=f"AI confidence {ai_resp.confidence:.1f} below threshold {effective_min_confidence:.1f}",
         )
 
     # 5. Acquire persistent Single Active Trade Cycle Lock

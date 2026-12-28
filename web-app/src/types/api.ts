@@ -400,6 +400,7 @@ export interface FullAIModeStatus {
     max_pending_modifications: number;
     pending_reanalysis_cooldown_sec: number;
     max_market_slippage_points: number;
+    min_confidence?: number;
   };
   safety_status: {
     risk_engine_active: boolean;
@@ -440,6 +441,7 @@ export interface FullAIModeConfigPayload {
   max_pending_modifications: number;
   pending_reanalysis_cooldown_sec: number;
   max_market_slippage_points: number;
+  min_confidence: number;
 }
 
 export interface FullAIAnalyzeResult {

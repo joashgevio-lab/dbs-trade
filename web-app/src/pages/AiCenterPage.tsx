@@ -58,6 +58,7 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
   const [maxMods, setMaxMods] = useState('3');
   const [cooldownSec, setCooldownSec] = useState('120');
   const [maxSlippage, setMaxSlippage] = useState('25');
+  const [minConfidence, setMinConfidence] = useState('65');
   const [analyzing, setAnalyzing] = useState(false);
 
   const loadAll = async () => {
@@ -88,6 +89,7 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
         setMaxMods(String(fai.config.max_pending_modifications));
         setCooldownSec(String(fai.config.pending_reanalysis_cooldown_sec));
         setMaxSlippage(String(fai.config.max_market_slippage_points));
+        setMinConfidence(String(fai.config.min_confidence ?? 65));
       }
       if (cfg.provider_slug) setSelectedProvider(cfg.provider_slug);
       if (cfg.model_id) setManualModel(cfg.model_id);
@@ -101,19 +103,22 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
   const handleSaveFullAiConfig = async () => {
     setBusy(true);
     try {
+      const parsedMinConf = Number(minConfidence);
+      const safeMinConf = Number.isFinite(parsedMinConf) ? Math.max(0, Math.min(100, parsedMinConf)) : 65;
       await dbsApi.updateFullAiConfig({
         full_ai_mode_enabled: fullAiEnabled,
         market_execution_enabled: marketExecEnabled,
         confirm_live_market_execution: liveMktConfirm,
         confirmation_phrase: liveMktPhrase,
-        max_pending_modifications: Math.max(0, Math.min(10, Number(maxMods) || 3)),
+        max_pending_modifications: Math.max(0, Math.min(10, Number(maxMods) || 0)),
         pending_reanalysis_cooldown_sec: Math.max(30, Math.min(3600, Number(cooldownSec) || 120)),
         max_market_slippage_points: Math.max(1, Math.min(200, Number(maxSlippage) || 25)),
+        min_confidence: safeMinConf,
       });
       setLiveMktPhrase('');
       onNotify(
         fullAiEnabled
-          ? `FULL AI ANALYSIS MODE diaktifkan (Market Execution: ${marketExecEnabled ? 'ON' : 'OFF'}).`
+          ? `FULL AI ANALYSIS MODE aktif (Min Confidence: ${safeMinConf}%${safeMinConf === 0 ? ' — tanpa batas' : ''}, Market Exec: ${marketExecEnabled ? 'ON' : 'OFF'}).`
           : 'Kembali ke Standard Mode (Scanner + AI Confirmation).'
       );
       await loadAll();
@@ -361,6 +366,21 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
               </div>
 
               <div className="md:col-span-2">
+                <label className="block text-[11px] text-[#D6AE63] font-semibold mb-1">
+                  Min Confidence (%)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  max={100}
+                  value={minConfidence}
+                  onChange={(e) => setMinConfidence(e.target.value)}
+                  placeholder="0 = tanpa batas"
+                  className="w-full rounded-lg border border-[#D6AE63]/40 bg-[#070D17] px-2.5 py-1.5 text-[#F0F4F8] tabular-nums"
+                />
+                <p className="mt-1 text-[10px] text-[#8998AC]">0 = langsung open sinyal AI</p>
+              </div>
+              <div className="md:col-span-2">
                 <label className="block text-[11px] text-[#8998AC] mb-1">Max Modify Pending</label>
                 <input
                   type="number"
@@ -372,7 +392,7 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
                 />
               </div>
               <div className="md:col-span-2">
-                <label className="block text-[11px] text-[#8998AC] mb-1">Cooldown Re-Eval (detik)</label>
+                <label className="block text-[11px] text-[#8998AC] mb-1">Cooldown Re-Eval (dtk)</label>
                 <input
                   type="number"
                   min={30}
@@ -393,12 +413,15 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
                   className="w-full rounded-lg border border-[rgba(145,170,200,0.2)] bg-[#070D17] px-2.5 py-1.5 text-[#F0F4F8] tabular-nums"
                 />
               </div>
-              <div className="md:col-span-2 flex items-end">
+              <div className="md:col-span-12 flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[rgba(145,170,200,0.1)]">
+                <p className="text-[11px] text-[#8998AC]">
+                  Single Cycle Lock aktif: jika sudah ada posisi terbuka di MT5, AI otomatis menunggu posisi close sebelum analisa &amp; entry berikutnya.
+                </p>
                 <button
                   type="button"
                   disabled={busy}
                   onClick={handleSaveFullAiConfig}
-                  className="w-full rounded-xl bg-[#19C7C8] py-2 text-xs font-extrabold text-[#070D17] hover:bg-[#19C7C8]/90 disabled:opacity-50"
+                  className="rounded-xl bg-[#19C7C8] px-5 py-2 text-xs font-extrabold text-[#070D17] hover:bg-[#19C7C8]/90 disabled:opacity-50"
                 >
                   Simpan Mode AI
                 </button>

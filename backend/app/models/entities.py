@@ -128,6 +128,7 @@ class BrokerAccount(Base, TimestampMixin):
     max_pending_modifications: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
     pending_reanalysis_cooldown_sec: Mapped[int] = mapped_column(Integer, default=120, nullable=False)
     max_market_slippage_points: Mapped[float] = mapped_column(Float, default=25.0, nullable=False)
+    full_ai_min_confidence: Mapped[float] = mapped_column(Float, default=65.0, nullable=False)
     symbol_specs_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
 
     user: Mapped[User] = relationship(back_populates="broker_accounts")

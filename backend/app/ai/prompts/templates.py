@@ -112,6 +112,7 @@ def build_full_ai_system_prompt(
     primary_tf: str = "M5",
     allow_market_execution: bool = False,
     risk_mode: str = "PROTECTED",
+    min_confidence: float = 65.0,
 ) -> str:
     allowed = (
         "BUY_LIMIT, SELL_LIMIT, BUY_NOW, SELL_NOW, WAIT, NO_TRADE"
@@ -131,7 +132,15 @@ def build_full_ai_system_prompt(
         )
     else:
         base += f"\n7. Active Risk Operating Mode: {(risk_mode or 'PROTECTED').upper()}."
-    base += "\n8. Keep any internal reasoning concise (under 300 tokens) and output ONLY the final valid JSON object immediately."
+    if min_confidence <= 40.0:
+        base += (
+            f"\n8. USER ACTIVE ENTRY MODE (min_confidence={min_confidence:.0f}%): "
+            "When directional bias and structural levels (OB/FVG/liquidity/swing high-low) are identifiable on M5/M15/H1 "
+            "(including Asia session), proactively issue an actionable entry (BUY_LIMIT, SELL_LIMIT, or BUY_NOW/SELL_NOW if permitted) "
+            "with technically valid SL/TP and proper geometry instead of defaulting to WAIT. "
+            "Only return WAIT/NO_TRADE if candle/quote data is missing or no valid SL/TP geometry exists."
+        )
+    base += "\n9. Keep any internal reasoning concise (under 300 tokens) and output ONLY the final valid JSON object immediately."
     return base
 
 

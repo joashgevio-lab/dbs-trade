@@ -461,6 +461,7 @@ class AITokenOptimizerService:
         payload_hash: str,
         correlation_id: str,
         allow_market_execution: bool = False,
+        min_confidence: float = 65.0,
         trade_cycle_id: str | None = None,
         adapter_override: AIProviderAdapter | None = None,
     ) -> tuple[FullAIDecisionResponse, str, str, int]:
@@ -508,6 +509,7 @@ class AITokenOptimizerService:
             primary_tf,
             allow_market_execution=allow_market_execution,
             risk_mode=risk_mode_ctx,
+            min_confidence=min_confidence,
         )
         compact_json = json.dumps(market_context, separators=(",", ":"), sort_keys=True, default=str)
         est_input_tokens = estimate_token_count(system_prompt + compact_json)
