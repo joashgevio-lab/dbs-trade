@@ -242,14 +242,69 @@ class PendingActionEnum(StrEnum):
 class FullAIAnalysisBreakdown(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    market_structure: str = Field(default="", max_length=400)
-    liquidity: str = Field(default="", max_length=400)
-    smc: str = Field(default="", max_length=400)
-    ict: str = Field(default="", max_length=400)
-    cisd: str = Field(default="", max_length=400)
-    multi_timeframe: str = Field(default="", max_length=400)
-    volatility: str = Field(default="", max_length=400)
-    invalidation: str = Field(default="", max_length=400)
+    market_structure: str = Field(default="", max_length=600)
+    liquidity: str = Field(default="", max_length=600)
+    smc: str = Field(default="", max_length=600)
+    ict: str = Field(default="", max_length=600)
+    cisd: str = Field(default="", max_length=600)
+    fvg: str = Field(default="", max_length=600)
+    multi_timeframe: str = Field(default="", max_length=600)
+    volatility: str = Field(default="", max_length=600)
+    invalidation: str = Field(default="", max_length=600)
+
+    @model_validator(mode="before")
+    @classmethod
+    def sanitize_breakdown_strings(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return {}
+        out: dict[str, Any] = {}
+        for k, v in data.items():
+            if v is None:
+                out[k] = ""
+            elif isinstance(v, str):
+                out[k] = v[:600]
+            else:
+                out[k] = str(v)[:600]
+        return out
+
+
+_CONDITION_ALIASES = {
+    "COMPRESSION": "COMPRESSED",
+    "CHOPPY": "RANGING",
+    "CONSOLIDATION": "RANGING",
+    "CONSOLIDATING": "RANGING",
+    "SIDEWAYS": "RANGING",
+    "HIGH_VOLATILITY": "VOLATILE",
+    "UNKNOWN": "UNCLEAR",
+}
+
+
+def _normalize_market_condition(val: Any) -> Any:
+    if isinstance(val, str):
+        u = val.strip().upper().replace(" ", "_").replace("-", "_")
+        return _CONDITION_ALIASES.get(u, u)
+    return val
+
+
+def _normalize_market_bias(val: Any) -> Any:
+    if isinstance(val, str):
+        u = val.strip().upper()
+        if u in ("BULL", "UP", "LONG"):
+            return "BULLISH"
+        if u in ("BEAR", "DOWN", "SHORT"):
+            return "BEARISH"
+        return u
+    return val
+
+
+def _nullify_nonpositive_prices(d: dict[str, Any], keys: tuple[str, ...]) -> None:
+    for k in keys:
+        if k in d:
+            v = d[k]
+            if v in ("", None, 0, 0.0, "0", "0.0", "null", "NONE", "N/A"):
+                d[k] = None
+            elif isinstance(v, (int, float)) and v <= 0:
+                d[k] = None
 
 
 class FullAIDecisionResponse(BaseModel):
@@ -277,6 +332,29 @@ class FullAIDecisionResponse(BaseModel):
     risk_status: str = Field(default="PENDING_VALIDATION", max_length=32)
     timestamp: str = Field(default="", max_length=64)
     valid_until: str = Field(default="", max_length=64)
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_full_ai_llm_quirks(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        d = dict(data)
+        if isinstance(d.get("decision"), str):
+            d["decision"] = d["decision"].strip().upper()
+        if isinstance(d.get("timeframe"), str):
+            d["timeframe"] = d["timeframe"].strip().upper()
+        if isinstance(d.get("entry_type"), str):
+            d["entry_type"] = d["entry_type"].strip().upper()
+        if "market_bias" in d:
+            d["market_bias"] = _normalize_market_bias(d["market_bias"])
+        if "market_condition" in d:
+            d["market_condition"] = _normalize_market_condition(d["market_condition"])
+        if isinstance(d.get("reason"), str) and len(d["reason"]) > 1000:
+            d["reason"] = d["reason"][:1000]
+        if d.get("decision") in ("WAIT", "NO_TRADE"):
+            _nullify_nonpositive_prices(d, ("entry_price", "stop_loss", "take_profit", "risk_reward"))
+            d["entry_type"] = "NONE"
+        return d
 
     @model_validator(mode="after")
     def validate_full_ai_consistency(self) -> FullAIDecisionResponse:
@@ -366,7 +444,7 @@ class PendingReanalysisResponse(BaseModel):
 class FullAIModeConfigUpdate(BaseModel):
     account_id: str | None = None
     ai_enabled: bool = True
-    ai_operating_mode: str | None = Field(default=None, pattern="^(STANDARD|FULL_AI|HYBRID)$")
+    ai_operating_mode: str | None = Field(default=None, pattern="^(STANDARD|FULL_AI|HYBRID|DUAL_AI)$")
     full_ai_mode_enabled: bool = False
     market_execution_enabled: bool = False
     confirm_live_market_execution: bool = False
@@ -375,3 +453,224 @@ class FullAIModeConfigUpdate(BaseModel):
     pending_reanalysis_cooldown_sec: int = Field(default=120, ge=30, le=3600)
     max_market_slippage_points: float = Field(default=25.0, gt=0.0, le=1000.0)
     min_confidence: float = Field(default=65.0, ge=0.0, le=100.0)
+
+
+# ---------------------------------------------------------------------------
+# DBS TRADE v2.1.0 — Dual-AI Institutional Trading Intelligence Schemas
+# ---------------------------------------------------------------------------
+class DualAIExecutionModeEnum(StrEnum):
+    ANALYSIS_ONLY = "ANALYSIS_ONLY"
+    MANUAL_APPROVAL = "MANUAL_APPROVAL"
+    AUTOMATIC = "AUTOMATIC"
+
+
+class DualAI1DirectionEnum(StrEnum):
+    BUY = "BUY"
+    SELL = "SELL"
+    NO_TRADE = "NO_TRADE"
+
+
+class DualAI2BlindBiasEnum(StrEnum):
+    BULLISH = "BULLISH"
+    BEARISH = "BEARISH"
+    NEUTRAL = "NEUTRAL"
+    DANGEROUS = "DANGEROUS"
+
+
+class DualAI2VerdictEnum(StrEnum):
+    APPROVE = "APPROVE"
+    REJECT = "REJECT"
+    WAIT = "WAIT"
+    CONFLICT = "CONFLICT"
+
+
+class DualAI1Proposal(BaseModel):
+    """Strict validated output schema for AI 1 (Primary Market Analyst)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    symbol: str = Field(min_length=3, max_length=32)
+    timeframe: str = Field(default="M5", pattern="^(M1|M5|M15|M30|H1|H4|D1)$")
+    direction: DualAI1DirectionEnum
+    order_type: str = Field(default="NONE", pattern="^(BUY_NOW|SELL_NOW|BUY_LIMIT|SELL_LIMIT|NONE)$")
+    entry_price: float | None = Field(default=None, gt=0)
+    entry_zone_low: float | None = Field(default=None, gt=0)
+    entry_zone_high: float | None = Field(default=None, gt=0)
+    stop_loss: float | None = Field(default=None, gt=0)
+    take_profit_1: float | None = Field(default=None, gt=0)
+    take_profit_2: float | None = Field(default=None, gt=0)
+    take_profit_3: float | None = Field(default=None, gt=0)
+    risk_reward: float | None = Field(default=None, ge=0.0, le=50.0)
+    confidence: float = Field(ge=0.0, le=100.0)
+    market_bias: MarketBiasEnum = MarketBiasEnum.NEUTRAL
+    market_condition: MarketConditionEnum = MarketConditionEnum.UNCLEAR
+    analysis: FullAIAnalysisBreakdown = Field(default_factory=FullAIAnalysisBreakdown)
+    technical_reason: str = Field(default="", max_length=1200)
+    invalidation: str = Field(default="", max_length=500)
+    signal_ttl_seconds: int = Field(default=300, ge=30, le=3600)
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_ai1_llm_quirks(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        d = dict(data)
+        if isinstance(d.get("direction"), str):
+            d["direction"] = d["direction"].strip().upper().replace(" ", "_")
+        if isinstance(d.get("order_type"), str):
+            d["order_type"] = d["order_type"].strip().upper().replace(" ", "_")
+        if isinstance(d.get("timeframe"), str):
+            d["timeframe"] = d["timeframe"].strip().upper()
+        if "market_bias" in d:
+            d["market_bias"] = _normalize_market_bias(d["market_bias"])
+        if "market_condition" in d:
+            d["market_condition"] = _normalize_market_condition(d["market_condition"])
+        if isinstance(d.get("technical_reason"), str):
+            d["technical_reason"] = d["technical_reason"][:1200]
+        if isinstance(d.get("invalidation"), str):
+            d["invalidation"] = d["invalidation"][:500]
+        # Optional non-critical price fields that LLMs emit as 0/"" when unused
+        _nullify_nonpositive_prices(d, ("entry_zone_low", "entry_zone_high", "take_profit_2", "take_profit_3"))
+        if d.get("direction") == "NO_TRADE":
+            _nullify_nonpositive_prices(d, ("entry_price", "stop_loss", "take_profit_1", "risk_reward"))
+            d["order_type"] = "NONE"
+        return d
+
+    @model_validator(mode="after")
+    def validate_ai1_geometry(self) -> DualAI1Proposal:
+        if self.direction == DualAI1DirectionEnum.NO_TRADE:
+            self.order_type = "NONE"
+            return self
+
+        if self.direction == DualAI1DirectionEnum.BUY and self.order_type not in ("BUY_NOW", "BUY_LIMIT"):
+            raise ValueError(f"BUY direction requires order_type BUY_NOW or BUY_LIMIT, got {self.order_type}")
+        if self.direction == DualAI1DirectionEnum.SELL and self.order_type not in ("SELL_NOW", "SELL_LIMIT"):
+            raise ValueError(f"SELL direction requires order_type SELL_NOW or SELL_LIMIT, got {self.order_type}")
+
+        if self.entry_price is None or self.stop_loss is None or self.take_profit_1 is None:
+            raise ValueError(f"{self.direction.value} requires positive entry_price, stop_loss, take_profit_1")
+
+        if self.direction == DualAI1DirectionEnum.BUY:
+            if not (self.stop_loss < self.entry_price < self.take_profit_1):
+                raise ValueError("BUY requires stop_loss < entry_price < take_profit_1")
+            if self.take_profit_2 is not None and self.take_profit_2 <= self.take_profit_1:
+                self.take_profit_2 = None
+            if self.take_profit_3 is not None and (
+                self.take_profit_2 is None or self.take_profit_3 <= self.take_profit_2
+            ):
+                self.take_profit_3 = None
+        else:
+            if not (self.take_profit_1 < self.entry_price < self.stop_loss):
+                raise ValueError("SELL requires take_profit_1 < entry_price < stop_loss")
+            if self.take_profit_2 is not None and self.take_profit_2 >= self.take_profit_1:
+                self.take_profit_2 = None
+            if self.take_profit_3 is not None and (
+                self.take_profit_2 is None or self.take_profit_3 >= self.take_profit_2
+            ):
+                self.take_profit_3 = None
+
+        computed_rr = abs(self.take_profit_1 - self.entry_price) / abs(self.entry_price - self.stop_loss)
+        if self.risk_reward is None or self.risk_reward == 0:
+            self.risk_reward = round(computed_rr, 3)
+        elif abs(self.risk_reward - computed_rr) > max(0.35, computed_rr * 0.25):
+            raise ValueError("AI 1 reported risk_reward is inconsistent with entry/SL/TP1 prices")
+        return self
+
+
+class DualAI2BlindRead(BaseModel):
+    """Strict validated output schema for AI 2 Stage 1 (Independent Blind Market Analysis)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    symbol: str = Field(min_length=3, max_length=32)
+    timeframe: str = Field(default="M5", pattern="^(M1|M5|M15|M30|H1|H4|D1)$")
+    independent_bias: DualAI2BlindBiasEnum
+    tradable: bool
+    confidence: float = Field(ge=0.0, le=100.0)
+    structure_summary: str = Field(default="", max_length=800)
+    key_levels: list[str] = Field(default_factory=list, max_length=10)
+    trap_or_reversal_risk: str = Field(default="", max_length=600)
+    recommended_stance: str = Field(
+        default="WAIT", pattern="^(LOOK_FOR_BUY|LOOK_FOR_SELL|WAIT|AVOID_MARKET)$"
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_ai2_blind_quirks(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        d = dict(data)
+        if isinstance(d.get("independent_bias"), str):
+            b = d["independent_bias"].strip().upper()
+            d["independent_bias"] = {"BULL": "BULLISH", "BEAR": "BEARISH", "SIDEWAYS": "NEUTRAL"}.get(b, b)
+        if isinstance(d.get("timeframe"), str):
+            d["timeframe"] = d["timeframe"].strip().upper()
+        if isinstance(d.get("recommended_stance"), str):
+            d["recommended_stance"] = d["recommended_stance"].strip().upper().replace(" ", "_")
+        if isinstance(d.get("structure_summary"), str):
+            d["structure_summary"] = d["structure_summary"][:800]
+        if isinstance(d.get("trap_or_reversal_risk"), str):
+            d["trap_or_reversal_risk"] = d["trap_or_reversal_risk"][:600]
+        if isinstance(d.get("key_levels"), list):
+            d["key_levels"] = [str(x)[:120] for x in d["key_levels"][:10]]
+        return d
+
+
+class DualAI2CritiqueVerdict(BaseModel):
+    """Strict validated output schema for AI 2 Stage 2 (Adversarial Validation & Critique of AI 1)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    verdict: DualAI2VerdictEnum
+    direction_agreed: bool
+    confidence: float = Field(ge=0.0, le=100.0)
+    entry_sl_tp_valid: bool = False
+    critique: str = Field(default="", max_length=1200)
+    differences: list[str] = Field(default_factory=list, max_length=12)
+    risk_flags: list[str] = Field(default_factory=list, max_length=12)
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_ai2_critique_quirks(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        d = dict(data)
+        if isinstance(d.get("verdict"), str):
+            d["verdict"] = d["verdict"].strip().upper()
+        if isinstance(d.get("critique"), str):
+            d["critique"] = d["critique"][:1200]
+        if isinstance(d.get("differences"), list):
+            d["differences"] = [str(x)[:200] for x in d["differences"][:12]]
+        if isinstance(d.get("risk_flags"), list):
+            d["risk_flags"] = [str(x)[:200] for x in d["risk_flags"][:12]]
+        return d
+
+    @model_validator(mode="after")
+    def validate_verdict_consistency(self) -> DualAI2CritiqueVerdict:
+        if self.verdict == DualAI2VerdictEnum.APPROVE:
+            if not self.direction_agreed:
+                raise ValueError("AI 2 APPROVE verdict requires direction_agreed=true")
+            if not self.entry_sl_tp_valid:
+                raise ValueError("AI 2 APPROVE verdict requires entry_sl_tp_valid=true")
+        return self
+
+
+class DualAIConfigUpdate(BaseModel):
+    account_id: str | None = None
+    ai_enabled: bool = True
+    activate_dual_ai_mode: bool = True
+    execution_mode: str = Field(default="ANALYSIS_ONLY", pattern="^(ANALYSIS_ONLY|MANUAL_APPROVAL|AUTOMATIC)$")
+    market_execution_enabled: bool = False
+    confirm_live_market_execution: bool = False
+    confirmation_phrase: str = ""
+    scanner_prefilter: bool = False
+    auto_reanalysis: bool = True
+    timeout_sec: int = Field(default=45, ge=10, le=120)
+    max_retries: int = Field(default=1, ge=0, le=3)
+    signal_ttl_sec: int = Field(default=300, ge=60, le=1800)
+    min_confidence: float = Field(default=65.0, ge=0.0, le=100.0)
+    max_price_drift_points: float = Field(default=150.0, ge=10.0, le=2000.0)
+    ai1_credential_id: str | None = None
+    ai1_model_id: str | None = Field(default=None, max_length=128)
+    ai2_credential_id: str | None = None
+    ai2_model_id: str | None = Field(default=None, max_length=128)

@@ -123,7 +123,7 @@ class BrokerAccount(Base, TimestampMixin):
     emergency_stop_active: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     # v2.0.2–v2.0.4 AI operating mode, opt-in market execution, Auto Break-Even & Trailing Stop controls
     ai_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
-    ai_operating_mode: Mapped[str] = mapped_column(String(16), default="STANDARD", nullable=False)  # STANDARD | FULL_AI | HYBRID
+    ai_operating_mode: Mapped[str] = mapped_column(String(16), default="STANDARD", nullable=False)  # STANDARD | FULL_AI | HYBRID | DUAL_AI
     full_ai_mode_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     market_execution_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     live_market_execution_confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -138,6 +138,23 @@ class BrokerAccount(Base, TimestampMixin):
     trailing_stop_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     trailing_distance_points: Mapped[float] = mapped_column(Float, default=250.0, nullable=False)
     trailing_step_points: Mapped[float] = mapped_column(Float, default=50.0, nullable=False)
+    # v2.1.0 Dual-AI Institutional Trading Intelligence controls (safe default: ANALYSIS_ONLY)
+    dual_ai_execution_mode: Mapped[str] = mapped_column(String(24), default="ANALYSIS_ONLY", nullable=False)
+    dual_ai_scanner_prefilter: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    dual_ai_auto_reanalysis: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    dual_ai_timeout_sec: Mapped[int] = mapped_column(Integer, default=45, nullable=False)
+    dual_ai_max_retries: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    dual_ai_signal_ttl_sec: Mapped[int] = mapped_column(Integer, default=300, nullable=False)
+    dual_ai_min_confidence: Mapped[float] = mapped_column(Float, default=65.0, nullable=False)
+    dual_ai_max_price_drift_points: Mapped[float] = mapped_column(Float, default=150.0, nullable=False)
+    dual_ai_ai1_credential_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    dual_ai_ai1_provider_slug: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    dual_ai_ai1_model_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    dual_ai_ai2_credential_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    dual_ai_ai2_provider_slug: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    dual_ai_ai2_model_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    # v2.1.0 Non-destructive Analytics & Trade History Reset Baseline (survives MT5 EA auto-sync!)
+    analytics_reset_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     symbol_specs_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
 
     user: Mapped[User] = relationship(back_populates="broker_accounts")
@@ -876,3 +893,97 @@ class EAProcessedEvent(Base):
             "broker_account_id", "event_idempotency_key", name="uq_ea_processed_events_account_key"
         ),
     )
+
+
+class DualAIConsensusRun(Base):
+    """Complete auditable record of a Dual-AI (AI 1 Analyst + AI 2 Blind/Critique Validator) Consensus run (v2.1.0)."""
+
+    __tablename__ = "dual_ai_consensus_runs"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    correlation_id: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
+    broker_account_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("broker_accounts.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    trade_cycle_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("trade_cycles.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    trade_command_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    symbol: Mapped[str] = mapped_column(String(32), nullable=False)
+    timeframe: Mapped[str] = mapped_column(String(16), default="M5", nullable=False)
+    trigger_reason: Mapped[str] = mapped_column(String(64), default="MANUAL_USER_ANALYSIS", nullable=False)
+    execution_mode: Mapped[str] = mapped_column(String(24), default="ANALYSIS_ONLY", nullable=False)
+    snapshot_hash: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    snapshot_bid: Mapped[float | None] = mapped_column(Float, nullable=True)
+    snapshot_ask: Mapped[float | None] = mapped_column(Float, nullable=True)
+    snapshot_spread_points: Mapped[float | None] = mapped_column(Float, nullable=True)
+    snapshot_timestamp_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    # AI 1 — Primary Market Analyst
+    ai1_provider_slug: Mapped[str] = mapped_column(String(32), default="none", nullable=False)
+    ai1_model_id: Mapped[str] = mapped_column(String(128), default="none", nullable=False)
+    ai1_status: Mapped[str] = mapped_column(String(24), default="PENDING", nullable=False)
+    ai1_direction: Mapped[str] = mapped_column(String(16), default="NO_TRADE", nullable=False)
+    ai1_order_type: Mapped[str] = mapped_column(String(16), default="NONE", nullable=False)
+    ai1_entry_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    ai1_entry_zone_low: Mapped[float | None] = mapped_column(Float, nullable=True)
+    ai1_entry_zone_high: Mapped[float | None] = mapped_column(Float, nullable=True)
+    ai1_stop_loss: Mapped[float | None] = mapped_column(Float, nullable=True)
+    ai1_take_profit_1: Mapped[float | None] = mapped_column(Float, nullable=True)
+    ai1_take_profit_2: Mapped[float | None] = mapped_column(Float, nullable=True)
+    ai1_take_profit_3: Mapped[float | None] = mapped_column(Float, nullable=True)
+    ai1_risk_reward: Mapped[float | None] = mapped_column(Float, nullable=True)
+    ai1_confidence: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    ai1_reason: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    ai1_invalidation: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    ai1_analysis_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    ai1_latency_ms: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    ai1_prompt_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    ai1_completion_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    ai1_total_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    ai1_estimated_cost_usd: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    ai1_error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+    # AI 2 — Independent Market Validator (Blind Stage 1 + Critique Stage 2)
+    ai2_provider_slug: Mapped[str] = mapped_column(String(32), default="none", nullable=False)
+    ai2_model_id: Mapped[str] = mapped_column(String(128), default="none", nullable=False)
+    ai2_status: Mapped[str] = mapped_column(String(24), default="PENDING", nullable=False)
+    ai2_blind_bias: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    ai2_blind_tradable: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    ai2_blind_confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
+    ai2_blind_summary: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    ai2_blind_trap_risk: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    ai2_verdict: Mapped[str] = mapped_column(String(16), default="WAIT", nullable=False)
+    ai2_direction_agreed: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    ai2_confidence: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    ai2_critique: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    ai2_differences_json: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
+    ai2_stage2_called: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    ai2_analysis_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    ai2_latency_ms: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    ai2_prompt_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    ai2_completion_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    ai2_total_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    ai2_estimated_cost_usd: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    ai2_error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+    # Consensus & Execution Lifecycle
+    consensus_status: Mapped[str] = mapped_column(String(32), default="HOLD_ERROR", index=True, nullable=False)
+    consensus_direction: Mapped[str] = mapped_column(String(16), default="NONE", nullable=False)
+    consensus_reason: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    signal_valid_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    approval_status: Mapped[str] = mapped_column(String(24), default="NOT_REQUIRED", nullable=False)
+    approved_by_user_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    execution_status: Mapped[str] = mapped_column(String(32), default="ANALYSIS_ONLY", nullable=False)
+    execution_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    risk_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    risk_rejections_json: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
+    reanalysis_of_run_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    total_latency_ms: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    total_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    total_estimated_cost_usd: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True, nullable=False)

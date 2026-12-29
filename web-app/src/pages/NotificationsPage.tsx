@@ -1,9 +1,10 @@
 import React, { useState } from 'react';
-import { Bell, Check } from 'lucide-react';
+import { Bell, Check, Trash2 } from 'lucide-react';
 import { dbsApi } from '../api/client';
 import type { NotificationItem } from '../types/api';
 import {
   Button,
+  ConfirmModal,
   EmptyState,
   HeroBanner,
   SegmentedTabs,
@@ -17,6 +18,7 @@ export const NotificationsPage: React.FC<{
 }> = ({ notifications, onGlobalRefresh, onNotify }) => {
   const [filter, setFilter] = useState<'ALL' | 'UNREAD' | 'CRITICAL'>('ALL');
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [confirmClearAll, setConfirmClearAll] = useState(false);
 
   const unreadCount = notifications.filter((n) => !n.is_read).length;
   const criticalCount = notifications.filter(
@@ -56,6 +58,35 @@ export const NotificationsPage: React.FC<{
     }
   };
 
+  const handleDeleteOne = async (id: string) => {
+    if (busyId) return;
+    setBusyId(id);
+    try {
+      await dbsApi.deleteNotification(id);
+      onNotify?.('Notifikasi berhasil dihapus.');
+      onGlobalRefresh();
+    } catch (err) {
+      onNotify?.((err as Error).message || 'Gagal menghapus notifikasi.', true);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleClearAll = async () => {
+    if (busyId) return;
+    setBusyId('__clear__');
+    try {
+      const res = await dbsApi.clearAllNotifications();
+      setConfirmClearAll(false);
+      onNotify?.(`${res.deleted} notifikasi berhasil dihapus.`);
+      onGlobalRefresh();
+    } catch (err) {
+      onNotify?.((err as Error).message || 'Gagal menghapus semua notifikasi.', true);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   return (
     <div className="space-y-4">
       <HeroBanner
@@ -69,10 +100,22 @@ export const NotificationsPage: React.FC<{
                 variant="success"
                 size="sm"
                 loading={busyId === '__all__'}
+                disabled={Boolean(busyId)}
                 icon={<Check className="h-3.5 w-3.5" />}
                 onClick={() => void handleMarkAll()}
               >
                 Tandai Semua Dibaca ({unreadCount})
+              </Button>
+            )}
+            {notifications.length > 0 && (
+              <Button
+                variant="danger"
+                size="sm"
+                disabled={Boolean(busyId)}
+                icon={<Trash2 className="h-3.5 w-3.5" />}
+                onClick={() => setConfirmClearAll(true)}
+              >
+                Hapus Semua
               </Button>
             )}
             <SegmentedTabs
@@ -117,22 +160,50 @@ export const NotificationsPage: React.FC<{
                 </div>
                 <p className="text-xs text-[#92A4BC] leading-relaxed">{n.message}</p>
               </div>
-              {!n.is_read && (
-                <Button
-                  variant="secondary"
-                  size="xs"
-                  loading={busyId === n.id}
+              <div className="flex items-center gap-1.5">
+                {!n.is_read && (
+                  <Button
+                    variant="secondary"
+                    size="xs"
+                    loading={busyId === n.id}
+                    disabled={Boolean(busyId)}
+                    icon={<Check className="h-3.5 w-3.5 text-[#1ED3D4]" />}
+                    onClick={() => void handleMarkOne(n.id)}
+                  >
+                    Tandai Dibaca
+                  </Button>
+                )}
+                <button
+                  type="button"
                   disabled={Boolean(busyId)}
-                  icon={<Check className="h-3.5 w-3.5 text-[#1ED3D4]" />}
-                  onClick={() => void handleMarkOne(n.id)}
+                  onClick={() => void handleDeleteOne(n.id)}
+                  aria-label={`Hapus notifikasi ${n.title}`}
+                  className="rounded-lg p-1.5 text-[#92A4BC] hover:bg-[#F0525A]/15 hover:text-[#F0525A] transition cursor-pointer disabled:opacity-40"
                 >
-                  Tandai Dibaca
-                </Button>
-              )}
+                  <Trash2 className="h-4 w-4" />
+                </button>
+              </div>
             </div>
           ))
         )}
       </div>
+
+      <ConfirmModal
+        open={confirmClearAll}
+        onClose={() => setConfirmClearAll(false)}
+        title="Hapus Semua Notifikasi?"
+        icon={<Trash2 className="h-5 w-5" />}
+        tone="danger"
+        confirmLabel="Hapus Semua"
+        loading={busyId === '__clear__'}
+        onConfirm={handleClearAll}
+      >
+        <p>
+          Seluruh <strong className="text-[#EEF3F9]">{notifications.length} notifikasi</strong> pada akun ini akan
+          dihapus permanen dari daftar.
+        </p>
+        <p>Audit log keamanan sistem dan status posisi/order MT5 tidak terpengaruh.</p>
+      </ConfirmModal>
     </div>
   );
 };

@@ -4,6 +4,7 @@ import {
   BrainCircuit,
   CheckCircle2,
   Clock,
+  GitCompareArrows,
   KeyRound,
   Play,
   RefreshCw,
@@ -21,10 +22,15 @@ import type {
   AIOperatingMode,
   AIProviderItem,
   AIUsageStats,
+  DualAIExecutionMode,
+  DualAIModeStatus,
+  DualAIRunRecord,
   FullAIAnalysisRecord,
   FullAIModeStatus,
   PendingEvaluationRecord,
 } from '../types/api';
+import { DualAiComparisonTab } from '../components/ai/DualAiComparisonTab';
+import { DualAiControlPanel, type DualAiFormState } from '../components/ai/DualAiControlPanel';
 import {
   Button,
   ConfirmModal,
@@ -46,7 +52,7 @@ interface AiCenterPageProps {
   onNotify: (msg: string, isError?: boolean) => void;
 }
 
-type AiTab = 'control' | 'providers' | 'history';
+type AiTab = 'control' | 'providers' | 'history' | 'dual-comparison';
 
 const AI_MODES: Array<{
   id: AIOperatingMode;
@@ -62,13 +68,19 @@ const AI_MODES: Array<{
   {
     id: 'FULL_AI',
     title: 'Full AI Mode',
-    desc: 'AI menganalisa MTF penuh (M1–D1) dan langsung mengeksekusi BUY/SELL NOW saat Market Exec ON.',
+    desc: 'AI menganalisa MTF penuh (M1–H4) dan langsung mengeksekusi BUY/SELL NOW saat Market Exec ON.',
   },
   {
     id: 'HYBRID',
     title: 'Hybrid AI',
     tag: 'Recommended',
     desc: 'Opsi A: Scanner menyaring market datar (0 token), lalu Full AI menganalisa & mengeksekusi saat struktur valid.',
+  },
+  {
+    id: 'DUAL_AI',
+    title: 'Dual-AI Consensus',
+    tag: '2-Brain PRO',
+    desc: 'AI 1 mencari peluang & AI 2 memvalidasi secara blind independen. Order hanya diteruskan jika keduanya sepakat.',
   },
 ];
 
@@ -90,12 +102,32 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
   const [dailyLimit, setDailyLimit] = useState('100');
   const [busy, setBusy] = useState(false);
   const [deleteCredTarget, setDeleteCredTarget] = useState<AICredentialItem | null>(null);
+  const [clearHistoryTarget, setClearHistoryTarget] = useState<'full_ai' | 'dual_ai' | null>(null);
 
-  // v2.0.4/v2.0.5 Master Switch, 3-Mode Selector & Full AI config
+  // v2.0.4/v2.1.0 Master Switch, 4-Mode Selector, Full AI & Dual-AI Consensus state
   const [initialLoaded, setInitialLoaded] = useState(false);
   const [fullAiStatus, setFullAiStatus] = useState<FullAIModeStatus | null>(null);
   const [fullAiHistory, setFullAiHistory] = useState<FullAIAnalysisRecord[]>([]);
   const [pendingEvals, setPendingEvals] = useState<PendingEvaluationRecord[]>([]);
+  const [dualStatus, setDualStatus] = useState<DualAIModeStatus | null>(null);
+  const [dualHistory, setDualHistory] = useState<DualAIRunRecord[]>([]);
+  const [dualForm, setDualForm] = useState<DualAiFormState>({
+    executionMode: 'ANALYSIS_ONLY',
+    marketExecEnabled: false,
+    liveMktConfirm: false,
+    liveMktPhrase: '',
+    scannerPrefilter: false,
+    autoReanalysis: true,
+    timeoutSec: '45',
+    maxRetries: '1',
+    signalTtlSec: '300',
+    minConfidence: '65',
+    maxPriceDriftPoints: '150',
+    ai1CredentialId: '',
+    ai1ModelId: '',
+    ai2CredentialId: '',
+    ai2ModelId: '',
+  });
   const [aiEnabled, setAiEnabled] = useState(true);
   const [aiMode, setAiMode] = useState<AIOperatingMode>('STANDARD');
   const [marketExecEnabled, setMarketExecEnabled] = useState(false);
@@ -109,7 +141,7 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
 
   const loadAll = async () => {
     try {
-      const [p, c, m, cfg, u, cs, fai, hist, pevals] = await Promise.all([
+      const [p, c, m, cfg, u, cs, fai, hist, pevals, dualSt, dualHist] = await Promise.all([
         dbsApi.aiProviders(),
         dbsApi.aiCredentials(),
         dbsApi.aiModels(),
@@ -119,6 +151,8 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
         dbsApi.fullAiStatus().catch(() => null),
         dbsApi.fullAiHistory(20).catch(() => [] as FullAIAnalysisRecord[]),
         dbsApi.pendingEvaluations(20).catch(() => [] as PendingEvaluationRecord[]),
+        dbsApi.dualAiStatus().catch(() => null),
+        dbsApi.dualAiHistory(25).catch(() => [] as DualAIRunRecord[]),
       ]);
       setProviders(p);
       setCreds(c);
@@ -129,9 +163,12 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
       setFullAiStatus(fai);
       setFullAiHistory(hist);
       setPendingEvals(pevals);
+      setDualStatus(dualSt);
+      setDualHistory(dualHist);
       if (fai) {
         const resolvedMode: AIOperatingMode =
-          fai.config.ai_operating_mode || (fai.config.full_ai_mode_enabled ? 'FULL_AI' : 'STANDARD');
+          (fai.config.ai_operating_mode as AIOperatingMode | undefined) ||
+          (fai.config.full_ai_mode_enabled ? 'FULL_AI' : 'STANDARD');
         setAiEnabled(fai.config.ai_enabled ?? true);
         setAiMode(resolvedMode);
         setMarketExecEnabled(fai.config.market_execution_enabled);
@@ -139,6 +176,29 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
         setCooldownSec(String(fai.config.pending_reanalysis_cooldown_sec));
         setMaxSlippage(String(fai.config.max_market_slippage_points));
         setMinConfidence(String(fai.config.min_confidence ?? 65));
+      }
+      if (dualSt) {
+        const execMode = (
+          ['ANALYSIS_ONLY', 'MANUAL_APPROVAL', 'AUTOMATIC'].includes(dualSt.config.execution_mode)
+            ? dualSt.config.execution_mode
+            : 'ANALYSIS_ONLY'
+        ) as DualAIExecutionMode;
+        setDualForm((prev) => ({
+          ...prev,
+          executionMode: execMode,
+          marketExecEnabled: dualSt.config.market_execution_enabled,
+          scannerPrefilter: dualSt.config.scanner_prefilter,
+          autoReanalysis: dualSt.config.auto_reanalysis,
+          timeoutSec: String(dualSt.config.timeout_sec),
+          maxRetries: String(dualSt.config.max_retries),
+          signalTtlSec: String(dualSt.config.signal_ttl_sec),
+          minConfidence: String(dualSt.config.min_confidence),
+          maxPriceDriftPoints: String(dualSt.config.max_price_drift_points),
+          ai1CredentialId: dualSt.config.ai1.using_default_fallback ? '' : dualSt.config.ai1.credential_id || '',
+          ai1ModelId: dualSt.config.ai1.model_id || '',
+          ai2CredentialId: dualSt.config.ai2.using_default_fallback ? '' : dualSt.config.ai2.credential_id || '',
+          ai2ModelId: dualSt.config.ai2.model_id || '',
+        }));
       }
       if (cfg.provider_slug) setSelectedProvider(cfg.provider_slug);
       if (cfg.model_id) setManualModel(cfg.model_id);
@@ -165,6 +225,7 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
       const nextEnabled = overrides?.ai_enabled ?? aiEnabled;
       const nextMode = overrides?.ai_operating_mode ?? aiMode;
       const nextFullOn = nextMode === 'FULL_AI' || nextMode === 'HYBRID';
+      const effectiveMktExec = nextMode === 'DUAL_AI' ? dualForm.marketExecEnabled : marketExecEnabled;
       const parsedMinConf = Number(minConfidence);
       const safeMinConf = Number.isFinite(parsedMinConf)
         ? Math.max(0, Math.min(100, parsedMinConf))
@@ -173,7 +234,7 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
         ai_enabled: nextEnabled,
         ai_operating_mode: nextMode,
         full_ai_mode_enabled: nextFullOn,
-        market_execution_enabled: marketExecEnabled,
+        market_execution_enabled: effectiveMktExec,
         confirm_live_market_execution: liveMktConfirm,
         confirmation_phrase: liveMktPhrase,
         max_pending_modifications: Math.max(0, Math.min(10, Number(maxMods) || 0)),
@@ -186,11 +247,13 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
       setLiveMktPhrase('');
       const modeDesc = !nextEnabled
         ? 'AI Center DINONAKTIFKAN (PAUSED — 0 token, API key tetap tersimpan).'
-        : nextMode === 'HYBRID'
-          ? `Mode Hybrid AI (Opsi A) aktif — Min Conf ${safeMinConf}%, Market Exec ${marketExecEnabled ? 'ON' : 'OFF'}.`
-          : nextMode === 'FULL_AI'
-            ? `Full AI Mode aktif — Min Conf ${safeMinConf}%, Market Exec ${marketExecEnabled ? 'ON' : 'OFF'}.`
-            : 'Mode Standard AI (Scanner + AI Konfirmasi) aktif.';
+        : nextMode === 'DUAL_AI'
+          ? 'Dual-AI Consensus aktif.'
+          : nextMode === 'HYBRID'
+            ? `Mode Hybrid AI (Opsi A) aktif — Min Conf ${safeMinConf}%, Market Exec ${marketExecEnabled ? 'ON' : 'OFF'}.`
+            : nextMode === 'FULL_AI'
+              ? `Full AI Mode aktif — Min Conf ${safeMinConf}%, Market Exec ${marketExecEnabled ? 'ON' : 'OFF'}.`
+              : 'Mode Standard AI (Scanner + AI Konfirmasi) aktif.';
       onNotify(modeDesc);
       await loadAll();
       onGlobalRefresh();
@@ -201,7 +264,124 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
     }
   };
 
+  const handleSaveDualAiConfig = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const safeMinConf = Math.max(0, Math.min(100, Number(dualForm.minConfidence) || 65));
+      const safeTimeout = Math.max(10, Math.min(120, Number(dualForm.timeoutSec) || 45));
+      const safeRetries = Math.max(0, Math.min(3, Number(dualForm.maxRetries) || 0));
+      const safeTtl = Math.max(60, Math.min(1800, Number(dualForm.signalTtlSec) || 300));
+      const safeDrift = Math.max(10, Math.min(2000, Number(dualForm.maxPriceDriftPoints) || 150));
+
+      await dbsApi.updateDualAiConfig({
+        ai_enabled: aiEnabled,
+        activate_dual_ai_mode: true,
+        execution_mode: dualForm.executionMode,
+        market_execution_enabled: dualForm.marketExecEnabled,
+        confirm_live_market_execution: dualForm.liveMktConfirm,
+        confirmation_phrase: dualForm.liveMktPhrase,
+        scanner_prefilter: dualForm.scannerPrefilter,
+        auto_reanalysis: dualForm.autoReanalysis,
+        timeout_sec: safeTimeout,
+        max_retries: safeRetries,
+        signal_ttl_sec: safeTtl,
+        min_confidence: safeMinConf,
+        max_price_drift_points: safeDrift,
+        ai1_credential_id: dualForm.ai1CredentialId || null,
+        ai1_model_id: dualForm.ai1ModelId.trim() || null,
+        ai2_credential_id: dualForm.ai2CredentialId || null,
+        ai2_model_id: dualForm.ai2ModelId.trim() || null,
+      });
+      setAiMode('DUAL_AI');
+      setDualForm((prev) => ({ ...prev, liveMktPhrase: '' }));
+      onNotify(
+        `Dual-AI Consensus aktif — Mode Eksekusi: ${dualForm.executionMode}, Min Conf ${safeMinConf}%.`
+      );
+      await loadAll();
+      onGlobalRefresh();
+    } catch (err) {
+      onNotify((err as Error).message, true);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRunDualAiNow = async () => {
+    if (analyzing || busy) return;
+    setAnalyzing(true);
+    try {
+      const res = await dbsApi.runDualAiAnalyze();
+      const verdict = res.run?.consensus.status || res.status;
+      onNotify(`[DUAL-AI] ${verdict} — ${res.reason}`);
+      await loadAll();
+      onGlobalRefresh();
+    } catch (err) {
+      onNotify((err as Error).message, true);
+    } finally {
+      setAnalyzing(false);
+    }
+  };
+
+  const handleApproveDualAiRun = async (runId: string) => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const res = await dbsApi.approveDualAiRun(runId);
+      const isErr = res.status !== 'QUEUED_MT5';
+      onNotify(`[DUAL-AI APPROVE] ${res.status} — ${res.reason}`, isErr);
+      await loadAll();
+      onGlobalRefresh();
+    } catch (err) {
+      onNotify((err as Error).message, true);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRejectDualAiRun = async (runId: string) => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const res = await dbsApi.rejectDualAiRun(runId);
+      onNotify(`[DUAL-AI] ${res.reason}`);
+      await loadAll();
+      onGlobalRefresh();
+    } catch (err) {
+      onNotify((err as Error).message, true);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleConfirmClearAiHistory = async () => {
+    if (!clearHistoryTarget || busy) return;
+    setBusy(true);
+    try {
+      if (clearHistoryTarget === 'full_ai') {
+        const res = await dbsApi.clearFullAiHistory('all');
+        onNotify(
+          `Riwayat AI dibersihkan (${res.deleted_analyses} analisis + ${res.deleted_pending_evaluations} evaluasi pending).`
+        );
+      } else {
+        const res = await dbsApi.clearDualAiHistory();
+        onNotify(`Riwayat Dual-AI dibersihkan (${res.deleted_runs} rekaman konsensus).`);
+      }
+      setClearHistoryTarget(null);
+      await loadAll();
+      onGlobalRefresh();
+    } catch (err) {
+      onNotify((err as Error).message, true);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleRunFullAiNow = async () => {
+    if (aiMode === 'DUAL_AI') {
+      await handleRunDualAiNow();
+      return;
+    }
     if (analyzing || busy) return;
     setAnalyzing(true);
     try {
@@ -339,16 +519,18 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
       <HeroBanner
         icon={<BrainCircuit className="h-5 w-5" />}
         title="AI Center — Master Control & BYOK"
-        subtitle="Kontrol penuh AI Aktif ON/OFF (0 token saat OFF), 3-Mode AI (Standard, Full AI, Hybrid Opsi A), dan manajemen provider BYOK."
+        subtitle="Kontrol penuh AI Aktif ON/OFF (0 token saat OFF), 4-Mode AI (Standard, Full AI, Hybrid, Dual-AI Consensus), dan manajemen provider BYOK."
         badge={
-          <StatusPill tone={!aiEnabled ? 'negative' : aiMode === 'HYBRID' ? 'teal' : 'gold'}>
+          <StatusPill tone={!aiEnabled ? 'negative' : aiMode === 'DUAL_AI' ? 'gold' : aiMode === 'HYBRID' ? 'teal' : 'gold'}>
             {!aiEnabled
               ? 'PAUSED'
-              : aiMode === 'HYBRID'
-                ? 'HYBRID AI'
-                : aiMode === 'FULL_AI'
-                  ? 'FULL AI'
-                  : 'STANDARD'}
+              : aiMode === 'DUAL_AI'
+                ? 'DUAL-AI PRO'
+                : aiMode === 'HYBRID'
+                  ? 'HYBRID AI'
+                  : aiMode === 'FULL_AI'
+                    ? 'FULL AI'
+                    : 'STANDARD'}
           </StatusPill>
         }
         actions={
@@ -402,13 +584,35 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
               icon: <Clock className="h-3.5 w-3.5" />,
               badge: fullAiHistory.length + pendingEvals.length,
             },
+            {
+              id: 'dual-comparison',
+              label: 'Dual-AI Comparison',
+              icon: <GitCompareArrows className="h-3.5 w-3.5" />,
+              badge: dualHistory.length,
+              statusDot: dualStatus?.pending_approval_run
+                ? 'warning'
+                : aiMode === 'DUAL_AI'
+                  ? 'gold'
+                  : undefined,
+            },
           ]}
         />
 
         <div className="flex items-center gap-2 flex-wrap text-[11px] font-mono-num">
-          <StatusPill tone="gold">
-            Model: {activeCfg?.provider_slug?.toUpperCase() || '—'} / {activeCfg?.model_id || 'Belum Dipilih'}
-          </StatusPill>
+          {aiMode === 'DUAL_AI' && dualStatus ? (
+            <>
+              <StatusPill tone="teal">
+                AI 1: {dualStatus.config.ai1.model_id || 'Belum Dipilih'}
+              </StatusPill>
+              <StatusPill tone="gold">
+                AI 2: {dualStatus.config.ai2.model_id || 'Belum Dipilih'}
+              </StatusPill>
+            </>
+          ) : (
+            <StatusPill tone="gold">
+              Model: {activeCfg?.provider_slug?.toUpperCase() || '—'} / {activeCfg?.model_id || 'Belum Dipilih'}
+            </StatusPill>
+          )}
         </div>
       </div>
 
@@ -472,8 +676,8 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
                 }
               />
 
-              {/* 3-Mode Selector Cards */}
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              {/* 4-Mode Selector Cards (Standard, Full AI, Hybrid, Dual-AI Consensus) */}
+              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3">
                 {AI_MODES.map((m) => {
                   const selected = aiMode === m.id;
                   return (
@@ -495,7 +699,9 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
                         >
                           {m.title}
                         </span>
-                        {m.tag && <StatusPill tone="teal">{m.tag}</StatusPill>}
+                        {m.tag && (
+                          <StatusPill tone={m.id === 'DUAL_AI' ? 'gold' : 'teal'}>{m.tag}</StatusPill>
+                        )}
                       </div>
                       <p className="text-[11px] text-[#92A4BC] leading-relaxed">{m.desc}</p>
                     </button>
@@ -503,6 +709,24 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
                 })}
               </div>
 
+              {aiMode === 'DUAL_AI' ? (
+                <DualAiControlPanel
+                  dualStatus={dualStatus}
+                  creds={creds}
+                  models={models}
+                  form={dualForm}
+                  onChange={(patch) => setDualForm((prev) => ({ ...prev, ...patch }))}
+                  onSave={() => void handleSaveDualAiConfig()}
+                  onRunNow={() => void handleRunDualAiNow()}
+                  onApproveRun={(runId) => void handleApproveDualAiRun(runId)}
+                  onRejectRun={(runId) => void handleRejectDualAiRun(runId)}
+                  onGoToProviders={() => setActiveTab('providers')}
+                  aiEnabled={aiEnabled}
+                  busy={busy}
+                  analyzing={analyzing}
+                />
+              ) : (
+                <>
               {/* Execution Settings Grid */}
               <div className="grid grid-cols-1 md:grid-cols-12 gap-4 rounded-xl border border-[rgba(148,176,212,0.14)] bg-[#070D18] p-4">
                 <div className="md:col-span-5 space-y-2.5">
@@ -709,6 +933,8 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
                   </>
                 )}
               </div>
+                </>
+              )}
             </SurfaceCard>
           )}
         </div>
@@ -1049,14 +1275,27 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
             <SectionHeader
               title={`Riwayat Keputusan FULL AI ANALYSIS (${fullAiHistory.length})`}
               right={
-                <Button
-                  variant="secondary"
-                  size="xs"
-                  icon={<RefreshCw className="h-3 w-3" />}
-                  onClick={() => void loadAll()}
-                >
-                  Refresh
-                </Button>
+                <div className="flex items-center gap-2">
+                  {(fullAiHistory.length > 0 || pendingEvals.length > 0) && (
+                    <Button
+                      variant="danger"
+                      size="xs"
+                      disabled={busy}
+                      icon={<Trash2 className="h-3 w-3" />}
+                      onClick={() => setClearHistoryTarget('full_ai')}
+                    >
+                      Bersihkan Riwayat AI
+                    </Button>
+                  )}
+                  <Button
+                    variant="secondary"
+                    size="xs"
+                    icon={<RefreshCw className="h-3 w-3" />}
+                    onClick={() => void loadAll()}
+                  >
+                    Refresh
+                  </Button>
+                </div>
               }
             />
 
@@ -1148,6 +1387,44 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
           </SurfaceCard>
         </div>
       )}
+
+      {/* TAB 4: DUAL-AI COMPARISON DASHBOARD & VERIFIED SCORECARD */}
+      {activeTab === 'dual-comparison' && (
+        <DualAiComparisonTab
+          scorecard={dualStatus?.scorecard ?? null}
+          runs={dualHistory}
+          busy={busy}
+          onRefresh={() => void loadAll()}
+          onClearHistory={() => setClearHistoryTarget('dual_ai')}
+          onApproveRun={(runId) => void handleApproveDualAiRun(runId)}
+          onRejectRun={(runId) => void handleRejectDualAiRun(runId)}
+        />
+      )}
+
+      {/* Confirmation Modal for Clearing AI Decision / Dual-AI History */}
+      <ConfirmModal
+        open={Boolean(clearHistoryTarget)}
+        onClose={() => setClearHistoryTarget(null)}
+        title={
+          clearHistoryTarget === 'dual_ai'
+            ? 'Bersihkan Log Dual-AI Comparison?'
+            : 'Bersihkan Riwayat Keputusan AI?'
+        }
+        icon={<Trash2 className="h-5 w-5" />}
+        tone="danger"
+        confirmLabel="Bersihkan Log"
+        loading={busy}
+        onConfirm={handleConfirmClearAiHistory}
+      >
+        <p>
+          {clearHistoryTarget === 'dual_ai'
+            ? `Seluruh ${dualHistory.length} rekaman perbandingan AI 1 vs AI 2 akan dihapus dari daftar riwayat Dual-AI.`
+            : `Seluruh ${fullAiHistory.length} riwayat keputusan Full AI dan ${pendingEvals.length} log evaluasi pending akan dihapus dari daftar.`}
+        </p>
+        <p>
+          API key BYOK, konfigurasi mode AI, posisi/order MT5 aktif, dan audit keamanan sistem tidak terpengaruh.
+        </p>
+      </ConfirmModal>
 
       {/* Confirmation Modal for Deleting BYOK Credential */}
       <ConfirmModal

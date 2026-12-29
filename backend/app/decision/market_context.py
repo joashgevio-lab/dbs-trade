@@ -27,7 +27,7 @@ from app.strategies.smc.indicators import (
 )
 from app.strategies.smc.structure import analyze_market_structure
 
-ANALYSIS_TIMEFRAMES = ("H1", "M30", "M15", "M5", "M1")
+ANALYSIS_TIMEFRAMES = ("H4", "H1", "M30", "M15", "M5", "M1")
 
 
 def _summarize_timeframe(tf_name: str, raw_candles: list[Candle]) -> dict[str, Any] | None:

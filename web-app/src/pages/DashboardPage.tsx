@@ -178,18 +178,24 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
   const perf = dashboard.performance_30d;
   const rg = dashboard.risk_guard;
   const fai = dashboard.full_ai_mode;
+  const dual = dashboard.dual_ai;
   const aiOff = dashboard.ai.enabled === false;
   const prot = dashboard.position_protection;
 
   const aiModeText = aiOff
     ? 'AI PAUSED (OFF)'
-    : dashboard.ai.operating_mode === 'HYBRID'
-      ? 'Full AI + Standard (Hybrid)'
-      : fai?.enabled
-        ? 'Full AI Mode'
-        : 'Standard Mode';
+    : dashboard.ai.operating_mode === 'DUAL_AI'
+      ? `Dual-AI Consensus (${dual?.execution_mode || 'ANALYSIS_ONLY'})`
+      : dashboard.ai.operating_mode === 'HYBRID'
+        ? 'Full AI + Standard (Hybrid)'
+        : fai?.enabled
+          ? 'Full AI Mode'
+          : 'Standard Mode';
 
-  const latestDecision = fai?.latest_decision || (aiOff ? 'PAUSED' : 'WAIT');
+  const latestDecision =
+    dashboard.ai.operating_mode === 'DUAL_AI' && dual?.latest_consensus_status
+      ? dual.latest_consensus_status
+      : fai?.latest_decision || (aiOff ? 'PAUSED' : 'WAIT');
   const isBull =
     latestDecision.includes('BUY') || String(fai?.latest_bias || '').toUpperCase() === 'BULLISH';
   const isBear =
@@ -198,6 +204,22 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
 
   return (
     <div className="space-y-4">
+      {/* Dual-AI Manual Approval Pending Banner */}
+      {dual?.pending_approval_run_id && (
+        <AlertBanner
+          tone="warning"
+          title={`Dual-AI ${dual.pending_approval_order_type || dual.pending_approval_direction} Menunggu Persetujuan Anda`}
+          action={
+            <Button variant="gold" size="xs" onClick={() => onNavigate('ai-center')}>
+              Buka AI Center &amp; Approve
+            </Button>
+          }
+        >
+          AI 1 &amp; AI 2 mencapai konsensus {dual.pending_approval_direction} @{' '}
+          {dual.pending_approval_entry ?? '—'}. Tinjau perbandingan analisis di AI Center sebelum masa berlaku sinyal berakhir.
+        </AlertBanner>
+      )}
+
       {/* Row 1: Hero Account Overview Strip (MT5 Broker Truth) */}
       <SurfaceCard variant="gold" padding="md">
         <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-4">
