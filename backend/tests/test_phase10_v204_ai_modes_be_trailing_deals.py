@@ -19,9 +19,8 @@ from httpx import AsyncClient
 from app.core.security import compute_ea_signature
 from app.decision.pipeline import run_full_ai_decision_pipeline
 from app.market_data.validator import Candle
-from app.models.entities import BrokerAccount, LotSetting, MT5Connection, RiskSetting
+from app.models.entities import BrokerAccount
 from app.strategies.modes import default_mode_configs
-from sqlalchemy import select
 
 
 def _ea_headers(client_id: str, secret: str, method: str, path: str, body: str, nonce: str) -> dict[str, str]:
@@ -299,8 +298,8 @@ def test_mql5_ea_v204_static_audit() -> None:
     ea_dir = repo_root / "mt5-ea"
     combined = "\n".join(p.read_text(encoding="utf-8") for p in ea_dir.rglob("*.mq*"))
 
-    assert 'DBS_EA_VERSION                 "2.0.4"' in combined
-    assert '#property version   "2.04"' in combined
+    assert 'DBS_EA_VERSION                 "2.0.5"' in combined
+    assert '#property version   "2.05"' in combined
     assert "ManageOpenPositionsProtection(" in combined
     assert "auto_breakeven_enabled" in combined
     assert "trailing_stop_enabled" in combined

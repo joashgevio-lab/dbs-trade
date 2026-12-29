@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import UTC, datetime
 
 import jwt
 from fastapi import Depends, HTTPException, Request, status
@@ -57,10 +58,21 @@ async def get_auth_context(
         )
     )
     session_rec = sess_res.scalar_one_or_none()
+    now = datetime.now(UTC)
     if session_rec is None or session_rec.revoked_at is not None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Session revoked or invalid",
+        )
+    sess_exp = (
+        session_rec.expires_at.replace(tzinfo=UTC)
+        if session_rec.expires_at.tzinfo is None
+        else session_rec.expires_at.astimezone(UTC)
+    )
+    if sess_exp <= now:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Session expired",
         )
 
     user_res = await db.execute(select(User).where(User.id == user_id))

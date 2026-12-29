@@ -11,7 +11,7 @@
 //| 6. Preserves broker SL/TP protection when backend disconnects.   |
 //+------------------------------------------------------------------+
 #property copyright "DBS TRADE"
-#property version   "2.04"
+#property version   "2.05"
 #property strict
 
 #include "Include/Config.mqh"
@@ -30,6 +30,7 @@ datetime g_last_heartbeat  = 0;
 datetime g_last_poll       = 0;
 datetime g_last_reconcile  = 0;
 datetime g_last_m5_bar     = 0;
+bool     g_specs_synced    = false;
 
 // v2.0.4: Auto Break-Even & Trailing Stop config synced live from backend heartbeat
 bool     g_auto_be_enabled    = false;
@@ -58,7 +59,15 @@ string JsonEscape(const string s)
    return out;
 }
 
-// DBS-SEC-004: Parse backend ISO-8601 expires_at_utc and translate delta to MT5 broker TimeTradeServer()
+// TRD-002: Compute snapped broker server-to-UTC offset (15-min increments to avoid tick jitter)
+long GetSnappedServerUtcOffsetSec()
+{
+   long raw_offset = (long)(TimeTradeServer() - TimeGMT());
+   return (long)MathRound((double)raw_offset / 900.0) * 900;
+}
+
+// DBS-SEC-004 + TRD-019: Parse backend ISO-8601 expires_at_utc and translate delta to MT5 broker TimeTradeServer()
+// NEVER resurrect already-expired commands (delta <= 0 returns (datetime)1 so BrokerValidator rejects COMMAND_EXPIRED).
 datetime ParseIsoUtcToServerExpiry(const string iso_utc, int fallback_sec = 3600)
 {
    if(StringLen(iso_utc) >= 19)
@@ -74,7 +83,8 @@ datetime ParseIsoUtcToServerExpiry(const string iso_utc, int fallback_sec = 3600
       {
          datetime exp_gmt = StructToTime(dt);
          long delta = (long)(exp_gmt - TimeGMT());
-         if(delta < 60) delta = 60;
+         if(delta <= 0)
+            return (datetime)1; // Explicitly expired — BrokerValidator must reject as COMMAND_EXPIRED
          if(delta > 259200) delta = 259200; // cap at 72h
          return (datetime)(TimeTradeServer() + delta);
       }
@@ -93,25 +103,28 @@ void SendClosedCandlesForTf(ENUM_TIMEFRAMES tf, const string tf_label, int count
    int copied = CopyRates(InpSymbol, tf, 1, count, rates);
    if(copied <= 0) return;
 
-   long spread_pts = SymbolInfoInteger(InpSymbol, SYMBOL_SPREAD);
+   long live_spread_pts = SymbolInfoInteger(InpSymbol, SYMBOL_SPREAD);
+   long srv_offset_sec  = GetSnappedServerUtcOffsetSec();
    string items = "[";
    for(int i = copied - 1; i >= 0; i--)
    {
       if(i < copied - 1) items += ",";
+      datetime bar_utc = (datetime)(rates[i].time - srv_offset_sec);
+      long bar_spread  = (rates[i].spread > 0) ? (long)rates[i].spread : live_spread_pts;
       items += StringFormat(
          "{\"timeframe\":\"%s\",\"candle_time_utc\":\"%s\",\"open\":%.5f,\"high\":%.5f,\"low\":%.5f,\"close\":%.5f,\"tick_volume\":%I64d,\"spread_points\":%I64d,\"is_closed\":true}",
          tf_label,
-         FormatIsoUtc(rates[i].time),
+         FormatIsoUtc(bar_utc),
          rates[i].open,
          rates[i].high,
          rates[i].low,
          rates[i].close,
          rates[i].tick_volume,
-         spread_pts
+         bar_spread
       );
    }
    items += "]";
-   string body = StringFormat("{\"symbol\":\"%s\",\"candles\":%s}", InpSymbol, items);
+   string body = StringFormat("{\"symbol\":\"%s\",\"candles\":%s}", JsonEscape(InpSymbol), items);
    string resp = "";
    g_http.Request("POST", "/mt5/ea/market-data", body, resp);
 }
@@ -179,24 +192,38 @@ bool JsonGetBool(const string json, const string key, bool fallback = false)
 void SyncSymbolSpecs()
 {
    if(!SymbolSelect(InpSymbol, true)) return;
+   double tick_val_loss = SymbolInfoDouble(InpSymbol, SYMBOL_TRADE_TICK_VALUE_LOSS);
+   double tick_val      = (tick_val_loss > 0.0) ? tick_val_loss : SymbolInfoDouble(InpSymbol, SYMBOL_TRADE_TICK_VALUE);
+   double ask_px        = SymbolInfoDouble(InpSymbol, SYMBOL_ASK);
+   double margin_1lot   = 0.0;
+   ENUM_ORDER_TYPE m_margin_type = ORDER_TYPE_BUY;
+   if(ask_px > 0.0)
+      OrderCalcMargin(m_margin_type, InpSymbol, 1.0, ask_px, margin_1lot);
+   string acct_ccy = AccountInfoString(ACCOUNT_CURRENCY);
+
    string body = StringFormat(
       "{\"symbol\":\"%s\",\"digits\":%d,\"point\":%.8f,\"tick_size\":%.8f,\"tick_value\":%.5f,"
       "\"contract_size\":%.2f,\"volume_min\":%.4f,\"volume_max\":%.4f,\"volume_step\":%.4f,"
-      "\"leverage\":%I64d,\"stops_level_points\":%I64d,\"currency_conversion_rate\":1.0}",
-      InpSymbol,
+      "\"leverage\":%I64d,\"stops_level_points\":%I64d,\"currency_conversion_rate\":1.0,"
+      "\"margin_per_1_lot\":%.4f,\"account_currency\":\"%s\"}",
+      JsonEscape(InpSymbol),
       (int)SymbolInfoInteger(InpSymbol, SYMBOL_DIGITS),
       SymbolInfoDouble(InpSymbol, SYMBOL_POINT),
       SymbolInfoDouble(InpSymbol, SYMBOL_TRADE_TICK_SIZE),
-      SymbolInfoDouble(InpSymbol, SYMBOL_TRADE_TICK_VALUE),
+      tick_val,
       SymbolInfoDouble(InpSymbol, SYMBOL_TRADE_CONTRACT_SIZE),
       SymbolInfoDouble(InpSymbol, SYMBOL_VOLUME_MIN),
       SymbolInfoDouble(InpSymbol, SYMBOL_VOLUME_MAX),
       SymbolInfoDouble(InpSymbol, SYMBOL_VOLUME_STEP),
       AccountInfoInteger(ACCOUNT_LEVERAGE),
-      SymbolInfoInteger(InpSymbol, SYMBOL_TRADE_STOPS_LEVEL)
+      SymbolInfoInteger(InpSymbol, SYMBOL_TRADE_STOPS_LEVEL),
+      margin_1lot,
+      JsonEscape(acct_ccy)
    );
    string resp = "";
-   g_http.Request("POST", "/mt5/ea/symbol-specs", body, resp);
+   int code = g_http.Request("POST", "/mt5/ea/symbol-specs", body, resp);
+   if(code >= 200 && code < 300)
+      g_specs_synced = true;
 }
 
 //+------------------------------------------------------------------+
@@ -380,10 +407,38 @@ void OnDeinit(const int reason)
    PrintFormat("[DBS TRADE] EA deinitialized (reason=%d). Existing broker SL/TP remain intact.", reason);
 }
 
+void RunLocalPositionProtection()
+{
+   if(g_auto_be_enabled || g_trailing_enabled)
+   {
+      g_executor.ManageOpenPositionsProtection(
+         InpSymbol,
+         g_auto_be_enabled,
+         g_be_trigger_pct,
+         g_be_offset_pts,
+         g_trailing_enabled,
+         g_trailing_dist_pts,
+         g_trailing_step_pts
+      );
+   }
+}
+
+void OnTick()
+{
+   // TRD-008: Evaluate Auto Break-Even & Trailing Stop on every price tick (even during HTTP backoff!)
+   RunLocalPositionProtection();
+}
+
 void OnTimer()
 {
+   // TRD-008: Local broker protection MUST ALWAYS run even while backend HTTP backoff is active!
+   RunLocalPositionProtection();
+
    if(g_http.IsBackoffActive())
       return;
+
+   if(!g_specs_synced)
+      SyncSymbolSpecs();
 
    datetime now = TimeGMT();
    if(now - g_last_heartbeat >= InpHeartbeatSec)
@@ -408,19 +463,6 @@ void OnTimer()
       SendReconcileSnapshot(g_http, InpSymbol);
       g_last_reconcile = now;
    }
-   // v2.0.4: Evaluate Auto Break-Even & Trailing Stop every timer tick while open positions exist
-   if(g_auto_be_enabled || g_trailing_enabled)
-   {
-      g_executor.ManageOpenPositionsProtection(
-         InpSymbol,
-         g_auto_be_enabled,
-         g_be_trigger_pct,
-         g_be_offset_pts,
-         g_trailing_enabled,
-         g_trailing_dist_pts,
-         g_trailing_step_pts
-      );
-   }
 }
 
 //+------------------------------------------------------------------+
@@ -440,9 +482,24 @@ void OnTradeTransaction(
       if(HistoryDealSelect(trans.deal))
       {
          long magic = HistoryDealGetInteger(trans.deal, DEAL_MAGIC);
-         if(magic != InpMagicNumber) return;
          long entry = HistoryDealGetInteger(trans.deal, DEAL_ENTRY);
          long reason = HistoryDealGetInteger(trans.deal, DEAL_REASON);
+         long d_type = HistoryDealGetInteger(trans.deal, DEAL_TYPE);
+         double d_vol = HistoryDealGetDouble(trans.deal, DEAL_VOLUME);
+         double d_price = HistoryDealGetDouble(trans.deal, DEAL_PRICE);
+         double d_sl = HistoryDealGetDouble(trans.deal, DEAL_SL);
+         double d_tp = HistoryDealGetDouble(trans.deal, DEAL_TP);
+         double d_profit = HistoryDealGetDouble(trans.deal, DEAL_PROFIT);
+         double d_comm = HistoryDealGetDouble(trans.deal, DEAL_COMMISSION);
+         double d_swap = HistoryDealGetDouble(trans.deal, DEAL_SWAP);
+         double d_fee = HistoryDealGetDouble(trans.deal, DEAL_FEE);
+         ulong pos_id = (trans.position > 0) ? trans.position : (ulong)HistoryDealGetInteger(trans.deal, DEAL_POSITION_ID);
+
+         // Support manual terminal close of DBS positions (where MT5 sets closing DEAL_MAGIC = 0)
+         bool is_dbs_deal = (magic == InpMagicNumber)
+            || (magic == 0 && (entry == DEAL_ENTRY_OUT || entry == DEAL_ENTRY_INOUT) && IsDbsOpenedPosition(pos_id));
+         if(!is_dbs_deal) return;
+
          if(entry == DEAL_ENTRY_IN)
             evt_type = "ORDER_FILLED";
          else if(entry == DEAL_ENTRY_OUT || entry == DEAL_ENTRY_INOUT)
@@ -454,23 +511,32 @@ void OnTradeTransaction(
 
          if(StringLen(evt_type) > 0)
          {
+            string d_dir = "";
+            if(entry == DEAL_ENTRY_IN)
+               d_dir = (d_type == DEAL_TYPE_BUY) ? "BUY" : "SELL";
+            else
+               d_dir = (d_type == DEAL_TYPE_BUY) ? "SELL" : "BUY";
             string idem = StringFormat("deal_%I64u_%s", trans.deal, evt_type);
             string body = StringFormat(
-               "{\"event_idempotency_key\":\"%s\",\"event_type\":\"%s\",\"symbol\":\"%s\","
+               "{\"event_idempotency_key\":\"%s\",\"event_type\":\"%s\",\"symbol\":\"%s\",\"direction\":\"%s\","
                "\"broker_order_ticket\":%I64u,\"broker_position_ticket\":%I64u,\"broker_deal_ticket\":%I64u,"
-               "\"volume\":%.4f,\"price\":%.5f,\"profit\":%.2f,\"commission\":%.2f,\"swap\":%.2f,"
+               "\"volume\":%.4f,\"price\":%.5f,\"sl\":%.5f,\"tp\":%.5f,\"profit\":%.2f,\"commission\":%.2f,\"swap\":%.2f,\"fee\":%.2f,"
                "\"remaining_open_positions\":%d,\"remaining_pending_orders\":%d}",
                idem,
                evt_type,
-               InpSymbol,
+               JsonEscape(InpSymbol),
+               d_dir,
                trans.order,
-               trans.position,
+               pos_id,
                trans.deal,
-               HistoryDealGetDouble(trans.deal, DEAL_VOLUME),
-               HistoryDealGetDouble(trans.deal, DEAL_PRICE),
-               HistoryDealGetDouble(trans.deal, DEAL_PROFIT),
-               HistoryDealGetDouble(trans.deal, DEAL_COMMISSION),
-               HistoryDealGetDouble(trans.deal, DEAL_SWAP),
+               d_vol,
+               d_price,
+               d_sl,
+               d_tp,
+               d_profit,
+               d_comm,
+               d_swap,
+               d_fee,
                CountDbsOpenPositions(InpSymbol),
                CountDbsPendingOrders(InpSymbol)
             );
@@ -484,6 +550,9 @@ void OnTradeTransaction(
    }
    else if(trans.type == TRADE_TRANSACTION_ORDER_DELETE)
    {
+      // TRD-006: Filter ORDER_DELETE strictly by InpMagicNumber so manual/foreign orders never unlock DBS cycle!
+      if(!HistoryOrderSelect(trans.order) || HistoryOrderGetInteger(trans.order, ORDER_MAGIC) != InpMagicNumber)
+         return;
       string idem = StringFormat("ord_del_%I64u_%d", trans.order, (int)trans.order_state);
       string oevt = (trans.order_state == ORDER_STATE_EXPIRED) ? "ORDER_EXPIRED" : "ORDER_CANCELLED";
       if(trans.order_state == ORDER_STATE_FILLED) return; // Handled by DEAL_ADD
@@ -493,7 +562,7 @@ void OnTradeTransaction(
          "\"broker_order_ticket\":%I64u,\"remaining_open_positions\":%d,\"remaining_pending_orders\":%d}",
          idem,
          oevt,
-         InpSymbol,
+         JsonEscape(InpSymbol),
          trans.order,
          CountDbsOpenPositions(InpSymbol),
          CountDbsPendingOrders(InpSymbol)

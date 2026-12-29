@@ -1,0 +1,17 @@
+[package]
+name = "dbs_core_rs"
+version = "0.1.0"
+edition = "2021"
+description = "DBS TRADE v2.2.0 Native Rust Core — Zero-Dependency High-Performance SMC/ICT/FVG/CISD Scanner & Walk-Forward Backtest Engine"
+
+[lib]
+name = "dbs_core_rs"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

@@ -5,11 +5,14 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 from app.market_data.validator import Candle
+from app.rust_core.bridge import rust_core
 
 
 def compute_atr(candles: list[Candle], period: int = 14) -> float:
     if len(candles) < 2:
         return 0.0
+    if rust_core.is_available:
+        return rust_core.compute_atr(candles, period)
     trs: list[float] = []
     for i in range(1, len(candles)):
         c = candles[i]
@@ -23,6 +26,8 @@ def compute_atr(candles: list[Candle], period: int = 14) -> float:
 def compute_ema(values: list[float], period: int) -> list[float]:
     if not values or period <= 0:
         return []
+    if rust_core.is_available:
+        return rust_core.compute_ema(values, period)
     k = 2.0 / (period + 1)
     result = [values[0]]
     for val in values[1:]:
@@ -33,6 +38,8 @@ def compute_ema(values: list[float], period: int) -> list[float]:
 def compute_rsi(closes: list[float], period: int = 14) -> float | None:
     if len(closes) < period + 1:
         return None
+    if rust_core.is_available:
+        return rust_core.compute_rsi(closes, period)
     gains: list[float] = []
     losses: list[float] = []
     for i in range(1, len(closes)):
@@ -51,6 +58,8 @@ def compute_adx(candles: list[Candle], period: int = 14) -> tuple[float, float, 
     """Return (adx, plus_di, minus_di) on closed candles."""
     if len(candles) < period + 2:
         return None
+    if rust_core.is_available:
+        return rust_core.compute_adx(candles, period)
     plus_dm: list[float] = []
     minus_dm: list[float] = []
     tr_list: list[float] = []

@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.adapters.providers import build_adapter
@@ -25,11 +25,12 @@ from app.ai.schemas import (
 )
 from app.audit.service import record_audit
 from app.auth.dependencies import get_current_user, get_owned_account
+from app.core.rate_limit import rate_limiter
 from app.core.security import SecretCipher, mask_secret
-from app.core.url_safety import validate_custom_ai_base_url
+from app.core.url_safety import async_validate_custom_ai_base_url
 from app.database.session import get_db
 from app.decision.dual_ai_engine import dispatch_dual_ai_run_to_mt5, run_dual_ai_pipeline
-from app.decision.pipeline import run_full_ai_decision_pipeline, run_pending_order_reanalysis
+from app.decision.pipeline import run_full_ai_decision_pipeline
 from app.market_data.validator import Candle
 from app.models.entities import (
     AccountSnapshot,
@@ -40,6 +41,7 @@ from app.models.entities import (
     AIModelCatalogSnapshot,
     AIProvider,
     AIUsage,
+    BrokerAccount,
     Deal,
     DualAIConsensusRun,
     LotSetting,
@@ -51,7 +53,7 @@ from app.models.entities import (
     User,
 )
 from app.strategies.modes import default_mode_configs
-from app.trade_cycle.manager import CycleState, trade_cycle_manager
+from app.trade_cycle.manager import trade_cycle_manager
 
 router = APIRouter(prefix="/ai", tags=["AI Center"])
 
@@ -114,7 +116,7 @@ async def upsert_ai_credential(
     provider = p_res.scalar_one_or_none()
     if provider is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="AI provider not found")
-    safe_custom_url = validate_custom_ai_base_url(
+    safe_custom_url = await async_validate_custom_ai_base_url(
         payload.custom_base_url,
         provider_slug=provider.slug,
         resolve_dns=True,
@@ -178,6 +180,17 @@ async def delete_ai_credential(
         cfg.credential_id = None
         cfg.provider_id = None
         cfg.model_id = None
+    # BUG-019: Clear dangling Dual-AI slot references on all accounts owned by this user
+    accts_res = await db.execute(select(BrokerAccount).where(BrokerAccount.user_id == current_user.id))
+    for acct_item in accts_res.scalars().all():
+        if acct_item.dual_ai_ai1_credential_id == credential_id:
+            acct_item.dual_ai_ai1_credential_id = None
+            acct_item.dual_ai_ai1_provider_slug = None
+            acct_item.dual_ai_ai1_model_id = None
+        if acct_item.dual_ai_ai2_credential_id == credential_id:
+            acct_item.dual_ai_ai2_credential_id = None
+            acct_item.dual_ai_ai2_provider_slug = None
+            acct_item.dual_ai_ai2_model_id = None
     await db.execute(delete(AICredential).where(AICredential.id == credential_id))
     await record_audit(
         db,
@@ -210,7 +223,7 @@ async def test_ai_connection(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Credential not found")
     cred, provider = row
     effective_base_url = (
-        validate_custom_ai_base_url(cred.custom_base_url, provider_slug=provider.slug, resolve_dns=True)
+        await async_validate_custom_ai_base_url(cred.custom_base_url, provider_slug=provider.slug, resolve_dns=True)
         if provider.slug == "custom"
         else provider.base_url_default
     )
@@ -299,7 +312,7 @@ async def refresh_ai_models(
         )
 
     effective_base_url = (
-        validate_custom_ai_base_url(cred.custom_base_url, provider_slug=provider.slug, resolve_dns=True)
+        await async_validate_custom_ai_base_url(cred.custom_base_url, provider_slug=provider.slug, resolve_dns=True)
         if provider.slug == "custom"
         else provider.base_url_default
     )
@@ -339,10 +352,15 @@ async def refresh_ai_models(
             else:
                 existing.display_name = item.display_name
                 existing.source_type = item.source_type
-                existing.context_window = item.context_window
-                existing.max_output_tokens = item.max_output_tokens
-                existing.input_price_per_1m = item.input_price_per_1m
-                existing.output_price_per_1m = item.output_price_per_1m
+                if item.context_window is not None:
+                    existing.context_window = item.context_window
+                if item.max_output_tokens is not None:
+                    existing.max_output_tokens = item.max_output_tokens
+                # SEC-014: Never wipe existing non-null DB pricing to None when provider omits pricing fields
+                if item.input_price_per_1m is not None:
+                    existing.input_price_per_1m = item.input_price_per_1m
+                if item.output_price_per_1m is not None:
+                    existing.output_price_per_1m = item.output_price_per_1m
                 existing.supports_structured_output = item.supports_structured_output
                 existing.is_available = item.is_available
                 existing.last_synced_at = now
@@ -441,6 +459,11 @@ async def update_active_ai_config(
         cred = c_res.scalar_one_or_none()
         if cred is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Credential not found")
+        if cfg.provider_id is not None and cred.provider_id != cfg.provider_id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Selected BYOK credential does not belong to the selected AI provider.",
+            )
         cfg.credential_id = cred.id
     else:
         cfg.credential_id = None
@@ -558,11 +581,12 @@ async def _load_account_tf_candles(
     timeframe: str,
     limit: int = 80,
 ) -> list[Candle]:
+    target_upper = symbol.strip().upper()
     res = await db.execute(
         select(MarketData)
         .where(
             MarketData.broker_account_id == account_id,
-            func.upper(MarketData.symbol) == symbol.strip().upper(),
+            func.upper(MarketData.symbol) == target_upper,
             MarketData.timeframe == timeframe,
             MarketData.is_closed.is_(True),
         )
@@ -571,6 +595,8 @@ async def _load_account_tf_candles(
     )
     rows = list(reversed(res.scalars().all()))
     if not rows:
+        # AI-008: Only allow fallback to a broker-suffix alias of the SAME instrument (e.g. XAUUSD <-> XAUUSD.vx)
+        base_sym = target_upper.split(".")[0].split("_")[0]
         latest_sym_res = await db.execute(
             select(MarketData.symbol)
             .where(
@@ -579,15 +605,21 @@ async def _load_account_tf_candles(
                 MarketData.is_closed.is_(True),
             )
             .order_by(MarketData.candle_time_utc.desc())
-            .limit(1)
+            .limit(10)
         )
-        alt_sym = latest_sym_res.scalar_one_or_none()
+        alt_sym = None
+        for cand in latest_sym_res.scalars().all():
+            cand_up = str(cand or "").strip().upper()
+            cand_base = cand_up.split(".")[0].split("_")[0]
+            if cand_up and (cand_base == base_sym or cand_up.startswith(base_sym) or base_sym.startswith(cand_base)):
+                alt_sym = cand_up
+                break
         if alt_sym:
             res2 = await db.execute(
                 select(MarketData)
                 .where(
                     MarketData.broker_account_id == account_id,
-                    func.upper(MarketData.symbol) == alt_sym.upper(),
+                    func.upper(MarketData.symbol) == alt_sym,
                     MarketData.timeframe == timeframe,
                     MarketData.is_closed.is_(True),
                 )
@@ -682,7 +714,7 @@ async def get_full_ai_mode_status(
             "min_confidence": acct.full_ai_min_confidence,
         },
         "safety_status": {
-            "risk_engine_active": bool(risk_cfg and risk_cfg.configured_by_user),
+            "risk_engine_active": bool(risk_cfg and risk_cfg.configured_by_user and risk_cfg.risk_mode != "OFF"),
             "single_active_cycle_lock": active_cycle.state if active_cycle else "IDLE",
             "is_cycle_locked": active_cycle is not None,
             "mt5_ea_status": mt5.connection_status if mt5 else "DISCONNECTED",
@@ -780,18 +812,20 @@ async def update_full_ai_mode_config(
     acct = await get_owned_account(db, user_id=current_user.id, account_id=payload.account_id)
 
     if payload.market_execution_enabled and acct.environment.upper() == "LIVE":
-        if (
-            not payload.confirm_live_market_execution
-            or payload.confirmation_phrase.strip().upper() != "ENABLE LIVE MARKET EXECUTION"
-        ):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=(
-                    "Market execution pada akun LIVE wajib konfirmasi eksplisit dan frasa "
-                    "'ENABLE LIVE MARKET EXECUTION'."
-                ),
-            )
-        acct.live_market_execution_confirmed_at = datetime.now(UTC)
+        # BUG-004: Only demand confirmation phrase when LIVE market execution is not yet confirmed
+        if acct.live_market_execution_confirmed_at is None:
+            if (
+                not payload.confirm_live_market_execution
+                or payload.confirmation_phrase.strip().upper() != "ENABLE LIVE MARKET EXECUTION"
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=(
+                        "Market execution pada akun LIVE wajib konfirmasi eksplisit dan frasa "
+                        "'ENABLE LIVE MARKET EXECUTION'."
+                    ),
+                )
+            acct.live_market_execution_confirmed_at = datetime.now(UTC)
     elif not payload.market_execution_enabled:
         acct.live_market_execution_confirmed_at = None
 
@@ -851,6 +885,9 @@ async def trigger_full_ai_analysis(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
+    allowed, _ = rate_limiter.allow(f"ai_manual:{current_user.id}", limit=20, window_seconds=60)
+    if not allowed:
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Terlalu banyak permintaan analisis AI manual. Tunggu 1 menit.")
     acct = await get_owned_account(db, user_id=current_user.id, account_id=account_id)
     if not getattr(acct, "ai_enabled", True):
         return {
@@ -1345,7 +1382,7 @@ async def get_dual_ai_status(
             "same_model_warning": same_model_warning,
         },
         "safety_status": {
-            "risk_engine_active": bool(risk_cfg and risk_cfg.configured_by_user),
+            "risk_engine_active": bool(risk_cfg and risk_cfg.configured_by_user and risk_cfg.risk_mode != "OFF"),
             "single_active_cycle_lock": active_cycle.state if active_cycle else "IDLE",
             "is_cycle_locked": active_cycle is not None,
             "mt5_ea_status": mt5.connection_status if mt5 else "DISCONNECTED",
@@ -1379,18 +1416,20 @@ async def update_dual_ai_config(
 
     # Strict LIVE market execution confirmation guard (never bypassed!)
     if payload.market_execution_enabled and acct.environment.upper() == "LIVE":
-        if (
-            not payload.confirm_live_market_execution
-            or payload.confirmation_phrase.strip().upper() != "ENABLE LIVE MARKET EXECUTION"
-        ):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=(
-                    "Market execution pada akun LIVE wajib konfirmasi eksplisit dan frasa "
-                    "'ENABLE LIVE MARKET EXECUTION'."
-                ),
-            )
-        acct.live_market_execution_confirmed_at = datetime.now(UTC)
+        # BUG-004: Only demand confirmation phrase when LIVE market execution is not yet confirmed
+        if acct.live_market_execution_confirmed_at is None:
+            if (
+                not payload.confirm_live_market_execution
+                or payload.confirmation_phrase.strip().upper() != "ENABLE LIVE MARKET EXECUTION"
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=(
+                        "Market execution pada akun LIVE wajib konfirmasi eksplisit dan frasa "
+                        "'ENABLE LIVE MARKET EXECUTION'."
+                    ),
+                )
+            acct.live_market_execution_confirmed_at = datetime.now(UTC)
     elif not payload.market_execution_enabled:
         acct.live_market_execution_confirmed_at = None
 
@@ -1465,6 +1504,9 @@ async def trigger_dual_ai_analysis(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
+    allowed, _ = rate_limiter.allow(f"ai_manual:{current_user.id}", limit=20, window_seconds=60)
+    if not allowed:
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Terlalu banyak permintaan analisis AI manual. Tunggu 1 menit.")
     acct = await get_owned_account(db, user_id=current_user.id, account_id=account_id)
     if not acct.ai_enabled:
         return {
@@ -1557,11 +1599,24 @@ async def approve_dual_ai_run(
     run = await db.get(DualAIConsensusRun, run_id)
     if run is None or run.user_id != current_user.id or run.broker_account_id != acct.id:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Sinyal Dual-AI tidak ditemukan.")
-    if run.approval_status != "PENDING_USER":
+    # AI-009: Atomic compare-and-swap claim so concurrent double-clicks cannot dispatch duplicate orders
+    claim_res = await db.execute(
+        update(DualAIConsensusRun)
+        .where(
+            DualAIConsensusRun.id == run_id,
+            DualAIConsensusRun.user_id == current_user.id,
+            DualAIConsensusRun.broker_account_id == acct.id,
+            DualAIConsensusRun.approval_status == "PENDING_USER",
+        )
+        .values(approval_status="PROCESSING")
+    )
+    if int(getattr(claim_res, "rowcount", 0) or 0) != 1:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"Sinyal tidak sedang menunggu persetujuan (status={run.approval_status}).",
         )
+    await db.flush()
+    await db.refresh(run)
 
     mt5_res = await db.execute(select(MT5Connection).where(MT5Connection.broker_account_id == acct.id))
     snap_res = await db.execute(
@@ -1575,7 +1630,8 @@ async def approve_dual_ai_run(
     mode_cfg = default_mode_configs().get(acct.active_mode, default_mode_configs()["INTRADAY"])
 
     m5_bars = await _load_account_tf_candles(db, account_id=acct.id, symbol=acct.active_symbol, timeframe="M5", limit=5)
-    latest_candle_utc = m5_bars[-1].time_utc if m5_bars else (run.snapshot_timestamp_utc or datetime.now(UTC))
+    # AI-008: Never fabricate fresh datetime.now(UTC) when candle timestamps are missing — fail closed as stale!
+    latest_candle_utc = m5_bars[-1].time_utc if m5_bars else (run.snapshot_timestamp_utc or datetime(1970, 1, 1, tzinfo=UTC))
 
     dispatch = await dispatch_dual_ai_run_to_mt5(
         db,
@@ -1590,6 +1646,12 @@ async def approve_dual_ai_run(
         actor_type="USER",
         approved_by_user_id=current_user.id,
     )
+    if run.approval_status == "PROCESSING":
+        run.approval_status = (
+            dispatch.status
+            if dispatch.status in ("EXPIRED", "PRICE_DRIFT_CANCELLED", "RISK_REJECTED")
+            else "PENDING_USER"
+        )
     await db.commit()
     return {
         "status": dispatch.status,
@@ -1660,7 +1722,7 @@ async def clear_full_ai_history(
                 AIAnalysis.analysis_mode == "FULL_AI_ANALYSIS",
             )
         )
-        deleted_analyses = int(res_a.rowcount or 0)
+        deleted_analyses = int(getattr(res_a, "rowcount", 0) or 0)
 
     if scope in ("all", "pending_evaluations"):
         res_e = await db.execute(
@@ -1668,7 +1730,7 @@ async def clear_full_ai_history(
                 PendingOrderEvaluation.broker_account_id == acct.id,
             )
         )
-        deleted_evals = int(res_e.rowcount or 0)
+        deleted_evals = int(getattr(res_e, "rowcount", 0) or 0)
 
     await record_audit(
         db,
@@ -1713,7 +1775,7 @@ async def clear_dual_ai_history(
             AIAnalysis.analysis_mode == "DUAL_AI_CONSENSUS",
         )
     )
-    deleted_runs = int(res_runs.rowcount or 0)
+    deleted_runs = int(getattr(res_runs, "rowcount", 0) or 0)
     await record_audit(
         db,
         event_type="DUAL_AI_HISTORY_CLEARED",
@@ -1724,7 +1786,7 @@ async def clear_dual_ai_history(
         resource_id=acct.id,
         details={
             "deleted_runs": deleted_runs,
-            "deleted_summaries": int(res_summary.rowcount or 0),
+            "deleted_summaries": int(getattr(res_summary, "rowcount", 0) or 0),
         },
     )
     await db.commit()

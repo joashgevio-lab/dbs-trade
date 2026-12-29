@@ -28,7 +28,7 @@ class AIOrderTypeEnum(StrEnum):
 
 
 class AIEntryAssessment(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     order_type: AIOrderTypeEnum
     entry_price: float | None = Field(default=None, gt=0)
@@ -36,7 +36,7 @@ class AIEntryAssessment(BaseModel):
 
 
 class AIPriceLevel(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     price: float | None = Field(default=None, gt=0)
     reason: str = Field(default="", max_length=400)
@@ -48,7 +48,7 @@ class AIDecisionResponse(BaseModel):
     Notice `extra='forbid'`: AI cannot inject volume/lot fields or bypass Risk Engine.
     """
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     setup_id: str = Field(min_length=4, max_length=64)
     decision: AIDecisionEnum
@@ -90,10 +90,11 @@ class AIDecisionResponse(BaseModel):
                 raise ValueError("SELL_LIMIT requires take_profit < entry_price < stop_loss")
 
             computed_rr = abs(tp - entry) / abs(entry - sl)
-            if self.risk_reward is None:
-                self.risk_reward = round(computed_rr, 3)
-            elif abs(self.risk_reward - computed_rr) > max(0.35, computed_rr * 0.25):
+            if computed_rr > 50.0:
+                raise ValueError("Computed risk_reward exceeds maximum 50.0")
+            if self.risk_reward is not None and abs(self.risk_reward - computed_rr) > max(0.35, computed_rr * 0.25):
                 raise ValueError("Reported risk_reward is inconsistent with entry/SL/TP prices")
+            self.risk_reward = round(computed_rr, 3)
         return self
 
 
@@ -165,10 +166,10 @@ class AIModelsRefreshRequest(BaseModel):
 class AIActiveConfigUpdate(BaseModel):
     provider_slug: str | None = None
     credential_id: str | None = None
-    model_id: str | None = None
+    model_id: str | None = Field(default=None, max_length=128)
     fallback_enabled: bool = False
     fallback_provider_slug: str | None = None
-    fallback_model_id: str | None = None
+    fallback_model_id: str | None = Field(default=None, max_length=128)
     max_input_tokens: int = Field(default=8000, ge=300, le=16000)
     max_output_tokens: int = Field(default=1200, ge=150, le=8192)
     timeout_seconds: int = Field(default=45, ge=5, le=120)
@@ -177,6 +178,18 @@ class AIActiveConfigUpdate(BaseModel):
     monthly_budget_usd: float = Field(default=10.0, ge=0.1, le=10000.0)
     hard_stop_on_budget: bool = True
     cache_ttl_seconds: int = Field(default=300, ge=0, le=3600)
+
+    @model_validator(mode="after")
+    def validate_safe_model_ids(self) -> AIActiveConfigUpdate:
+        import re
+
+        pat = re.compile(r"^[A-Za-z0-9._:/-]{1,128}$")
+        for fld in (self.model_id, self.fallback_model_id):
+            if fld is not None and fld.strip():
+                v = fld.strip()
+                if not pat.match(v) or ".." in v:
+                    raise ValueError("model_id contains forbidden characters or path traversal")
+        return self
 
 
 class AIActiveConfigOut(BaseModel):
@@ -313,7 +326,7 @@ class FullAIDecisionResponse(BaseModel):
     `extra='forbid'` prevents AI from injecting lot/volume or bypassing Risk Engine.
     """
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     mode: str = Field(default="FULL_AI_ANALYSIS", pattern="^FULL_AI_ANALYSIS$")
     symbol: str = Field(min_length=3, max_length=32)
@@ -379,10 +392,11 @@ class FullAIDecisionResponse(BaseModel):
                 raise ValueError(f"{self.decision.value} requires take_profit < entry_price < stop_loss")
 
             computed_rr = abs(self.take_profit - self.entry_price) / abs(self.entry_price - self.stop_loss)
-            if self.risk_reward is None or self.risk_reward == 0:
-                self.risk_reward = round(computed_rr, 3)
-            elif abs(self.risk_reward - computed_rr) > max(0.35, computed_rr * 0.25):
+            if computed_rr > 50.0:
+                raise ValueError("Computed risk_reward exceeds maximum 50.0")
+            if self.risk_reward is not None and self.risk_reward != 0 and abs(self.risk_reward - computed_rr) > max(0.35, computed_rr * 0.25):
                 raise ValueError("Reported risk_reward is inconsistent with entry/SL/TP prices")
+            self.risk_reward = round(computed_rr, 3)
         else:
             self.entry_type = EntryTypeEnum.NONE
         return self
@@ -391,7 +405,7 @@ class FullAIDecisionResponse(BaseModel):
 class PendingReanalysisResponse(BaseModel):
     """Strict validated output schema for Pending Order Auto Re-Analysis (v2.0.2)."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     action: PendingActionEnum
     thesis_status: str = Field(pattern="^(VALID|WEAKENED|INVALIDATED)$")
@@ -487,7 +501,7 @@ class DualAI2VerdictEnum(StrEnum):
 class DualAI1Proposal(BaseModel):
     """Strict validated output schema for AI 1 (Primary Market Analyst)."""
 
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="ignore", allow_inf_nan=False)
 
     symbol: str = Field(min_length=3, max_length=32)
     timeframe: str = Field(default="M5", pattern="^(M1|M5|M15|M30|H1|H4|D1)$")
@@ -570,17 +584,18 @@ class DualAI1Proposal(BaseModel):
                 self.take_profit_3 = None
 
         computed_rr = abs(self.take_profit_1 - self.entry_price) / abs(self.entry_price - self.stop_loss)
-        if self.risk_reward is None or self.risk_reward == 0:
-            self.risk_reward = round(computed_rr, 3)
-        elif abs(self.risk_reward - computed_rr) > max(0.35, computed_rr * 0.25):
+        if computed_rr > 50.0:
+            raise ValueError("Computed risk_reward exceeds maximum 50.0")
+        if self.risk_reward is not None and self.risk_reward != 0 and abs(self.risk_reward - computed_rr) > max(0.35, computed_rr * 0.25):
             raise ValueError("AI 1 reported risk_reward is inconsistent with entry/SL/TP1 prices")
+        self.risk_reward = round(computed_rr, 3)
         return self
 
 
 class DualAI2BlindRead(BaseModel):
     """Strict validated output schema for AI 2 Stage 1 (Independent Blind Market Analysis)."""
 
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="ignore", allow_inf_nan=False)
 
     symbol: str = Field(min_length=3, max_length=32)
     timeframe: str = Field(default="M5", pattern="^(M1|M5|M15|M30|H1|H4|D1)$")
@@ -619,7 +634,7 @@ class DualAI2BlindRead(BaseModel):
 class DualAI2CritiqueVerdict(BaseModel):
     """Strict validated output schema for AI 2 Stage 2 (Adversarial Validation & Critique of AI 1)."""
 
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="ignore", allow_inf_nan=False)
 
     verdict: DualAI2VerdictEnum
     direction_agreed: bool
@@ -674,3 +689,15 @@ class DualAIConfigUpdate(BaseModel):
     ai1_model_id: str | None = Field(default=None, max_length=128)
     ai2_credential_id: str | None = None
     ai2_model_id: str | None = Field(default=None, max_length=128)
+
+    @model_validator(mode="after")
+    def validate_safe_dual_model_ids(self) -> DualAIConfigUpdate:
+        import re
+
+        pat = re.compile(r"^[A-Za-z0-9._:/-]{1,128}$")
+        for fld in (self.ai1_model_id, self.ai2_model_id):
+            if fld is not None and fld.strip():
+                v = fld.strip()
+                if not pat.match(v) or ".." in v:
+                    raise ValueError("model_id contains forbidden characters or path traversal")
+        return self

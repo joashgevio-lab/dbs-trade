@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy import delete, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.audit.service import record_audit
@@ -30,6 +31,7 @@ from app.auth.service import login_user, logout_session, register_user, rotate_r
 from app.core.rate_limit import ws_ticket_store
 from app.database.session import get_db
 from app.models.entities import Device, SessionRecord, User
+from app.monitoring.ws_hub import ws_hub
 
 router = APIRouter(tags=["Auth & Users"])
 
@@ -99,6 +101,7 @@ async def api_logout(
 
 @router.post("/auth/ws-ticket")
 async def api_issue_ws_ticket(
+    _: None = Depends(enforce_auth_rate_limit),
     ctx: AuthContext = Depends(get_auth_context),
 ) -> dict[str, object]:
     """Issue a short-lived single-use WebSocket ticket so JWTs never appear in URL query strings (DBS-SEC-014)."""
@@ -123,13 +126,36 @@ async def api_users_me(current_user: User = Depends(get_current_user)) -> UserMe
 @router.patch("/users/me", response_model=UserMeResponse)
 async def api_update_me(
     payload: UpdateUserRequest,
+    request: Request,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> UserMeResponse:
+    changed: dict[str, str] = {}
     if payload.full_name is not None:
-        current_user.full_name = payload.full_name.strip()
+        cleaned_name = payload.full_name.strip()
+        if len(cleaned_name) < 2:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Full name must contain at least 2 non-whitespace characters",
+            )
+        current_user.full_name = cleaned_name
+        changed["full_name"] = cleaned_name
     if payload.timezone is not None:
-        current_user.timezone = payload.timezone.strip()
+        cleaned_tz = payload.timezone.strip()
+        if cleaned_tz:
+            current_user.timezone = cleaned_tz
+            changed["timezone"] = cleaned_tz
+    if changed:
+        await record_audit(
+            db,
+            event_type="USER_PROFILE_UPDATED",
+            resource_type="user",
+            actor_type="USER",
+            user_id=current_user.id,
+            resource_id=current_user.id,
+            details=changed,
+            ip_address=request.client.host if request.client else None,
+        )
     await db.commit()
     await db.refresh(current_user)
     return UserMeResponse(
@@ -184,16 +210,31 @@ async def api_register_device(
     )
     device = res.scalar_one_or_none()
     if device is None:
-        device = Device(
-            user_id=current_user.id,
-            device_identifier=payload.device_identifier,
-            device_name=payload.device_name,
-            platform=payload.platform,
-            app_version=payload.app_version,
-            push_token=payload.push_token,
-            last_seen_at=now,
-        )
-        db.add(device)
+        try:
+            async with db.begin_nested():
+                device = Device(
+                    user_id=current_user.id,
+                    device_identifier=payload.device_identifier,
+                    device_name=payload.device_name,
+                    platform=payload.platform,
+                    app_version=payload.app_version,
+                    push_token=payload.push_token,
+                    last_seen_at=now,
+                )
+                db.add(device)
+                await db.flush()
+        except IntegrityError:
+            res2 = await db.execute(
+                select(Device).where(
+                    Device.user_id == current_user.id,
+                    Device.device_identifier == payload.device_identifier,
+                )
+            )
+            device = res2.scalar_one()
+            device.device_name = payload.device_name
+            device.app_version = payload.app_version
+            device.push_token = payload.push_token
+            device.last_seen_at = now
     else:
         device.device_name = payload.device_name
         device.app_version = payload.app_version
@@ -224,6 +265,13 @@ async def api_revoke_device(
     device = res.scalar_one_or_none()
     if device is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Device not found")
+    revoked_sids_res = await db.execute(
+        select(SessionRecord.id).where(
+            SessionRecord.device_id == device_id,
+            SessionRecord.revoked_at.is_(None),
+        )
+    )
+    revoked_sids = list(revoked_sids_res.scalars().all())
     await db.execute(
         update(SessionRecord)
         .where(SessionRecord.device_id == device_id, SessionRecord.revoked_at.is_(None))
@@ -239,4 +287,5 @@ async def api_revoke_device(
         resource_id=device_id,
     )
     await db.commit()
+    await ws_hub.disconnect_sessions(current_user.id, revoked_sids)
     return {"status": "revoked"}

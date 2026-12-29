@@ -4,4 +4,4 @@
   X-Frame-Options: DENY
   Referrer-Policy: no-referrer
   Permissions-Policy: geolocation=(), microphone=(), camera=()
-  Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self' https://dbs-trade-backend-production.up.railway.app wss://dbs-trade-backend-production.up.railway.app; frame-ancestors 'none'; base-uri 'self'; form-action 'self'
+  Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: https:; connect-src 'self' https://dbs-trade-backend-production.up.railway.app wss://dbs-trade-backend-production.up.railway.app https://api.dbs-trade.my.id wss://api.dbs-trade.my.id; frame-ancestors 'none'; base-uri 'self'; form-action 'self'

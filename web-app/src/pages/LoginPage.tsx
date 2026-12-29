@@ -123,7 +123,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onAuthenticated }) => {
                 DBS TRADE
               </h1>
               <span className="rounded-full border border-[#D8B268]/45 bg-[#D8B268]/14 px-2 py-0.5 font-mono-num text-[10px] font-bold text-[#F0C985]">
-                v2.1.0
+                v2.2.0
               </span>
             </div>
             <p className="text-xs font-semibold text-[#F0C985]">

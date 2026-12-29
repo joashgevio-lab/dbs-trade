@@ -71,6 +71,11 @@ async def verify_ea_request(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Linked broker account not found")
 
     raw_body = await request.body()
+    if len(raw_body) > 1_048_576:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail="EA request payload exceeds 1 MB limit",
+        )
     secret = SecretCipher().decrypt(conn.ea_secret_encrypted)
     valid = verify_ea_signature(
         secret=secret,
@@ -96,7 +101,9 @@ async def verify_ea_request(
         )
 
     now_dt = datetime.now(UTC)
-    await db.execute(delete(EANonce).where(EANonce.expires_at < now_dt))
+    # Opportunistic pruning (~2% of calls) avoids write-lock contention on every EA request (SEC-026)
+    if (now_epoch % 50) == 0:
+        await db.execute(delete(EANonce).where(EANonce.expires_at < now_dt))
     existing_nonce = await db.execute(
         select(EANonce.id).where(
             EANonce.ea_client_id == client_id,
@@ -109,16 +116,16 @@ async def verify_ea_request(
             detail="Replay detected: duplicate X-DBS-Nonce",
         )
     try:
-        db.add(
-            EANonce(
-                ea_client_id=client_id,
-                nonce=nonce,
-                expires_at=now_dt + timedelta(seconds=max(120, settings.ea_timestamp_tolerance_seconds * 4)),
+        async with db.begin_nested():
+            db.add(
+                EANonce(
+                    ea_client_id=client_id,
+                    nonce=nonce,
+                    expires_at=now_dt + timedelta(seconds=max(120, settings.ea_timestamp_tolerance_seconds * 4)),
+                )
             )
-        )
-        await db.flush()
+            await db.flush()
     except IntegrityError as exc:
-        await db.rollback()
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Replay detected: duplicate X-DBS-Nonce",

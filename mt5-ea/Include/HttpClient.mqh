@@ -47,9 +47,16 @@ public:
       }
 
       string url = InpBackendBaseUrl + endpoint;
-      // DBS-SEC-018: Refuse cleartext HTTP for remote backends (allow http only for localhost testing)
+      // DBS-SEC-018 / SEC-018: Refuse cleartext HTTP for remote backends; prevent http://localhost.evil.com prefix bypass
       bool is_https = (StringFind(url, "https://") == 0);
-      bool is_local_http = (StringFind(url, "http://127.0.0.1") == 0 || StringFind(url, "http://localhost") == 0);
+      bool is_local_http = (
+         url == "http://127.0.0.1"
+         || StringFind(url, "http://127.0.0.1/") == 0
+         || StringFind(url, "http://127.0.0.1:") == 0
+         || url == "http://localhost"
+         || StringFind(url, "http://localhost/") == 0
+         || StringFind(url, "http://localhost:") == 0
+      );
       if(!is_https && !is_local_http)
       {
          Print("[DBS TRADE] Refusing non-HTTPS backend URL: ", url);
@@ -94,6 +101,13 @@ public:
       {
          m_consecutive_failures = 0;
          m_next_allowed_call = 0;
+      }
+      else if(http_code == 429 || http_code >= 500)
+      {
+         m_consecutive_failures++;
+         int delay = (int)MathMin((double)InpMaxRetryBackoffSec, MathPow(2.0, MathMin(m_consecutive_failures, 6)));
+         m_next_allowed_call = TimeGMT() + delay;
+         PrintFormat("[DBS TRADE] Backend returned HTTP %d. Applying %ds exponential backoff.", http_code, delay);
       }
       return http_code;
    }

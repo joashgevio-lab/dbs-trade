@@ -87,7 +87,9 @@ class SessionRecord(Base, TimestampMixin):
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
     user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id", ondelete="CASCADE"), index=True)
-    device_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("devices.id", ondelete="SET NULL"), nullable=True)
+    device_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("devices.id", ondelete="SET NULL"), nullable=True, index=True
+    )
     refresh_token_hash: Mapped[str] = mapped_column(String(128), unique=True, index=True, nullable=False)
     token_family_id: Mapped[str] = mapped_column(String(36), index=True, nullable=False)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
@@ -181,7 +183,7 @@ class MT5Connection(Base, TimestampMixin):
     ea_secret_prefix: Mapped[str] = mapped_column(String(16), nullable=False)
     ea_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
     terminal_build: Mapped[str | None] = mapped_column(String(32), nullable=True)
-    connection_status: Mapped[str] = mapped_column(String(24), default="DISCONNECTED", nullable=False)
+    connection_status: Mapped[str] = mapped_column(String(24), default="DISCONNECTED", index=True, nullable=False)
     mt5_trade_allowed: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     last_heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_reconciliation_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -210,6 +212,10 @@ class VPSHeartbeat(Base):
     received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
+    __table_args__ = (
+        Index("ix_vps_heartbeats_account_received", "broker_account_id", "received_at"),
+    )
+
 
 class AccountSnapshot(Base):
     __tablename__ = "account_snapshots"
@@ -231,6 +237,10 @@ class AccountSnapshot(Base):
     current_ask: Mapped[float | None] = mapped_column(Float, nullable=True)
     broker_time_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True, nullable=False)
+
+    __table_args__ = (
+        Index("ix_account_snapshots_account_created", "broker_account_id", "created_at"),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -344,6 +354,10 @@ class AIUsage(Base):
     status: Mapped[str] = mapped_column(String(32), default="SUCCESS", nullable=False)
     error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True, nullable=False)
+
+    __table_args__ = (
+        Index("ix_ai_usage_user_created", "user_id", "created_at"),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -560,6 +574,10 @@ class AIAnalysis(Base):
     valid_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
+    __table_args__ = (
+        Index("ix_ai_analyses_account_mode_created", "broker_account_id", "analysis_mode", "created_at"),
+    )
+
 
 class PendingOrderEvaluation(Base):
     """Auditable history of every Pending Order Auto Re-Analysis cycle (v2.0.2)."""
@@ -745,6 +763,7 @@ class Deal(Base):
 
     __table_args__ = (
         UniqueConstraint("broker_account_id", "broker_deal_ticket", name="uq_deals_account_ticket"),
+        Index("ix_deals_account_deal_time", "broker_account_id", "deal_time_utc"),
     )
 
 
@@ -838,6 +857,10 @@ class AuditLog(Base):
     ip_address: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True, nullable=False)
 
+    __table_args__ = (
+        Index("ix_audit_logs_user_created", "user_id", "created_at"),
+    )
+
 
 class Notification(Base):
     __tablename__ = "notifications"
@@ -857,6 +880,10 @@ class Notification(Base):
     is_read: Mapped[bool] = mapped_column(Boolean, default=False, index=True, nullable=False)
     read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True, nullable=False)
+
+    __table_args__ = (
+        Index("ix_notifications_user_read_created", "user_id", "is_read", "created_at"),
+    )
 
 
 class EANonce(Base):
