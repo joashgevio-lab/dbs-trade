@@ -7,7 +7,7 @@
 
 **INTELLIGENT ANALYSIS · CONTROLLED EXECUTION · BROKER-VERIFIED TRADING**
 
-A Modular AI-Powered Trading Automation Ecosystem
+An AI-Powered Trading Automation Ecosystem Built with Innovation, Technology, and Determination.
 
 [![Platform](https://img.shields.io/badge/PLATFORM-ANDROID%20%7C%20BACKEND%20%7C%20MT5-0B132B?style=for-the-badge)](https://github.com/joashgevio-lab/dbs-trade)
 [![Kotlin](https://img.shields.io/badge/ANDROID-KOTLIN-7F52FF?style=for-the-badge&logo=kotlin&logoColor=white)](https://kotlinlang.org/)
@@ -15,7 +15,92 @@ A Modular AI-Powered Trading Automation Ecosystem
 [![PostgreSQL](https://img.shields.io/badge/DATABASE-POSTGRESQL-4169E1?style=for-the-badge&logo=postgresql&logoColor=white)](https://www.postgresql.org/)
 [![MT5](https://img.shields.io/badge/EXECUTION-METATRADER%205-1C6E8C?style=for-the-badge)](https://www.metatrader5.com/)
 
-[🌐 OFFICIAL WEBSITE](https://dbs-trade.my.id/) • [💻 GITHUB REPOSITORY](https://github.com/joashgevio-lab/dbs-trade) • [📚 DOCUMENTATION](docs/)
+[🌐 OFFICIAL WEBSITE](https://dbs-trade.my.id/) · [💻 GITHUB REPOSITORY](https://github.com/joashgevio-lab/dbs-trade) · [📚 DOCUMENTATION](docs/)
+
+</div>
+
+---
+
+# ☕ CERITA DI BALIK DBS TRADE
+
+## Apa Arti DBS?
+
+**DBS adalah singkatan dari "DI BAWA SANTAI".**
+
+Sebuah nama sederhana yang memiliki cerita dan filosofi tersendiri.
+
+DBS TRADE tidak lahir dari sebuah perusahaan teknologi besar, ruang rapat mewah, ataupun perencanaan bisnis yang rumit.
+
+Semuanya berawal dari hal sederhana: sering ngopi, ngobrol santai, berbagi ide, membahas trading, dan pengalaman menghadapi naik turunnya dunia trading, termasuk momen-momen rungkat.
+
+Dari obrolan santai tersebut, muncul sebuah pemikiran:
+
+*"Daripada hanya terus mencoba trading, bagaimana kalau kita mencoba membangun aplikasi auto trade sendiri?"*
+
+Awalnya mungkin hanya sebuah ide iseng yang muncul di tengah obrolan sambil menikmati kopi. Namun, semakin dibicarakan, semakin menarik untuk dicoba.
+
+Mulailah perjalanan membangun sebuah aplikasi yang mampu melakukan analisis pasar, membaca peluang berdasarkan strategi trading, memanfaatkan kecerdasan buatan (AI), mengelola risiko, hingga terhubung dengan MetaTrader 5 untuk menjalankan sistem perdagangan otomatis.
+
+Tentu saja, perjalanan tersebut tidak selalu mudah.
+
+Ada banyak eksperimen, proses belajar, kesalahan kode, bug yang tidak terduga, debugging berulang kali, konfigurasi server, hingga berbagai tantangan teknis lainnya.
+
+Ada saat ketika program berjalan sesuai harapan, ada pula saat ketika satu masalah selesai tetapi muncul masalah baru.
+
+Namun, semua itu menjadi bagian dari proses.
+
+Dari yang awalnya hanya ide saat ngopi, perlahan mulai dibangun menjadi sebuah proyek teknologi yang memiliki arsitektur, sistem backend, aplikasi Android, integrasi AI, dan Expert Advisor MetaTrader 5.
+
+Dan akhirnya lahirlah **DBS TRADE**.
+
+## ☕ Dari Ngopi, Rungkat, Sampai Membangun Teknologi Sendiri
+
+Perjalanan DBS TRADE memiliki cerita yang tidak bisa dipisahkan dari pengalaman dan kebersamaan.
+
+| Awal Mula | Proses Perjalanan | Hasil Pengembangan |
+|---|---|---|
+| Sering ngopi | Bertukar pikiran dan ide | Konsep aplikasi |
+| Pengalaman trading | Mempelajari strategi | Strategy Engine |
+| Pernah merasakan rungkat | Memikirkan pengendalian risiko | Risk Engine |
+| Ide aplikasi auto trade | Belajar coding dan membangun sistem | Android Control Center |
+| Ingin trading lebih terstruktur | Eksperimen integrasi AI | AI Center |
+| Ingin otomatisasi trading | Mengembangkan integrasi MT5 | DBS TRADE |
+
+## 💡 Filosofi DBS
+
+**"DI BAWA SANTAI, TAPI KALAU SOAL MEMBANGUN IDE, TETAP SERIUS."**
+
+Kami percaya bahwa ide-ide besar tidak selalu harus dimulai dari sesuatu yang besar.
+
+Terkadang, ide tersebut justru muncul dari obrolan sederhana, secangkir kopi, pengalaman, rasa penasaran, dan keinginan untuk mencoba sesuatu yang baru.
+
+Namun, santai bukan berarti asal-asalan.
+
+Terutama dalam dunia trading, diperlukan kedisiplinan, perhitungan, pengendalian risiko, dan sistem yang dapat diandalkan.
+
+Kami tidak ingin hanya membuat aplikasi yang terlihat canggih. Kami ingin terus belajar dan mengembangkan sistem yang memiliki fondasi teknologi, mekanisme pengamanan, serta proses eksekusi yang terstruktur.
+
+Karena pada akhirnya, membangun sebuah aplikasi bukan hanya tentang menulis kode, tetapi juga tentang kesabaran, kerja sama, proses belajar, dan keberanian untuk terus mencoba.
+
+## 🚀 Perjalanan yang Masih Berlanjut
+
+DBS TRADE bukanlah akhir dari sebuah perjalanan, melainkan awal dari sesuatu yang masih terus dikembangkan.
+
+Setiap fitur yang dibuat, setiap bug yang diperbaiki, setiap ide baru yang diuji, dan setiap pembaruan yang dirilis merupakan bagian dari proses menuju sistem yang lebih baik.
+
+Kami menyadari bahwa masih banyak hal yang dapat dikembangkan dan disempurnakan.
+
+Namun, satu hal yang menjadi semangat utama kami adalah membuktikan bahwa ide sederhana yang lahir dari kebersamaan juga dapat berkembang menjadi sebuah karya teknologi.
+
+**Dari secangkir kopi, lahir sebuah ide. Dari sebuah ide, dimulai sebuah perjalanan. Dari perjalanan tersebut, dibangunlah DBS TRADE.**
+
+<div align="center">
+
+### ☕ DBS = DI BAWA SANTAI
+
+**NGOPI JALAN, IDE JALAN, DEVELOPMENT TETAP JALAN.**
+
+*Santai dalam suasana, serius dalam berkarya.*
 
 </div>
 
@@ -33,13 +118,13 @@ The platform combines three primary components:
 
 Initially designed for **XAUUSD (Gold)** with configurable multi-symbol support.
 
-### Our Philosophy
+### Our Mission
 
-> Intelligence in Analysis. Discipline in Risk. Precision in Execution.
+To transform trading automation ideas into a structured, intelligent, and controlled technology ecosystem.
 
-DBS TRADE follows a controlled trading architecture where AI assists the decision process, strategy rules validate market setups, risk controls govern execution, and broker information determines the actual trade state.
+### Our Vision
 
-AI is not granted unrestricted authority over trading operations.
+To continuously develop DBS TRADE into a more advanced trading technology platform through innovation, experimentation, intelligent automation, and disciplined system engineering.
 
 ---
 
@@ -540,7 +625,7 @@ Documentation includes:
 
 ## 🙏 THANKS & ACKNOWLEDGEMENTS
 
-DBS TRADE would like to express our sincere gratitude to everyone who has contributed their time, knowledge, support, collaboration, and dedication throughout the development of this project.
+DBS TRADE ingin menyampaikan rasa terima kasih dan penghargaan yang sebesar-besarnya kepada semua pihak yang telah memberikan waktu, ide, dukungan, tenaga, serta kontribusi selama perjalanan pengembangan proyek ini.
 
 ### SPECIAL THANKS
 
@@ -549,59 +634,42 @@ DBS TRADE would like to express our sincere gratitude to everyone who has contri
 - **DBS TEAM**
 - **DEBUGGING TEAM**
 
-Your contributions, collaboration, ideas, and commitment are an important part of the DBS TRADE journey.
+Terima kasih atas setiap kontribusi, kerja sama, ide, masukan, proses pengembangan, pengujian, dan debugging yang telah menjadi bagian dari perjalanan DBS TRADE.
 
-Every contribution, whether through development, testing, debugging, feedback, or support, helps make this project better.
+Setiap dukungan, sekecil apa pun, memiliki arti dalam proses membangun dan mengembangkan proyek ini.
 
-**Together, We Build. Together, We Innovate. Together, We Move Forward.**
-
-<div align="center">
-
-### DBS TRADE DEVELOPMENT TEAM
-
-*Built with Dedication. Driven by Innovation.*
-
-</div>
+**Bersama Membangun. Bersama Berinovasi. Bersama Melangkah Lebih Jauh.**
 
 ---
 
-## ⚠️ DISCLAIMER
+## ☕ PESAN TERAKHIR DARI DBS
 
-DBS TRADE is software for trading automation and market analysis. It is not a broker, investment adviser, or guarantee of trading performance.
+Setiap proyek pasti memiliki awal cerita.
 
-Trading XAUUSD, forex, and other financial instruments involves substantial financial risk, including the possibility of losing invested capital.
+Cerita kami dimulai dari secangkir kopi, obrolan santai, pengalaman trading, dan sebuah ide yang awalnya mungkin hanya terdengar seperti pembicaraan biasa.
 
-AI analysis, strategy signals, backtesting, and historical performance do not guarantee future results.
+Dari ngopi, muncul ide.
 
-Technical protections cannot eliminate market risk, liquidity risk, connectivity failures, broker-related issues, or execution risks.
+Dari pengalaman rungkat, muncul pemikiran.
 
-Users are responsible for:
+Dari pemikiran, dimulai eksperimen.
 
-- Trading configuration.
-- Broker and account selection.
-- Risk settings.
-- Demo testing.
-- Live trading activation.
-- All trading decisions.
+Dari eksperimen, lahirlah proses coding, debugging, pengujian, dan pembangunan sistem.
 
-**Always test with a demo account before enabling live trading. Never trade money you cannot afford to lose.**
+Sampai akhirnya, ide sederhana tersebut berkembang menjadi sebuah aplikasi trading automation yang kami beri nama **DBS TRADE**.
 
----
+Kami tidak mengklaim bahwa perjalanan ini selalu mudah atau bahwa sistem yang dibangun sudah sempurna.
+
+Masih banyak hal yang perlu dipelajari, diperbaiki, dan dikembangkan.
+
+Namun, kami percaya bahwa sesuatu yang besar dapat dimulai dari hal yang sederhana, selama ada kemauan untuk mencoba, belajar, bekerja sama, dan terus berkembang.
+
+Karena bagi kami, DBS bukan hanya sebuah nama, tetapi juga pengingat tentang bagaimana semuanya bermula.
+
+**DI BAWA SANTAI bukan berarti tidak serius. Justru dari suasana santai, terkadang muncul ide-ide yang tidak pernah terpikirkan sebelumnya.**
 
 <div align="center">
 
-# DBS TRADE
+### ☕ DBS = DI BAWA SANTAI
 
-### BEYOND AUTOMATED TRADING.
-
-**INTELLIGENT ANALYSIS. DISCIPLINED EXECUTION. VERIFIED CONTROL.**
-
-[🌐 OFFICIAL WEBSITE](https://dbs-trade.my.id/)
-
-[💻 GITHUB REPOSITORY](https://github.com/joashgevio-lab/dbs-trade)
-
-**© DBS TRADE — ALL RIGHTS RESERVED.**
-
-*Built with Innovation. Engineered for Control.*
-
-</div>
+**NGOPI JALAN, IDE JALAN, DEVELOP
