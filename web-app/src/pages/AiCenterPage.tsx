@@ -25,13 +25,55 @@ import type {
   FullAIModeStatus,
   PendingEvaluationRecord,
 } from '../types/api';
+import {
+  Button,
+  ConfirmModal,
+  EmptyState,
+  FieldLabel,
+  HeroBanner,
+  InstitutionalSwitch,
+  MetricTile,
+  PageSkeleton,
+  SectionHeader,
+  SegmentedTabs,
+  StatusPill,
+  SurfaceCard,
+  TextInput,
+} from '../components/ui';
 
 interface AiCenterPageProps {
   onGlobalRefresh: () => void;
   onNotify: (msg: string, isError?: boolean) => void;
 }
 
+type AiTab = 'control' | 'providers' | 'history';
+
+const AI_MODES: Array<{
+  id: AIOperatingMode;
+  title: string;
+  tag?: string;
+  desc: string;
+}> = [
+  {
+    id: 'STANDARD',
+    title: 'Standard AI',
+    desc: 'Scanner SMC/ICT mendeteksi setup awal, lalu AI memvalidasi sebelum Pending Limit.',
+  },
+  {
+    id: 'FULL_AI',
+    title: 'Full AI Mode',
+    desc: 'AI menganalisa MTF penuh (M1–D1) dan langsung mengeksekusi BUY/SELL NOW saat Market Exec ON.',
+  },
+  {
+    id: 'HYBRID',
+    title: 'Hybrid AI',
+    tag: 'Recommended',
+    desc: 'Opsi A: Scanner menyaring market datar (0 token), lalu Full AI menganalisa & mengeksekusi saat struktur valid.',
+  },
+];
+
 export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onNotify }) => {
+  const [activeTab, setActiveTab] = useState<AiTab>('control');
   const [providers, setProviders] = useState<AIProviderItem[]>([]);
   const [creds, setCreds] = useState<AICredentialItem[]>([]);
   const [models, setModels] = useState<AIModelItem[]>([]);
@@ -47,8 +89,9 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
   const [monthlyBudget, setMonthlyBudget] = useState('10');
   const [dailyLimit, setDailyLimit] = useState('100');
   const [busy, setBusy] = useState(false);
+  const [deleteCredTarget, setDeleteCredTarget] = useState<AICredentialItem | null>(null);
 
-  // v2.0.4 AI Master Switch, 3-Mode Selector (STANDARD / FULL_AI / HYBRID) & Full AI state
+  // v2.0.4/v2.0.5 Master Switch, 3-Mode Selector & Full AI config
   const [initialLoaded, setInitialLoaded] = useState(false);
   const [fullAiStatus, setFullAiStatus] = useState<FullAIModeStatus | null>(null);
   const [fullAiHistory, setFullAiHistory] = useState<FullAIAnalysisRecord[]>([]);
@@ -74,8 +117,8 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
         dbsApi.aiUsage(),
         dbsApi.aiCost(),
         dbsApi.fullAiStatus().catch(() => null),
-        dbsApi.fullAiHistory(15).catch(() => [] as FullAIAnalysisRecord[]),
-        dbsApi.pendingEvaluations(15).catch(() => [] as PendingEvaluationRecord[]),
+        dbsApi.fullAiHistory(20).catch(() => [] as FullAIAnalysisRecord[]),
+        dbsApi.pendingEvaluations(20).catch(() => [] as PendingEvaluationRecord[]),
       ]);
       setProviders(p);
       setCreds(c);
@@ -108,17 +151,24 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
     }
   };
 
+  useEffect(() => {
+    void loadAll();
+  }, []);
+
   const handleSaveFullAiConfig = async (overrides?: {
     ai_enabled?: boolean;
     ai_operating_mode?: AIOperatingMode;
   }) => {
+    if (busy) return;
     setBusy(true);
     try {
       const nextEnabled = overrides?.ai_enabled ?? aiEnabled;
       const nextMode = overrides?.ai_operating_mode ?? aiMode;
       const nextFullOn = nextMode === 'FULL_AI' || nextMode === 'HYBRID';
       const parsedMinConf = Number(minConfidence);
-      const safeMinConf = Number.isFinite(parsedMinConf) ? Math.max(0, Math.min(100, parsedMinConf)) : 65;
+      const safeMinConf = Number.isFinite(parsedMinConf)
+        ? Math.max(0, Math.min(100, parsedMinConf))
+        : 65;
       await dbsApi.updateFullAiConfig({
         ai_enabled: nextEnabled,
         ai_operating_mode: nextMode,
@@ -134,14 +184,13 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
       setAiEnabled(nextEnabled);
       setAiMode(nextMode);
       setLiveMktPhrase('');
-      const modeDesc =
-        !nextEnabled
-          ? 'AI Center DINONAKTIFKAN (PAUSED — 0 token, API key tetap tersimpan).'
-          : nextMode === 'HYBRID'
-            ? `Mode FULL AI + STANDARD (Hybrid Opsi A) aktif — Min Conf ${safeMinConf}%, Market Exec ${marketExecEnabled ? 'ON' : 'OFF'}.`
-            : nextMode === 'FULL_AI'
-              ? `FULL AI MODE aktif — Min Conf ${safeMinConf}%, Market Exec ${marketExecEnabled ? 'ON' : 'OFF'}.`
-              : 'Mode STANDARD (Scanner + AI Konfirmasi) aktif.';
+      const modeDesc = !nextEnabled
+        ? 'AI Center DINONAKTIFKAN (PAUSED — 0 token, API key tetap tersimpan).'
+        : nextMode === 'HYBRID'
+          ? `Mode Hybrid AI (Opsi A) aktif — Min Conf ${safeMinConf}%, Market Exec ${marketExecEnabled ? 'ON' : 'OFF'}.`
+          : nextMode === 'FULL_AI'
+            ? `Full AI Mode aktif — Min Conf ${safeMinConf}%, Market Exec ${marketExecEnabled ? 'ON' : 'OFF'}.`
+            : 'Mode Standard AI (Scanner + AI Konfirmasi) aktif.';
       onNotify(modeDesc);
       await loadAll();
       onGlobalRefresh();
@@ -153,6 +202,7 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
   };
 
   const handleRunFullAiNow = async () => {
+    if (analyzing || busy) return;
     setAnalyzing(true);
     try {
       const res = await dbsApi.runFullAiAnalyze();
@@ -167,12 +217,9 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
     }
   };
 
-  useEffect(() => {
-    void loadAll();
-  }, []);
-
   const handleSaveKey = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (busy) return;
     setBusy(true);
     try {
       await dbsApi.createAiCredential({
@@ -191,7 +238,24 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
     }
   };
 
+  const handleConfirmDeleteCred = async () => {
+    if (!deleteCredTarget || busy) return;
+    setBusy(true);
+    try {
+      await dbsApi.deleteAiCredential(deleteCredTarget.id);
+      onNotify(`Kredensial "${deleteCredTarget.label}" berhasil dihapus.`);
+      setDeleteCredTarget(null);
+      await loadAll();
+      onGlobalRefresh();
+    } catch (err) {
+      onNotify((err as Error).message, true);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleTest = async (credId: string) => {
+    if (busy) return;
     setBusy(true);
     try {
       const res = await dbsApi.testAiConnection(credId);
@@ -210,6 +274,7 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
   };
 
   const handleRefreshCatalog = async (providerSlug: string, credId: string) => {
+    if (busy) return;
     setBusy(true);
     try {
       const res = await dbsApi.refreshAiModels(providerSlug, credId);
@@ -229,6 +294,7 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
       onNotify('Tambahkan kredensial BYOK terlebih dahulu.', true);
       return;
     }
+    if (busy) return;
     setBusy(true);
     try {
       await dbsApi.updateAiActiveConfig({
@@ -250,704 +316,861 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
     }
   };
 
-  const providerModels = models.filter((m) => m.provider_slug === selectedProvider);
-
   if (!initialLoaded) {
-    return (
-      <div className="dbs-card p-8 text-center text-xs text-[#8998AC]">
-        Memuat konfigurasi AI Center v2.0.4...
-      </div>
-    );
+    return <PageSkeleton cards={4} />;
   }
+
+  const providerModels = models.filter((m) => m.provider_slug === selectedProvider);
+  const providerList =
+    providers.length > 0
+      ? providers
+      : [
+          { slug: 'openai', display_name: 'OpenAI' },
+          { slug: 'gemini', display_name: 'Google Gemini' },
+          { slug: 'anthropic', display_name: 'Anthropic Claude' },
+          { slug: 'deepseek', display_name: 'DeepSeek' },
+          { slug: 'openrouter', display_name: 'OpenRouter' },
+          { slug: 'custom', display_name: 'Custom OpenAI-Compatible' },
+        ];
 
   return (
     <div className="space-y-4">
-      <div className="dbs-card-gold p-4 flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="font-display text-lg font-extrabold text-[#F0F4F8] flex items-center gap-2">
-            <BrainCircuit className="h-5 w-5 text-[#19C7C8]" /> AI Center (v2.0.4 — Master Control &amp; BYOK)
-          </h1>
-          <p className="text-xs text-[#8998AC]">
-            Kontrol penuh: Toggle AI Aktif ON/OFF, Mode Standard, Full AI Mode, atau Hybrid (Full AI + Standard Opsi A).
-          </p>
-        </div>
-        <div className="text-xs tabular-nums flex items-center gap-2 flex-wrap">
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => void handleSaveFullAiConfig({ ai_enabled: !aiEnabled })}
-            className={`rounded-lg border px-3 py-1 font-extrabold transition ${
-              aiEnabled
-                ? 'border-[#16C784]/60 bg-[#16C784]/20 text-[#16C784]'
-                : 'border-[#EA5B62]/60 bg-[#EA5B62]/20 text-[#EA5B62]'
-            }`}
-          >
-            {aiEnabled ? 'AI AKTIF: ON' : 'AI AKTIF: OFF (PAUSED)'}
-          </button>
-          <span
-            className={`rounded-lg border px-2.5 py-1 font-bold ${
-              !aiEnabled
-                ? 'border-[#EA5B62]/45 bg-[#EA5B62]/10 text-[#EA5B62]'
-                : aiMode === 'HYBRID'
-                  ? 'border-[#19C7C8]/50 bg-[#19C7C8]/15 text-[#19C7C8]'
-                  : aiMode === 'FULL_AI'
-                    ? 'border-[#16C784]/50 bg-[#16C784]/15 text-[#16C784]'
-                    : 'border-[rgba(145,170,200,0.25)] bg-[#0B1422] text-[#8998AC]'
-            }`}
-          >
-            {aiMode === 'HYBRID'
-              ? 'MODE: FULL AI + STANDARD'
-              : aiMode === 'FULL_AI'
-                ? 'MODE: FULL AI'
-                : 'MODE: STANDARD'}
-          </span>
-          <span className="rounded-lg border border-[#D6AE63]/45 bg-[#D6AE63]/15 px-3 py-1 font-bold text-[#D6AE63]">
-            Aktif: {activeCfg?.provider_slug?.toUpperCase() || 'BELUM DIPILIH'} / {activeCfg?.model_id || '—'}
-          </span>
+      {/* Persistent Top Hero with Master AI Switch ALWAYS Accessible */}
+      <HeroBanner
+        icon={<BrainCircuit className="h-5 w-5" />}
+        title="AI Center — Master Control & BYOK"
+        subtitle="Kontrol penuh AI Aktif ON/OFF (0 token saat OFF), 3-Mode AI (Standard, Full AI, Hybrid Opsi A), dan manajemen provider BYOK."
+        badge={
+          <StatusPill tone={!aiEnabled ? 'negative' : aiMode === 'HYBRID' ? 'teal' : 'gold'}>
+            {!aiEnabled
+              ? 'PAUSED'
+              : aiMode === 'HYBRID'
+                ? 'HYBRID AI'
+                : aiMode === 'FULL_AI'
+                  ? 'FULL AI'
+                  : 'STANDARD'}
+          </StatusPill>
+        }
+        actions={
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="flex items-center gap-2 rounded-xl border border-[rgba(148,176,212,0.18)] bg-[#070D18] px-3 py-1.5">
+              <span className="text-[11px] font-semibold text-[#92A4BC]">AI Master</span>
+              <InstitutionalSwitch
+                checked={aiEnabled}
+                loading={busy}
+                activeLabel="ON"
+                inactiveLabel="OFF"
+                onChange={(next) => void handleSaveFullAiConfig({ ai_enabled: next })}
+              />
+            </div>
+            <Button
+              variant="gold"
+              size="sm"
+              loading={analyzing}
+              disabled={busy || !aiEnabled}
+              icon={<Play className="h-3.5 w-3.5" />}
+              onClick={() => void handleRunFullAiNow()}
+            >
+              {!aiEnabled ? 'AI Sedang OFF' : analyzing ? 'Menganalisis...' : 'Analisis Sekarang'}
+            </Button>
+          </div>
+        }
+      />
+
+      {/* Segmented Navigation Bar with Live Status Indicators */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <SegmentedTabs
+          activeId={activeTab}
+          onChange={setActiveTab}
+          items={[
+            {
+              id: 'control',
+              label: 'AI Control & Mode',
+              icon: <Sparkles className="h-3.5 w-3.5" />,
+              statusDot: aiEnabled ? 'positive' : 'negative',
+            },
+            {
+              id: 'providers',
+              label: 'Providers & Models',
+              icon: <KeyRound className="h-3.5 w-3.5" />,
+              badge: creds.length,
+              statusDot: activeCfg?.model_id ? 'gold' : 'warning',
+            },
+            {
+              id: 'history',
+              label: 'Decision History',
+              icon: <Clock className="h-3.5 w-3.5" />,
+              badge: fullAiHistory.length + pendingEvals.length,
+            },
+          ]}
+        />
+
+        <div className="flex items-center gap-2 flex-wrap text-[11px] font-mono-num">
+          <StatusPill tone="gold">
+            Model: {activeCfg?.provider_slug?.toUpperCase() || '—'} / {activeCfg?.model_id || 'Belum Dipilih'}
+          </StatusPill>
         </div>
       </div>
 
-      {/* v2.0.4 AI Mode Control, Breakdown & Monitor */}
-      {fullAiStatus && (
+      {/* TAB 1: AI CONTROL & MODE */}
+      {activeTab === 'control' && (
         <div className="space-y-4">
-          <div className="dbs-card p-4 space-y-4 border-[#19C7C8]/30">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <h2 className="font-display text-sm font-extrabold text-[#19C7C8] flex items-center gap-2">
-                  <Sparkles className="h-4 w-4 text-[#D6AE63]" /> AI EXECUTION &amp; ANALYSIS CONTROL (v2.0.4 — {fullAiStatus.symbol})
-                </h2>
-                <p className="text-[11px] text-[#8998AC]">
-                  Pilih toggle AI Aktif, Mode Standard / Full AI / Hybrid (Full AI + Standard Opsi A), dan Direct Market Execution (BUY_NOW / SELL_NOW).
-                </p>
-              </div>
-              <button
-                type="button"
-                disabled={analyzing || busy || !aiEnabled}
-                onClick={handleRunFullAiNow}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-[#D6AE63] px-3.5 py-2 text-xs font-extrabold text-[#070D17] hover:bg-[#D6AE63]/90 disabled:opacity-50"
-              >
-                <Play className="h-3.5 w-3.5" />
-                {!aiEnabled
-                  ? 'AI Sedang OFF'
-                  : analyzing
-                    ? 'Menganalisis...'
-                    : 'Jalankan Analisis AI Sekarang'}
-              </button>
-            </div>
+          {/* Usage & Cost KPI Strip */}
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+            <MetricTile
+              compact
+              label="Requests (30d)"
+              value={String(usage?.total_requests ?? 0)}
+              sublabel={`Cache hits: ${usage?.cache_hits ?? 0}`}
+            />
+            <MetricTile
+              compact
+              label="Total Tokens"
+              value={(usage?.total_tokens ?? 0).toLocaleString()}
+              tone="teal"
+              sublabel={`Avg latency: ${usage?.avg_latency_ms ?? 0} ms`}
+            />
+            <MetricTile
+              compact
+              label="Est. Biaya Bulan Ini"
+              value={`$${(cost?.monthly_estimated_cost_usd ?? 0).toFixed(4)}`}
+              tone="gold"
+              sublabel={`Budget: $${(cost?.monthly_budget_usd ?? 10).toFixed(2)}`}
+            />
+            <MetricTile
+              compact
+              label="Budget Hard-Stop"
+              value={cost?.hard_stop_triggered ? 'TRIGGERED' : 'ARMED & SAFE'}
+              tone={cost?.hard_stop_triggered ? 'negative' : 'positive'}
+              sublabel={`Errors: ${usage?.error_count ?? 0}`}
+            />
+          </div>
 
-            {/* Safety Status Bar */}
-            <div className="flex flex-wrap gap-2 text-[11px] tabular-nums">
-              <span
-                className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 font-semibold ${
-                  fullAiStatus.safety_status.risk_engine_active
-                    ? 'border-[#16C784]/40 bg-[#16C784]/10 text-[#16C784]'
-                    : 'border-[#EA5B62]/40 bg-[#EA5B62]/10 text-[#EA5B62]'
-                }`}
-              >
-                <ShieldCheck className="h-3.5 w-3.5" />
-                Risk Engine: {fullAiStatus.safety_status.risk_engine_active ? 'AKTIF' : 'BELUM DIKONFIRMASI'}
-              </span>
-              <span className="inline-flex items-center gap-1 rounded-lg border border-[rgba(145,170,200,0.2)] bg-[#0B1422] px-2.5 py-1 font-semibold text-[#F0F4F8]">
-                <Activity className="h-3.5 w-3.5 text-[#19C7C8]" />
-                Cycle Lock: {fullAiStatus.safety_status.single_active_cycle_lock}
-              </span>
-              <span
-                className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 font-semibold ${
-                  fullAiStatus.safety_status.reconciliation_status === 'OK'
-                    ? 'border-[#16C784]/40 bg-[#16C784]/10 text-[#16C784]'
-                    : 'border-[#E8B85C]/40 bg-[#E8B85C]/10 text-[#E8B85C]'
-                }`}
-              >
-                MT5 EA: {fullAiStatus.safety_status.mt5_ea_status} / Reconcile: {fullAiStatus.safety_status.reconciliation_status}
-              </span>
-              <span
-                className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 font-semibold ${
-                  fullAiStatus.safety_status.market_execution_allowed_now
-                    ? 'border-[#E8B85C]/50 bg-[#E8B85C]/15 text-[#E8B85C]'
-                    : 'border-[rgba(145,170,200,0.2)] bg-[#0B1422] text-[#8998AC]'
-                }`}
-              >
-                Market Exec (BUY_NOW/SELL_NOW): {fullAiStatus.safety_status.market_execution_allowed_now ? 'OPT-IN ON' : 'OFF (Limit Only)'}
-              </span>
-            </div>
-
-            {/* Config Controls (v2.0.4: Master AI Toggle + 3 Modes + Market Execution + Params) */}
-            <div className="grid grid-cols-1 md:grid-cols-12 gap-3 rounded-xl border border-[rgba(145,170,200,0.14)] bg-[#0B1422] p-3.5 text-xs">
-              <div className="md:col-span-12 grid grid-cols-1 sm:grid-cols-4 gap-2 pb-2 border-b border-[rgba(145,170,200,0.12)]">
-                <button
-                  type="button"
-                  onClick={() => setAiEnabled((v) => !v)}
-                  className={`rounded-xl border p-2.5 text-left transition ${
-                    aiEnabled
-                      ? 'border-[#16C784] bg-[#16C784]/15 text-[#16C784]'
-                      : 'border-[#EA5B62] bg-[#EA5B62]/15 text-[#EA5B62]'
-                  }`}
-                >
-                  <div className="font-extrabold text-xs">{aiEnabled ? '● AI Aktif: ON' : '○ AI Aktif: OFF'}</div>
-                  <div className="text-[10px] text-[#B7C4D6] mt-0.5">
-                    {aiEnabled ? 'AI aktif menganalisa sesuai mode' : 'Pause AI (0 token, API key aman)'}
+          {fullAiStatus && (
+            <SurfaceCard padding="lg" className="space-y-4">
+              <SectionHeader
+                icon={<Sparkles className="h-4 w-4" />}
+                title={`Mode Operasi & Parameter Eksekusi (${fullAiStatus.symbol})`}
+                subtitle="Perubahan mode dan parameter disimpan langsung di backend dan berlaku segera."
+                right={
+                  <div className="flex flex-wrap gap-1.5">
+                    <StatusPill
+                      tone={fullAiStatus.safety_status.risk_engine_active ? 'positive' : 'negative'}
+                      icon={<ShieldCheck className="h-3 w-3" />}
+                    >
+                      Risk: {fullAiStatus.safety_status.risk_engine_active ? 'AKTIF' : 'OFF/UNCONF'}
+                    </StatusPill>
+                    <StatusPill tone="teal" icon={<Activity className="h-3 w-3" />}>
+                      Lock: {fullAiStatus.safety_status.single_active_cycle_lock}
+                    </StatusPill>
+                    <StatusPill
+                      tone={fullAiStatus.safety_status.reconciliation_status === 'OK' ? 'positive' : 'warning'}
+                    >
+                      MT5: {fullAiStatus.safety_status.mt5_ea_status}
+                    </StatusPill>
                   </div>
-                </button>
-                {(
-                  [
-                    {
-                      id: 'STANDARD' as AIOperatingMode,
-                      title: 'Standard Mode',
-                      desc: 'Scanner dulu → AI konfirmasi (Limit)',
-                    },
-                    {
-                      id: 'FULL_AI' as AIOperatingMode,
-                      title: 'Full AI Mode',
-                      desc: 'AI analisa MTF penuh → BUY/SELL NOW',
-                    },
-                    {
-                      id: 'HYBRID' as AIOperatingMode,
-                      title: 'Full AI + Standard',
-                      desc: 'Opsi A: Scanner filter → Full AI eksekusi',
-                    },
-                  ] as const
-                ).map((m) => (
-                  <button
-                    key={m.id}
-                    type="button"
-                    onClick={() => {
-                      setAiMode(m.id);
-                    }}
-                    className={`rounded-xl border p-2.5 text-left transition ${
-                      aiMode === m.id
-                        ? 'border-[#D6AE63] bg-[#D6AE63]/18 text-[#D6AE63]'
-                        : 'border-[rgba(145,170,200,0.16)] bg-[#070D17] text-[#8998AC] hover:border-[#19C7C8]/40'
-                    }`}
-                  >
-                    <div className="font-extrabold text-xs">{m.title}</div>
-                    <div className="text-[10px] text-[#B7C4D6] mt-0.5">{m.desc}</div>
-                  </button>
-                ))}
+                }
+              />
+
+              {/* 3-Mode Selector Cards */}
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                {AI_MODES.map((m) => {
+                  const selected = aiMode === m.id;
+                  return (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() => setAiMode(m.id)}
+                      className={`rounded-xl border p-3.5 text-left transition cursor-pointer space-y-1.5 ${
+                        selected
+                          ? 'border-[#D8B268] bg-gradient-to-br from-[#D8B268]/18 via-[#1A2B45] to-[#0F192B] shadow-md'
+                          : 'border-[rgba(148,176,212,0.16)] bg-[#070D18] hover:border-[#D8B268]/40'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span
+                          className={`font-display text-sm font-extrabold ${
+                            selected ? 'text-[#F0C985]' : 'text-[#EEF3F9]'
+                          }`}
+                        >
+                          {m.title}
+                        </span>
+                        {m.tag && <StatusPill tone="teal">{m.tag}</StatusPill>}
+                      </div>
+                      <p className="text-[11px] text-[#92A4BC] leading-relaxed">{m.desc}</p>
+                    </button>
+                  );
+                })}
               </div>
 
-              <div className="md:col-span-4 space-y-2">
-                <label className="flex items-center gap-2 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={marketExecEnabled}
-                    onChange={(e) => setMarketExecEnabled(e.target.checked)}
-                    className="h-4 w-4 accent-[#E8B85C]"
-                  />
-                  <span className="font-semibold text-[#E8B85C]">
-                    Direct Market Execution (BUY_NOW / SELL_NOW)
-                  </span>
-                </label>
-                <p className="text-[10px] text-[#8998AC]">
-                  Saat aktif, Full AI / Hybrid langsung open BUY_NOW atau SELL_NOW (tanpa pending limit &amp; tanpa cancel).
-                </p>
-                {marketExecEnabled && fullAiStatus.environment === 'LIVE' && (
-                  <div className="space-y-1.5 rounded-lg border border-[#EA5B62]/45 bg-[#EA5B62]/10 p-2.5">
-                    <label className="flex items-center gap-1.5 text-[11px] text-[#F0F4F8]">
-                      <input
-                        type="checkbox"
-                        checked={liveMktConfirm}
-                        onChange={(e) => setLiveMktConfirm(e.target.checked)}
-                        className="accent-[#EA5B62]"
-                      />
-                      Saya memahami risiko Market Execution pada akun LIVE
-                    </label>
-                    <input
-                      value={liveMktPhrase}
-                      onChange={(e) => setLiveMktPhrase(e.target.value)}
-                      placeholder="Ketik: ENABLE LIVE MARKET EXECUTION"
-                      className="w-full rounded-lg border border-[#EA5B62]/40 bg-[#070D17] px-2.5 py-1.5 text-[11px] text-[#F0F4F8]"
+              {/* Execution Settings Grid */}
+              <div className="grid grid-cols-1 md:grid-cols-12 gap-4 rounded-xl border border-[rgba(148,176,212,0.14)] bg-[#070D18] p-4">
+                <div className="md:col-span-5 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <p className="text-xs font-bold text-[#F0C985]">
+                        Direct Market Execution (BUY_NOW / SELL_NOW)
+                      </p>
+                      <p className="text-[11px] text-[#92A4BC] mt-0.5">
+                        Saat aktif, Full AI / Hybrid langsung open market order tanpa pending limit &amp; tanpa cancel.
+                      </p>
+                    </div>
+                    <InstitutionalSwitch
+                      checked={marketExecEnabled}
+                      tone="gold"
+                      onChange={setMarketExecEnabled}
                     />
                   </div>
-                )}
-              </div>
 
-              <div className="md:col-span-2">
-                <label className="block text-[11px] text-[#D6AE63] font-semibold mb-1">
-                  Min Confidence (%)
-                </label>
-                <input
-                  type="number"
-                  min={0}
-                  max={100}
-                  value={minConfidence}
-                  onChange={(e) => setMinConfidence(e.target.value)}
-                  placeholder="0 = tanpa batas"
-                  className="w-full rounded-lg border border-[#D6AE63]/40 bg-[#070D17] px-2.5 py-1.5 text-[#F0F4F8] tabular-nums"
-                />
-                <p className="mt-1 text-[10px] text-[#8998AC]">0 = langsung open sinyal AI</p>
-              </div>
-              <div className="md:col-span-2">
-                <label className="block text-[11px] text-[#8998AC] mb-1">Max Modify Pending</label>
-                <input
-                  type="number"
-                  min={0}
-                  max={10}
-                  value={maxMods}
-                  onChange={(e) => setMaxMods(e.target.value)}
-                  className="w-full rounded-lg border border-[rgba(145,170,200,0.2)] bg-[#070D17] px-2.5 py-1.5 text-[#F0F4F8] tabular-nums"
-                />
-              </div>
-              <div className="md:col-span-2">
-                <label className="block text-[11px] text-[#8998AC] mb-1">Cooldown Re-Eval (dtk)</label>
-                <input
-                  type="number"
-                  min={30}
-                  max={3600}
-                  value={cooldownSec}
-                  onChange={(e) => setCooldownSec(e.target.value)}
-                  className="w-full rounded-lg border border-[rgba(145,170,200,0.2)] bg-[#070D17] px-2.5 py-1.5 text-[#F0F4F8] tabular-nums"
-                />
-              </div>
-              <div className="md:col-span-2">
-                <label className="block text-[11px] text-[#8998AC] mb-1">Max Slippage (pts)</label>
-                <input
-                  type="number"
-                  min={1}
-                  max={1000}
-                  value={maxSlippage}
-                  onChange={(e) => setMaxSlippage(e.target.value)}
-                  className="w-full rounded-lg border border-[rgba(145,170,200,0.2)] bg-[#070D17] px-2.5 py-1.5 text-[#F0F4F8] tabular-nums"
-                />
-              </div>
-              <div className="md:col-span-12 flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[rgba(145,170,200,0.1)]">
-                <p className="text-[11px] text-[#8998AC]">
-                  Single Cycle Lock aktif: jika sudah ada posisi terbuka di MT5, AI otomatis menunggu posisi close sebelum analisa &amp; entry berikutnya (0 token saat posisi berjalan).
-                </p>
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => void handleSaveFullAiConfig()}
-                  className="rounded-xl bg-[#19C7C8] px-5 py-2 text-xs font-extrabold text-[#070D17] hover:bg-[#19C7C8]/90 disabled:opacity-50"
-                >
-                  Simpan Mode AI
-                </button>
-              </div>
-            </div>
-
-            {/* Latest AI Analysis Breakdown + Active Pending Re-Analysis Monitor */}
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-              <div className="lg:col-span-7 rounded-xl border border-[rgba(145,170,200,0.14)] bg-[#0B1422] p-3.5 space-y-2.5 text-xs">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-bold text-[#F0F4F8]">AI Market Analysis Breakdown Terbaru</span>
-                  {fullAiStatus.latest_analysis && (
-                    <span className="rounded-md bg-[#19C7C8]/15 border border-[#19C7C8]/40 px-2 py-0.5 text-[11px] font-bold text-[#19C7C8]">
-                      {fullAiStatus.latest_analysis.decision} • {fullAiStatus.latest_analysis.confidence.toFixed(0)}%
-                    </span>
+                  {marketExecEnabled && fullAiStatus.environment === 'LIVE' && (
+                    <div className="space-y-2 rounded-xl border border-[#F0525A]/50 bg-[#F0525A]/10 p-3">
+                      <label className="flex items-start gap-2 text-[11px] text-[#EEF3F9] cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={liveMktConfirm}
+                          onChange={(e) => setLiveMktConfirm(e.target.checked)}
+                          className="mt-0.5 accent-[#F0525A]"
+                        />
+                        <span>Saya memahami risiko Direct Market Execution pada akun LIVE</span>
+                      </label>
+                      <TextInput
+                        value={liveMktPhrase}
+                        onChange={(e) => setLiveMktPhrase(e.target.value)}
+                        placeholder="Ketik: ENABLE LIVE MARKET EXECUTION"
+                      />
+                    </div>
                   )}
                 </div>
 
-                {!fullAiStatus.latest_analysis ? (
-                  <p className="text-[#8998AC] py-4 text-center">
-                    Belum ada hasil FULL AI ANALYSIS. Tekan <strong>Jalankan Analisis AI Sekarang</strong> setelah candle MT5 tersinkron.
+                <div className="md:col-span-7 grid grid-cols-2 sm:grid-cols-4 gap-3">
+                  <div>
+                    <FieldLabel hint="0–100%">Min Confidence</FieldLabel>
+                    <TextInput
+                      type="number"
+                      mono
+                      min={0}
+                      max={100}
+                      value={minConfidence}
+                      onChange={(e) => setMinConfidence(e.target.value)}
+                    />
+                    <input
+                      type="range"
+                      min={0}
+                      max={100}
+                      value={Math.max(0, Math.min(100, Number(minConfidence) || 0))}
+                      onChange={(e) => setMinConfidence(e.target.value)}
+                      className="mt-1.5 w-full accent-[#D8B268] cursor-pointer"
+                    />
+                  </div>
+                  <div>
+                    <FieldLabel hint="1–1000">Max Slippage (pts)</FieldLabel>
+                    <TextInput
+                      type="number"
+                      mono
+                      min={1}
+                      max={1000}
+                      value={maxSlippage}
+                      onChange={(e) => setMaxSlippage(e.target.value)}
+                    />
+                  </div>
+                  <div>
+                    <FieldLabel hint="30–3600">Cooldown (dtk)</FieldLabel>
+                    <TextInput
+                      type="number"
+                      mono
+                      min={30}
+                      max={3600}
+                      value={cooldownSec}
+                      onChange={(e) => setCooldownSec(e.target.value)}
+                    />
+                  </div>
+                  <div>
+                    <FieldLabel hint="0–10">Max Modify</FieldLabel>
+                    <TextInput
+                      type="number"
+                      mono
+                      min={0}
+                      max={10}
+                      value={maxMods}
+                      onChange={(e) => setMaxMods(e.target.value)}
+                    />
+                  </div>
+                </div>
+
+                <div className="md:col-span-12 flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-[rgba(148,176,212,0.1)]">
+                  <p className="text-[11px] text-[#92A4BC]">
+                    Single Cycle Lock aktif: saat posisi terbuka di MT5, AI otomatis menunggu posisi close (0 token terpakai).
                   </p>
+                  <Button variant="gold" size="sm" loading={busy} onClick={() => void handleSaveFullAiConfig()}>
+                    Simpan Pengaturan Mode AI
+                  </Button>
+                </div>
+              </div>
+
+              {/* Latest AI Market Analysis Breakdown */}
+              <div className="rounded-xl border border-[rgba(148,176,212,0.14)] bg-[#070D18] p-4 space-y-3">
+                <SectionHeader
+                  title="AI Market Analysis Breakdown Terbaru"
+                  right={
+                    fullAiStatus.latest_analysis && (
+                      <StatusPill
+                        tone={
+                          fullAiStatus.latest_analysis.decision.includes('BUY')
+                            ? 'positive'
+                            : fullAiStatus.latest_analysis.decision.includes('SELL')
+                              ? 'negative'
+                              : 'teal'
+                        }
+                      >
+                        {fullAiStatus.latest_analysis.decision} •{' '}
+                        {fullAiStatus.latest_analysis.confidence.toFixed(0)}%
+                      </StatusPill>
+                    )
+                  }
+                />
+
+                {!fullAiStatus.latest_analysis ? (
+                  <EmptyState
+                    compact
+                    title="Belum ada hasil analisis AI"
+                    description="Tekan 'Analisis Sekarang' di kanan atas setelah candle MT5 tersinkronisasi."
+                  />
                 ) : (
                   <>
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 tabular-nums">
-                      <div className="rounded-lg bg-[#070D17] p-2">
-                        <p className="text-[10px] text-[#8998AC]">Bias / Kondisi</p>
-                        <p className="font-bold text-[#F0F4F8]">
-                          {fullAiStatus.latest_analysis.market_bias} / {fullAiStatus.latest_analysis.market_condition}
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs font-mono-num">
+                      <div className="rounded-lg border border-[rgba(148,176,212,0.1)] bg-[#0F192B] p-2.5">
+                        <p className="text-[10px] text-[#64768E]">Bias / Kondisi</p>
+                        <p className="font-bold text-[#EEF3F9] mt-0.5">
+                          {fullAiStatus.latest_analysis.market_bias} /{' '}
+                          {fullAiStatus.latest_analysis.market_condition}
                         </p>
                       </div>
-                      <div className="rounded-lg bg-[#070D17] p-2">
-                        <p className="text-[10px] text-[#8998AC]">Entry / TF</p>
-                        <p className="font-bold text-[#D6AE63]">
-                          {fullAiStatus.latest_analysis.entry_price ?? '—'} ({fullAiStatus.latest_analysis.timeframe})
+                      <div className="rounded-lg border border-[rgba(148,176,212,0.1)] bg-[#0F192B] p-2.5">
+                        <p className="text-[10px] text-[#64768E]">Entry / TF</p>
+                        <p className="font-bold text-[#F0C985] mt-0.5">
+                          {fullAiStatus.latest_analysis.entry_price ?? '—'} (
+                          {fullAiStatus.latest_analysis.timeframe})
                         </p>
                       </div>
-                      <div className="rounded-lg bg-[#070D17] p-2">
-                        <p className="text-[10px] text-[#8998AC]">SL / TP</p>
-                        <p className="font-bold text-[#F0F4F8]">
-                          {fullAiStatus.latest_analysis.stop_loss ?? '—'} / {fullAiStatus.latest_analysis.take_profit ?? '—'}
+                      <div className="rounded-lg border border-[rgba(148,176,212,0.1)] bg-[#0F192B] p-2.5">
+                        <p className="text-[10px] text-[#64768E]">SL / TP</p>
+                        <p className="font-bold text-[#EEF3F9] mt-0.5">
+                          <span className="text-[#F0525A]">
+                            {fullAiStatus.latest_analysis.stop_loss ?? '—'}
+                          </span>{' '}
+                          /{' '}
+                          <span className="text-[#16C784]">
+                            {fullAiStatus.latest_analysis.take_profit ?? '—'}
+                          </span>
                         </p>
                       </div>
-                      <div className="rounded-lg bg-[#070D17] p-2">
-                        <p className="text-[10px] text-[#8998AC]">R:R / Risk</p>
-                        <p className="font-bold text-[#16C784]">
-                          {fullAiStatus.latest_analysis.risk_reward ? `${fullAiStatus.latest_analysis.risk_reward}R` : '—'} • {fullAiStatus.latest_analysis.risk_status || '—'}
+                      <div className="rounded-lg border border-[rgba(148,176,212,0.1)] bg-[#0F192B] p-2.5">
+                        <p className="text-[10px] text-[#64768E]">R:R / Risk Status</p>
+                        <p className="font-bold text-[#16C784] mt-0.5">
+                          {fullAiStatus.latest_analysis.risk_reward
+                            ? `${fullAiStatus.latest_analysis.risk_reward}R`
+                            : '—'}{' '}
+                          • {fullAiStatus.latest_analysis.risk_status || '—'}
                         </p>
                       </div>
                     </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[11px] text-[#B7C4D6]">
-                      <div><strong className="text-[#19C7C8]">SMC:</strong> {fullAiStatus.latest_analysis.analysis?.smc || '—'}</div>
-                      <div><strong className="text-[#19C7C8]">ICT:</strong> {fullAiStatus.latest_analysis.analysis?.ict || '—'}</div>
-                      <div><strong className="text-[#19C7C8]">CISD:</strong> {fullAiStatus.latest_analysis.analysis?.cisd || '—'}</div>
-                      <div><strong className="text-[#19C7C8]">MTF:</strong> {fullAiStatus.latest_analysis.analysis?.mtf_alignment || '—'}</div>
-                      <div><strong className="text-[#D6AE63]">Volatilitas:</strong> {fullAiStatus.latest_analysis.analysis?.volatility || '—'}</div>
-                      <div><strong className="text-[#EA5B62]">Invalidasi:</strong> {fullAiStatus.latest_analysis.analysis?.invalidation || '—'}</div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px] text-[#92A4BC]">
+                      <div>
+                        <strong className="text-[#1ED3D4]">SMC:</strong>{' '}
+                        {fullAiStatus.latest_analysis.analysis?.smc || '—'}
+                      </div>
+                      <div>
+                        <strong className="text-[#1ED3D4]">ICT:</strong>{' '}
+                        {fullAiStatus.latest_analysis.analysis?.ict || '—'}
+                      </div>
+                      <div>
+                        <strong className="text-[#1ED3D4]">CISD:</strong>{' '}
+                        {fullAiStatus.latest_analysis.analysis?.cisd || '—'}
+                      </div>
+                      <div>
+                        <strong className="text-[#1ED3D4]">MTF:</strong>{' '}
+                        {fullAiStatus.latest_analysis.analysis?.mtf_alignment || '—'}
+                      </div>
+                      <div>
+                        <strong className="text-[#F0C985]">Volatilitas:</strong>{' '}
+                        {fullAiStatus.latest_analysis.analysis?.volatility || '—'}
+                      </div>
+                      <div>
+                        <strong className="text-[#F0525A]">Invalidasi:</strong>{' '}
+                        {fullAiStatus.latest_analysis.analysis?.invalidation || '—'}
+                      </div>
                     </div>
-                    <p className="text-[11px] text-[#F0F4F8] border-t border-[rgba(145,170,200,0.1)] pt-2">
-                      <strong>Alasan AI:</strong> {fullAiStatus.latest_analysis.reason}
+
+                    <p className="text-xs text-[#EEF3F9] border-t border-[rgba(148,176,212,0.1)] pt-2.5">
+                      <strong className="text-[#F0C985]">Alasan AI:</strong>{' '}
+                      {fullAiStatus.latest_analysis.reason}
                     </p>
                   </>
                 )}
               </div>
+            </SurfaceCard>
+          )}
+        </div>
+      )}
 
-              <div className="lg:col-span-5 rounded-xl border border-[rgba(145,170,200,0.14)] bg-[#0B1422] p-3.5 space-y-2.5 text-xs">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-bold text-[#D6AE63] flex items-center gap-1.5">
-                    <Clock className="h-3.5 w-3.5" /> Pending Order Auto Re-Analysis Monitor
-                  </span>
-                  {fullAiStatus.active_pending_order && (
-                    <span className="rounded bg-[#D6AE63]/20 px-2 py-0.5 text-[10px] font-bold text-[#D6AE63]">
-                      #{fullAiStatus.active_pending_order.broker_ticket}
-                    </span>
-                  )}
+      {/* TAB 2: PROVIDERS & MODELS (BYOK VAULT) */}
+      {activeTab === 'providers' && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+          {/* Left: Add & Manage Encrypted BYOK Credentials */}
+          <div className="lg:col-span-5 space-y-4">
+            <SurfaceCard padding="lg">
+              <form onSubmit={handleSaveKey} className="space-y-3.5">
+                <SectionHeader
+                  icon={<KeyRound className="h-4 w-4" />}
+                  title="Tambah Kredensial BYOK"
+                  subtitle="Terenkripsi Fernet di backend — tidak pernah disimpan di browser atau APK."
+                />
+
+                <div className="flex flex-wrap gap-1.5">
+                  {providerList.map((p) => (
+                    <button
+                      key={p.slug}
+                      type="button"
+                      onClick={() => setSelectedProvider(p.slug)}
+                      className={`rounded-lg px-2.5 py-1.5 text-[11px] font-semibold border transition cursor-pointer ${
+                        selectedProvider === p.slug
+                          ? 'border-[#D8B268] bg-[#D8B268]/18 text-[#F0C985]'
+                          : 'border-[rgba(148,176,212,0.16)] bg-[#070D18] text-[#92A4BC] hover:text-[#EEF3F9]'
+                      }`}
+                    >
+                      {p.display_name}
+                    </button>
+                  ))}
                 </div>
 
-                {!fullAiStatus.active_pending_order ? (
-                  <p className="text-[#8998AC] py-4 text-center">
-                    Tidak ada pending order aktif saat ini. Saat pending order aktif, AI akan mengevaluasi ulang secara berkala pada candle tertutup M5/M15.
-                  </p>
-                ) : (
-                  <div className="space-y-1.5 tabular-nums text-[11px]">
-                    <div className="flex justify-between">
-                      <span className="text-[#8998AC]">Order &amp; Lot</span>
-                      <span className="font-bold text-[#F0F4F8]">
-                        {fullAiStatus.active_pending_order.order_type} • {fullAiStatus.active_pending_order.volume} lot
-                      </span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span className="text-[#8998AC]">Entry / SL / TP</span>
-                      <span className="font-semibold text-[#19C7C8]">
-                        {fullAiStatus.active_pending_order.entry_price} / {fullAiStatus.active_pending_order.stop_loss} / {fullAiStatus.active_pending_order.take_profit}
-                      </span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span className="text-[#8998AC]">Modifikasi</span>
-                      <span className="text-[#F0F4F8]">
-                        {fullAiStatus.active_pending_order.modification_count} / {fullAiStatus.active_pending_order.max_modifications}
-                      </span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span className="text-[#8998AC]">Thesis / Aksi Terakhir</span>
-                      <span className="font-bold text-[#E8B85C]">
-                        {fullAiStatus.active_pending_order.thesis_status} • {fullAiStatus.active_pending_order.last_ai_action || '—'}
-                      </span>
-                    </div>
+                <div>
+                  <FieldLabel>Label Kredensial</FieldLabel>
+                  <TextInput
+                    value={label}
+                    onChange={(e) => setLabel(e.target.value)}
+                    placeholder="BYOK Key Utama"
+                    required
+                  />
+                </div>
+
+                <div>
+                  <FieldLabel hint="Tersimpan terenkripsi">API Key BYOK</FieldLabel>
+                  <TextInput
+                    type="password"
+                    value={apiKey}
+                    onChange={(e) => setApiKey(e.target.value)}
+                    placeholder="Tempel API key Anda di sini (min. 8 karakter)"
+                    required
+                    minLength={8}
+                  />
+                </div>
+
+                {selectedProvider === 'custom' && (
+                  <div>
+                    <FieldLabel>Custom OpenAI-Compatible Base URL (HTTPS)</FieldLabel>
+                    <TextInput
+                      type="url"
+                      mono
+                      value={customBaseUrl}
+                      onChange={(e) => setCustomBaseUrl(e.target.value)}
+                      placeholder="https://your-openai-compatible-host/v1"
+                      required
+                    />
                   </div>
                 )}
 
-                {pendingEvals.length > 0 && (
-                  <div className="border-t border-[rgba(145,170,200,0.1)] pt-2 space-y-1.5 max-h-36 overflow-y-auto">
-                    <p className="text-[10px] font-bold uppercase tracking-wider text-[#8998AC]">
-                      Riwayat Re-Evaluasi Pending ({pendingEvals.length})
-                    </p>
-                    {pendingEvals.slice(0, 6).map((ev) => (
-                      <div key={ev.id} className="rounded-lg bg-[#070D17] px-2.5 py-1.5 text-[11px]">
-                        <div className="flex justify-between font-semibold">
-                          <span className="text-[#D6AE63]">{ev.ai_action} ({ev.thesis_status})</span>
-                          <span className={ev.risk_approved ? 'text-[#16C784]' : 'text-[#EA5B62]'}>
-                            {ev.execution_status}
-                          </span>
+                <Button
+                  type="submit"
+                  variant="gold"
+                  size="md"
+                  fullWidth
+                  loading={busy}
+                  disabled={apiKey.length < 8}
+                >
+                  Simpan BYOK API Key
+                </Button>
+              </form>
+            </SurfaceCard>
+
+            <SurfaceCard padding="lg" className="space-y-3">
+              <SectionHeader title={`Kredensial Tersimpan (${creds.length})`} />
+              {creds.length === 0 ? (
+                <EmptyState compact title="Belum ada API key tersimpan" />
+              ) : (
+                <div className="space-y-2.5">
+                  {creds.map((c) => (
+                    <div
+                      key={c.id}
+                      className="rounded-xl border border-[rgba(148,176,212,0.14)] bg-[#070D18] p-3.5 space-y-2.5 text-xs"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <p className="font-bold text-[#EEF3F9] truncate">
+                            {c.provider_name} — {c.label}
+                          </p>
+                          <p className="text-[11px] text-[#92A4BC] font-mono-num mt-0.5">
+                            {c.key_masked_display} •{' '}
+                            <span
+                              className={
+                                c.last_test_status === 'CONNECTED'
+                                  ? 'text-[#16C784] font-semibold'
+                                  : 'text-[#F0B949]'
+                              }
+                            >
+                              {c.last_test_status || 'UNTESTED'}
+                            </span>
+                            {c.last_test_latency_ms ? ` (${c.last_test_latency_ms} ms)` : ''}
+                          </p>
                         </div>
-                        <p className="text-[#8998AC] truncate">{ev.reason}</p>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => setDeleteCredTarget(c)}
+                          aria-label={`Hapus kredensial ${c.label}`}
+                          className="rounded-lg p-1.5 text-[#92A4BC] hover:bg-[#F0525A]/15 hover:text-[#F0525A] transition cursor-pointer disabled:opacity-40"
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </button>
                       </div>
-                    ))}
-                  </div>
-                )}
+                      <div className="flex gap-2">
+                        <Button
+                          variant="secondary"
+                          size="xs"
+                          fullWidth
+                          disabled={busy}
+                          onClick={() => void handleTest(c.id)}
+                        >
+                          Test Connection
+                        </Button>
+                        <Button
+                          variant="secondary"
+                          size="xs"
+                          fullWidth
+                          disabled={busy}
+                          icon={<RefreshCw className="h-3 w-3 text-[#D8B268]" />}
+                          onClick={() => void handleRefreshCatalog(c.provider_slug, c.id)}
+                        >
+                          Refresh Models
+                        </Button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </SurfaceCard>
+          </div>
+
+          {/* Right: Dynamic Model Catalog & Budget Limits */}
+          <SurfaceCard padding="lg" className="lg:col-span-7 space-y-4">
+            <SectionHeader
+              title={`Katalog Model & Budget Control (${selectedProvider.toUpperCase()})`}
+              right={
+                <StatusPill tone="warning" icon={<ShieldAlert className="h-3 w-3" />}>
+                  AI Failure → WAIT / NO TRADE
+                </StatusPill>
+              }
+            />
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div>
+                <FieldLabel>Monthly Budget ($)</FieldLabel>
+                <TextInput
+                  type="number"
+                  mono
+                  step="0.5"
+                  value={monthlyBudget}
+                  onChange={(e) => setMonthlyBudget(e.target.value)}
+                />
+              </div>
+              <div>
+                <FieldLabel>Daily Request Limit</FieldLabel>
+                <TextInput
+                  type="number"
+                  mono
+                  value={dailyLimit}
+                  onChange={(e) => setDailyLimit(e.target.value)}
+                />
+              </div>
+              <div>
+                <FieldLabel>Manual Model ID</FieldLabel>
+                <div className="flex gap-1.5">
+                  <TextInput
+                    mono
+                    value={manualModel}
+                    onChange={(e) => setManualModel(e.target.value)}
+                    placeholder="deepseek-v4.1-flash"
+                  />
+                  <Button
+                    variant="gold"
+                    size="sm"
+                    disabled={busy || !manualModel.trim()}
+                    onClick={() => void handleActivate(selectedProvider, manualModel.trim())}
+                  >
+                    Set
+                  </Button>
+                </div>
               </div>
             </div>
 
-            {/* Recent Full AI Decision History */}
-            {fullAiHistory.length > 0 && (
-              <div className="rounded-xl border border-[rgba(145,170,200,0.14)] bg-[#0B1422] p-3">
-                <p className="text-[11px] font-bold text-[#F0F4F8] mb-2">
-                  Riwayat Keputusan FULL AI ANALYSIS ({fullAiHistory.length})
-                </p>
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left text-[11px] tabular-nums">
-                    <thead className="text-[#8998AC] border-b border-[rgba(145,170,200,0.12)]">
+            <div className="max-h-[420px] overflow-y-auto rounded-xl border border-[rgba(148,176,212,0.14)] bg-[#070D18] divide-y divide-[rgba(148,176,212,0.08)]">
+              {providerModels.length === 0 ? (
+                <div className="p-6">
+                  <EmptyState
+                    compact
+                    title={`Belum ada katalog model untuk ${selectedProvider.toUpperCase()}`}
+                    description="Tekan 'Refresh Models' pada kredensial di samping atau ketik Manual Model ID di atas."
+                  />
+                </div>
+              ) : (
+                providerModels.slice(0, 50).map((m) => {
+                  const isSelected =
+                    activeCfg?.model_id === m.model_id &&
+                    activeCfg?.provider_slug === m.provider_slug;
+                  return (
+                    <div
+                      key={m.id}
+                      className="flex items-center justify-between gap-3 px-3.5 py-2.5 text-xs hover:bg-[#0F192B]/70"
+                    >
+                      <div className="min-w-0">
+                        <p className="font-mono-num font-semibold text-[#EEF3F9] truncate">
+                          {m.model_id}
+                        </p>
+                        <p className="text-[11px] text-[#92A4BC] font-mono-num">
+                          Source: {m.source_type}
+                          {m.context_window ? ` • ${(m.context_window / 1000).toFixed(0)}k ctx` : ''}
+                          {m.input_price_per_1m != null
+                            ? ` • $${m.input_price_per_1m.toFixed(2)}/1M`
+                            : ''}
+                        </p>
+                      </div>
+                      <Button
+                        variant={isSelected ? 'success' : 'secondary'}
+                        size="xs"
+                        disabled={busy || isSelected}
+                        icon={isSelected ? <CheckCircle2 className="h-3 w-3" /> : undefined}
+                        onClick={() => void handleActivate(m.provider_slug, m.model_id)}
+                      >
+                        {isSelected ? 'AKTIF' : 'Pilih Model'}
+                      </Button>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </SurfaceCard>
+        </div>
+      )}
+
+      {/* TAB 3: DECISION & PENDING EVALUATION HISTORY */}
+      {activeTab === 'history' && (
+        <div className="space-y-4">
+          {/* Active Pending Order Re-Analysis Monitor */}
+          {fullAiStatus && (
+            <SurfaceCard padding="md" className="space-y-3">
+              <SectionHeader
+                icon={<Clock className="h-4 w-4" />}
+                title="Pending Order Auto Re-Analysis Monitor"
+                right={
+                  fullAiStatus.active_pending_order ? (
+                    <StatusPill tone="gold">
+                      Ticket #{fullAiStatus.active_pending_order.broker_ticket}
+                    </StatusPill>
+                  ) : (
+                    <StatusPill tone="neutral">Tidak ada pending order</StatusPill>
+                  )
+                }
+              />
+
+              {fullAiStatus.active_pending_order && (
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 rounded-xl border border-[#D8B268]/30 bg-[#070D18] p-3 text-xs font-mono-num">
+                  <div>
+                    <span className="text-[10px] text-[#64768E] block">Order &amp; Lot</span>
+                    <span className="font-bold text-[#EEF3F9]">
+                      {fullAiStatus.active_pending_order.order_type} •{' '}
+                      {fullAiStatus.active_pending_order.volume}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-[10px] text-[#64768E] block">Entry / SL / TP</span>
+                    <span className="font-semibold text-[#1ED3D4]">
+                      {fullAiStatus.active_pending_order.entry_price} /{' '}
+                      {fullAiStatus.active_pending_order.stop_loss} /{' '}
+                      {fullAiStatus.active_pending_order.take_profit}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-[10px] text-[#64768E] block">Modifikasi</span>
+                    <span className="text-[#EEF3F9]">
+                      {fullAiStatus.active_pending_order.modification_count} /{' '}
+                      {fullAiStatus.active_pending_order.max_modifications}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-[10px] text-[#64768E] block">Thesis / Aksi</span>
+                    <span className="font-bold text-[#F0B949]">
+                      {fullAiStatus.active_pending_order.thesis_status} •{' '}
+                      {fullAiStatus.active_pending_order.last_ai_action || '—'}
+                    </span>
+                  </div>
+                </div>
+              )}
+
+              {pendingEvals.length > 0 && (
+                <div className="space-y-1.5">
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-[#92A4BC]">
+                    Riwayat Re-Evaluasi Pending ({pendingEvals.length})
+                  </p>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                    {pendingEvals.slice(0, 8).map((ev) => (
+                      <div
+                        key={ev.id}
+                        className="rounded-xl border border-[rgba(148,176,212,0.12)] bg-[#070D18] px-3 py-2 text-xs space-y-1"
+                      >
+                        <div className="flex justify-between items-center gap-2 font-mono-num">
+                          <span className="font-bold text-[#F0C985]">
+                            {ev.ai_action} ({ev.thesis_status})
+                          </span>
+                          <StatusPill tone={ev.risk_approved ? 'positive' : 'negative'}>
+                            {ev.execution_status}
+                          </StatusPill>
+                        </div>
+                        <p className="text-[11px] text-[#92A4BC] line-clamp-2">{ev.reason}</p>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </SurfaceCard>
+          )}
+
+          {/* Full AI Final Decision Log */}
+          <SurfaceCard padding="md" className="space-y-3">
+            <SectionHeader
+              title={`Riwayat Keputusan FULL AI ANALYSIS (${fullAiHistory.length})`}
+              right={
+                <Button
+                  variant="secondary"
+                  size="xs"
+                  icon={<RefreshCw className="h-3 w-3" />}
+                  onClick={() => void loadAll()}
+                >
+                  Refresh
+                </Button>
+              }
+            />
+
+            {fullAiHistory.length === 0 ? (
+              <EmptyState compact title="Belum ada riwayat keputusan AI" />
+            ) : (
+              <>
+                <div className="hidden md:block overflow-x-auto">
+                  <table className="w-full text-left text-xs font-mono-num">
+                    <thead className="text-[11px] text-[#64768E] border-b border-[rgba(148,176,212,0.12)]">
                       <tr>
-                        <th className="py-1.5 pr-3">Waktu (UTC)</th>
-                        <th className="py-1.5 pr-3">Keputusan</th>
-                        <th className="py-1.5 pr-3">Bias</th>
-                        <th className="py-1.5 pr-3">Conf</th>
-                        <th className="py-1.5 pr-3">Entry / SL / TP</th>
-                        <th className="py-1.5 pr-3">Risk</th>
-                        <th className="py-1.5">Alasan</th>
+                        <th className="py-2 pr-3">Waktu (UTC)</th>
+                        <th className="py-2 pr-3">Keputusan</th>
+                        <th className="py-2 pr-3">Bias</th>
+                        <th className="py-2 pr-3">Conf</th>
+                        <th className="py-2 pr-3">Entry / SL / TP</th>
+                        <th className="py-2 pr-3">Risk</th>
+                        <th className="py-2">Alasan</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-[rgba(145,170,200,0.08)]">
-                      {fullAiHistory.slice(0, 8).map((h) => (
-                        <tr key={h.id}>
-                          <td className="py-1.5 pr-3 text-[#8998AC] whitespace-nowrap">{h.created_at.slice(0, 19).replace('T', ' ')}</td>
-                          <td className="py-1.5 pr-3 font-bold text-[#19C7C8] whitespace-nowrap">{h.decision}</td>
-                          <td className="py-1.5 pr-3 text-[#F0F4F8]">{h.market_bias || '—'}</td>
-                          <td className="py-1.5 pr-3 text-[#D6AE63]">{h.confidence.toFixed(0)}%</td>
-                          <td className="py-1.5 pr-3 text-[#F0F4F8] whitespace-nowrap">
-                            {h.entry_price ?? '—'} / {h.stop_loss ?? '—'} / {h.take_profit ?? '—'}
+                    <tbody className="divide-y divide-[rgba(148,176,212,0.08)]">
+                      {fullAiHistory.map((h) => (
+                        <tr key={h.id} className="hover:bg-[#142238]/50">
+                          <td className="py-2 pr-3 text-[#92A4BC] whitespace-nowrap">
+                            {h.created_at.slice(0, 19).replace('T', ' ')}
                           </td>
-                          <td className="py-1.5 pr-3 text-[#16C784] whitespace-nowrap">{h.risk_status || '—'}</td>
-                          <td className="py-1.5 text-[#8998AC] max-w-[260px] truncate">{h.reason}</td>
+                          <td className="py-2 pr-3 whitespace-nowrap">
+                            <StatusPill
+                              tone={
+                                h.decision.includes('BUY')
+                                  ? 'positive'
+                                  : h.decision.includes('SELL')
+                                    ? 'negative'
+                                    : 'neutral'
+                              }
+                            >
+                              {h.decision}
+                            </StatusPill>
+                          </td>
+                          <td className="py-2 pr-3 text-[#EEF3F9]">{h.market_bias || '—'}</td>
+                          <td className="py-2 pr-3 text-[#F0C985] font-bold">
+                            {h.confidence.toFixed(0)}%
+                          </td>
+                          <td className="py-2 pr-3 text-[#EEF3F9] whitespace-nowrap">
+                            {h.entry_price ?? '—'} /{' '}
+                            <span className="text-[#F0525A]">{h.stop_loss ?? '—'}</span> /{' '}
+                            <span className="text-[#16C784]">{h.take_profit ?? '—'}</span>
+                          </td>
+                          <td className="py-2 pr-3 text-[#16C784] whitespace-nowrap">
+                            {h.risk_status || '—'}
+                          </td>
+                          <td className="py-2 text-[#92A4BC] max-w-[280px] truncate">{h.reason}</td>
                         </tr>
                       ))}
                     </tbody>
                   </table>
                 </div>
-              </div>
+
+                {/* Mobile Cards */}
+                <div className="md:hidden space-y-2 text-xs font-mono-num">
+                  {fullAiHistory.map((h) => (
+                    <div key={h.id} className="dbs-surface-inset p-3 space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <StatusPill
+                          tone={
+                            h.decision.includes('BUY')
+                              ? 'positive'
+                              : h.decision.includes('SELL')
+                                ? 'negative'
+                                : 'neutral'
+                          }
+                        >
+                          {h.decision} • {h.confidence.toFixed(0)}%
+                        </StatusPill>
+                        <span className="text-[10px] text-[#92A4BC]">
+                          {h.created_at.slice(5, 16).replace('T', ' ')}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-[#EEF3F9]">
+                        Entry {h.entry_price ?? '—'} • SL {h.stop_loss ?? '—'} • TP{' '}
+                        {h.take_profit ?? '—'}
+                      </p>
+                      <p className="text-[11px] text-[#92A4BC] font-sans line-clamp-2">{h.reason}</p>
+                    </div>
+                  ))}
+                </div>
+              </>
             )}
-          </div>
+          </SurfaceCard>
         </div>
       )}
 
-      {/* Token Usage & Cost KPI Row */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 tabular-nums">
-        <div className="dbs-card p-3.5">
-          <p className="text-[11px] text-[#8998AC]">Requests (30d)</p>
-          <p className="font-display text-lg font-extrabold text-[#F0F4F8]">{usage?.total_requests ?? 0}</p>
-          <p className="text-[11px] text-[#16C784]">Cache hits: {usage?.cache_hits ?? 0}</p>
-        </div>
-        <div className="dbs-card p-3.5">
-          <p className="text-[11px] text-[#8998AC]">Total Tokens</p>
-          <p className="font-display text-lg font-extrabold text-[#19C7C8]">
-            {(usage?.total_tokens ?? 0).toLocaleString()}
-          </p>
-          <p className="text-[11px] text-[#8998AC]">Avg Latency: {usage?.avg_latency_ms ?? 0} ms</p>
-        </div>
-        <div className="dbs-card p-3.5">
-          <p className="text-[11px] text-[#8998AC]">Estimasi Biaya Bulan Ini</p>
-          <p className="font-display text-lg font-extrabold text-[#D6AE63]">
-            ${(cost?.monthly_estimated_cost_usd ?? 0).toFixed(4)}
-          </p>
-          <p className="text-[11px] text-[#8998AC]">Budget: ${(cost?.monthly_budget_usd ?? 10).toFixed(2)}</p>
-        </div>
-        <div className="dbs-card p-3.5">
-          <p className="text-[11px] text-[#8998AC]">Budget Hard-Stop</p>
-          <p
-            className={`font-display text-lg font-extrabold ${
-              cost?.hard_stop_triggered ? 'text-[#EA5B62]' : 'text-[#16C784]'
-            }`}
-          >
-            {cost?.hard_stop_triggered ? 'TRIGGERED (WAIT)' : 'ARMED & SAFE'}
-          </p>
-          <p className="text-[11px] text-[#8998AC]">Errors: {usage?.error_count ?? 0}</p>
-        </div>
-      </div>
-
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-        {/* Left: Add BYOK Credential + Stored Credentials */}
-        <div className="lg:col-span-5 space-y-4">
-          <form onSubmit={handleSaveKey} className="dbs-card p-4 space-y-3">
-            <h2 className="font-display text-sm font-bold text-[#D6AE63] flex items-center gap-2">
-              <KeyRound className="h-4 w-4" /> Tambah Kredensial BYOK (Encrypted at Rest)
-            </h2>
-            <div className="flex flex-wrap gap-1.5">
-              {(providers.length > 0
-                ? providers
-                : [
-                    { slug: 'openai', display_name: 'OpenAI' },
-                    { slug: 'gemini', display_name: 'Google Gemini' },
-                    { slug: 'anthropic', display_name: 'Anthropic Claude' },
-                    { slug: 'deepseek', display_name: 'DeepSeek' },
-                    { slug: 'openrouter', display_name: 'OpenRouter' },
-                    { slug: 'custom', display_name: 'Custom' },
-                  ]
-              ).map((p) => (
-                <button
-                  key={p.slug}
-                  type="button"
-                  onClick={() => setSelectedProvider(p.slug)}
-                  className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold border transition ${
-                    selectedProvider === p.slug
-                      ? 'border-[#D6AE63] bg-[#D6AE63]/20 text-[#D6AE63]'
-                      : 'border-[rgba(145,170,200,0.16)] bg-[#0B1422] text-[#8998AC]'
-                  }`}
-                >
-                  {p.display_name}
-                </button>
-              ))}
-            </div>
-            <input
-              value={label}
-              onChange={(e) => setLabel(e.target.value)}
-              placeholder="Label Kredensial"
-              required
-              className="w-full rounded-xl border border-[rgba(145,170,200,0.2)] bg-[#070D17] px-3 py-2 text-xs text-[#F0F4F8]"
-            />
-            <input
-              type="password"
-              value={apiKey}
-              onChange={(e) => setApiKey(e.target.value)}
-              placeholder="API Key BYOK (tidak pernah ditampilkan lagi)"
-              required
-              minLength={8}
-              className="w-full rounded-xl border border-[rgba(145,170,200,0.2)] bg-[#070D17] px-3 py-2 text-xs text-[#F0F4F8]"
-            />
-            {selectedProvider === 'custom' && (
-              <input
-                type="url"
-                value={customBaseUrl}
-                onChange={(e) => setCustomBaseUrl(e.target.value)}
-                placeholder="https://your-openai-compatible-host/v1"
-                required
-                className="w-full rounded-xl border border-[rgba(145,170,200,0.2)] bg-[#070D17] px-3 py-2 text-xs text-[#F0F4F8]"
-              />
-            )}
-            <button
-              type="submit"
-              disabled={busy || apiKey.length < 8}
-              className="w-full rounded-xl bg-[#19C7C8] py-2 text-xs font-extrabold text-[#070D17] hover:bg-[#19C7C8]/90 disabled:opacity-50"
-            >
-              Simpan BYOK API Key
-            </button>
-          </form>
-
-          <div className="dbs-card p-4 space-y-3">
-            <h2 className="font-display text-sm font-bold text-[#F0F4F8]">Kredensial Tersimpan (Masked)</h2>
-            {creds.length === 0 ? (
-              <p className="text-xs text-[#8998AC]">Belum ada API key tersimpan.</p>
-            ) : (
-              <div className="space-y-2.5">
-                {creds.map((c) => (
-                  <div
-                    key={c.id}
-                    className="rounded-xl border border-[rgba(145,170,200,0.14)] bg-[#0B1422] p-3 space-y-2 text-xs"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <div>
-                        <p className="font-bold text-[#F0F4F8]">
-                          {c.provider_name} — {c.label}
-                        </p>
-                        <p className="text-[11px] text-[#8998AC] tabular-nums">
-                          {c.key_masked_display} • {c.last_test_status || 'UNTESTED'}
-                          {c.last_test_latency_ms ? ` (${c.last_test_latency_ms} ms)` : ''}
-                        </p>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          await dbsApi.deleteAiCredential(c.id);
-                          await loadAll();
-                        }}
-                        className="text-[#8998AC] hover:text-[#EA5B62]"
-                        title="Hapus kredensial"
-                      >
-                        <Trash2 className="h-4 w-4" />
-                      </button>
-                    </div>
-                    <div className="flex gap-2">
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => handleTest(c.id)}
-                        className="flex-1 rounded-lg border border-[#19C7C8]/40 bg-[#102039] py-1.5 text-[11px] font-semibold text-[#19C7C8] hover:bg-[#19C7C8]/15"
-                      >
-                        Test Connection
-                      </button>
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => handleRefreshCatalog(c.provider_slug, c.id)}
-                        className="flex-1 inline-flex items-center justify-center gap-1 rounded-lg bg-[#D6AE63]/20 border border-[#D6AE63]/45 py-1.5 text-[11px] font-semibold text-[#D6AE63] hover:bg-[#D6AE63]/30"
-                      >
-                        <RefreshCw className="h-3 w-3" /> Refresh Models
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        </div>
-
-        {/* Right: Dynamic Model Catalog & Budget Limits */}
-        <div className="lg:col-span-7 dbs-card p-4 space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="font-display text-sm font-bold text-[#F0F4F8]">
-              Katalog Model & Budget Control ({selectedProvider.toUpperCase()})
-            </h2>
-            <span className="inline-flex items-center gap-1 text-[11px] text-[#E8B85C]">
-              <ShieldAlert className="h-3.5 w-3.5" /> AI Failure / Budget Stop → WAIT / NO TRADE
-            </span>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
-            <div>
-              <label className="block text-[#8998AC] mb-1">Monthly Budget ($)</label>
-              <input
-                type="number"
-                step="0.5"
-                value={monthlyBudget}
-                onChange={(e) => setMonthlyBudget(e.target.value)}
-                className="w-full rounded-xl border border-[rgba(145,170,200,0.2)] bg-[#070D17] px-3 py-2 text-[#F0F4F8] tabular-nums"
-              />
-            </div>
-            <div>
-              <label className="block text-[#8998AC] mb-1">Daily Request Limit</label>
-              <input
-                type="number"
-                value={dailyLimit}
-                onChange={(e) => setDailyLimit(e.target.value)}
-                className="w-full rounded-xl border border-[rgba(145,170,200,0.2)] bg-[#070D17] px-3 py-2 text-[#F0F4F8] tabular-nums"
-              />
-            </div>
-            <div>
-              <label className="block text-[#8998AC] mb-1">Manual Model ID</label>
-              <div className="flex gap-1.5">
-                <input
-                  value={manualModel}
-                  onChange={(e) => setManualModel(e.target.value)}
-                  placeholder="gpt-4o-mini / gemini-2.5-flash"
-                  className="w-full rounded-xl border border-[rgba(145,170,200,0.2)] bg-[#070D17] px-3 py-2 text-[#F0F4F8]"
-                />
-                <button
-                  type="button"
-                  disabled={busy || !manualModel.trim()}
-                  onClick={() => handleActivate(selectedProvider, manualModel.trim())}
-                  className="shrink-0 rounded-xl bg-[#D6AE63] px-3 py-2 font-bold text-[#070D17] hover:bg-[#D6AE63]/90 disabled:opacity-50"
-                >
-                  Set
-                </button>
-              </div>
-            </div>
-          </div>
-
-          <div className="max-h-[380px] overflow-y-auto rounded-xl border border-[rgba(145,170,200,0.14)] bg-[#0B1422] divide-y divide-[rgba(145,170,200,0.1)]">
-            {providerModels.length === 0 ? (
-              <p className="p-6 text-center text-xs text-[#8998AC]">
-                Belum ada daftar model di cache untuk {selectedProvider.toUpperCase()}. Tekan{' '}
-                <strong>Refresh Models</strong> pada kredensial di samping.
-              </p>
-            ) : (
-              providerModels.slice(0, 40).map((m) => {
-                const isSelected =
-                  activeCfg?.model_id === m.model_id && activeCfg?.provider_slug === m.provider_slug;
-                return (
-                  <div key={m.id} className="flex items-center justify-between gap-3 px-3.5 py-2.5 text-xs">
-                    <div className="min-w-0">
-                      <p className="font-semibold text-[#F0F4F8] truncate">{m.model_id}</p>
-                      <p className="text-[11px] text-[#8998AC] tabular-nums">
-                        Source: {m.source_type}
-                        {m.context_window ? ` • Context: ${(m.context_window / 1000).toFixed(0)}k` : ''}
-                        {m.input_price_per_1m != null ? ` • $${m.input_price_per_1m.toFixed(2)}/1M in` : ''}
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      disabled={busy || isSelected}
-                      onClick={() => handleActivate(m.provider_slug, m.model_id)}
-                      className={`shrink-0 inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-[11px] font-bold transition ${
-                        isSelected
-                          ? 'bg-[#16C784]/20 text-[#16C784] border border-[#16C784]/40'
-                          : 'bg-[#102039] text-[#19C7C8] border border-[#19C7C8]/35 hover:bg-[#19C7C8]/15'
-                      }`}
-                    >
-                      {isSelected ? (
-                        <>
-                          <CheckCircle2 className="h-3 w-3" /> AKTIF
-                        </>
-                      ) : (
-                        'Pilih Model'
-                      )}
-                    </button>
-                  </div>
-                );
-              })
-            )}
-          </div>
-        </div>
-      </div>
+      {/* Confirmation Modal for Deleting BYOK Credential */}
+      <ConfirmModal
+        open={Boolean(deleteCredTarget)}
+        onClose={() => setDeleteCredTarget(null)}
+        title="Hapus Kredensial BYOK?"
+        icon={<Trash2 className="h-5 w-5" />}
+        tone="danger"
+        confirmLabel="Hapus API Key"
+        loading={busy}
+        onConfirm={handleConfirmDeleteCred}
+      >
+        <p>
+          Kredensial terenkripsi{' '}
+          <strong className="text-[#EEF3F9]">
+            {deleteCredTarget?.provider_name} — {deleteCredTarget?.label}
+          </strong>{' '}
+          akan dihapus permanen dari backend.
+        </p>
+        <p>
+          Jika kredensial ini sedang aktif digunakan, AI Center akan otomatis berhenti menganalisa sampai Anda menyimpan API key baru.
+        </p>
+      </ConfirmModal>
     </div>
   );
 };

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Copy,
@@ -6,12 +6,27 @@ import {
   Pencil,
   Plus,
   Power,
+  Search,
   ShieldCheck,
   Trash2,
   X,
 } from 'lucide-react';
 import { dbsApi } from '../api/client';
 import type { StrategyRecord } from '../types/api';
+import {
+  Button,
+  ConfirmModal,
+  EmptyState,
+  FieldLabel,
+  HeroBanner,
+  PageSkeleton,
+  SectionHeader,
+  SegmentedTabs,
+  StatusPill,
+  SurfaceCard,
+  TextAreaInput,
+  TextInput,
+} from '../components/ui';
 
 interface StrategiesPageProps {
   activeSymbol?: string;
@@ -34,9 +49,13 @@ export const StrategiesPage: React.FC<StrategiesPageProps> = ({
   onNotify,
 }) => {
   const [strategies, setStrategies] = useState<StrategyRecord[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [search, setSearch] = useState('');
+  const [statusFilter, setStatusFilter] = useState<'ALL' | 'ENABLED' | 'DISABLED'>('ALL');
+
   const [editingId, setEditingId] = useState<string | null>(null);
   const [name, setName] = useState('DBS SMC Institutional XAUUSD');
-  const [desc, setDesc] = useState('Non-repainting closed-candle SMC/ICT/CISD/FVG pending-limit strategy');
+  const [desc, setDesc] = useState('Non-repainting closed-candle SMC/ICT/CISD/FVG strategy');
   const [instrument, setInstrument] = useState(activeSymbol || 'XAUUSD');
   const [selectedModules, setSelectedModules] = useState<string[]>(DEFAULT_MODULES);
   const [scoreThreshold, setScoreThreshold] = useState('70');
@@ -49,6 +68,8 @@ export const StrategiesPage: React.FC<StrategiesPageProps> = ({
       setStrategies(await dbsApi.strategies());
     } catch (err) {
       onNotify((err as Error).message, true);
+    } finally {
+      setLoading(false);
     }
   };
 
@@ -62,6 +83,22 @@ export const StrategiesPage: React.FC<StrategiesPageProps> = ({
     }
   }, [activeSymbol, editingId]);
 
+  const filteredStrategies = useMemo(() => {
+    return strategies.filter((s) => {
+      if (statusFilter === 'ENABLED' && !s.is_active) return false;
+      if (statusFilter === 'DISABLED' && s.is_active) return false;
+      if (search.trim()) {
+        const q = search.trim().toLowerCase();
+        return (
+          s.name.toLowerCase().includes(q) ||
+          (s.instrument || '').toLowerCase().includes(q) ||
+          (s.description || '').toLowerCase().includes(q)
+        );
+      }
+      return true;
+    });
+  }, [strategies, statusFilter, search]);
+
   const toggleMod = (m: string) => {
     setSelectedModules((prev) => (prev.includes(m) ? prev.filter((x) => x !== m) : [...prev, m]));
   };
@@ -69,7 +106,7 @@ export const StrategiesPage: React.FC<StrategiesPageProps> = ({
   const resetForm = () => {
     setEditingId(null);
     setName('DBS SMC Institutional XAUUSD');
-    setDesc('Non-repainting closed-candle SMC/ICT/CISD/FVG pending-limit strategy');
+    setDesc('Non-repainting closed-candle SMC/ICT/CISD/FVG strategy');
     setInstrument(activeSymbol || 'XAUUSD');
     setSelectedModules(DEFAULT_MODULES);
     setScoreThreshold('70');
@@ -89,6 +126,7 @@ export const StrategiesPage: React.FC<StrategiesPageProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (busy) return;
     if (selectedModules.length === 0) {
       onNotify('Pilih minimal 1 modul SMC / ICT aktif.', true);
       return;
@@ -105,12 +143,12 @@ export const StrategiesPage: React.FC<StrategiesPageProps> = ({
       if (editingId) {
         const res = await dbsApi.updateStrategy(editingId, payload);
         onNotify(
-          `Strategi berhasil diperbarui ke versi v${String(res.version_number ?? '')} (riwayat transaksi historis tetap terjaga).`
+          `Strategi diperbarui ke versi v${String(res.version_number ?? '')} (riwayat transaksi historis tetap terjaga).`
         );
         resetForm();
       } else {
         await dbsApi.createStrategy(payload);
-        onNotify('Strategi baru berhasil dibuat & diberi version hash untuk reproduktibilitas backtest.');
+        onNotify('Strategi baru dibuat & diberi version hash untuk reproduktibilitas backtest.');
       }
       await load();
     } catch (err) {
@@ -171,260 +209,252 @@ export const StrategiesPage: React.FC<StrategiesPageProps> = ({
 
   const fmtDate = (iso?: string) => (iso ? iso.slice(0, 16).replace('T', ' ') : '—');
 
+  if (loading && strategies.length === 0) {
+    return <PageSkeleton cards={2} />;
+  }
+
   return (
     <div className="space-y-4">
-      <div className="dbs-card-gold p-4 flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="font-display text-lg font-extrabold text-[#F0F4F8] flex items-center gap-2">
-            <Layers className="h-5 w-5 text-[#19C7C8]" /> Strategy Builder — SMC / ICT / CISD / FVG
-          </h1>
-          <p className="text-xs text-[#8998AC]">
-            Kelola penuh strategi (Buat, Edit dengan versioning, Duplikasi, Aktif/Nonaktif, dan Hapus aman dengan proteksi siklus aktif).
-          </p>
-        </div>
-        <span className="inline-flex items-center gap-1.5 rounded-lg border border-[#16C784]/40 bg-[#16C784]/15 px-3 py-1 text-xs font-bold text-[#16C784]">
-          <ShieldCheck className="h-3.5 w-3.5" /> ZERO LOOKAHEAD ENFORCED
-        </span>
-      </div>
+      <HeroBanner
+        icon={<Layers className="h-5 w-5" />}
+        title="Strategy Builder — SMC / ICT / CISD / FVG"
+        subtitle="Buat, edit dengan versioning otomatis, duplikasi, aktif/nonaktifkan, dan hapus aman dengan proteksi siklus aktif."
+        actions={
+          <StatusPill tone="positive" icon={<ShieldCheck className="h-3.5 w-3.5" />}>
+            ZERO LOOKAHEAD ENFORCED
+          </StatusPill>
+        }
+      />
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-        <form onSubmit={handleSubmit} className="lg:col-span-5 dbs-card p-5 space-y-4">
-          <div className="flex items-center justify-between gap-2">
-            <h2 className="font-display text-sm font-bold text-[#D6AE63] flex items-center gap-2">
-              {editingId ? <Pencil className="h-4 w-4" /> : <Plus className="h-4 w-4" />}
-              {editingId ? 'Edit Strategi Tersimpan (Buat Versi Baru)' : 'Buat Versi Strategi Baru'}
-            </h2>
-            {editingId && (
-              <button
-                type="button"
-                onClick={resetForm}
-                className="inline-flex items-center gap-1 rounded-lg border border-[rgba(145,170,200,0.2)] px-2 py-1 text-[11px] text-[#8998AC] hover:text-[#F0F4F8]"
-              >
-                <X className="h-3 w-3" /> Batal Edit
-              </button>
-            )}
-          </div>
+        {/* Left: Strategy Version Editor */}
+        <SurfaceCard padding="lg" className="lg:col-span-5">
+          <form onSubmit={handleSubmit} className="space-y-4">
+            <SectionHeader
+              icon={editingId ? <Pencil className="h-4 w-4" /> : <Plus className="h-4 w-4" />}
+              title={editingId ? 'Edit Strategi (Buat Versi Baru)' : 'Buat Strategi Baru'}
+              right={
+                editingId && (
+                  <Button variant="ghost" size="xs" icon={<X className="h-3 w-3" />} onClick={resetForm}>
+                    Batal Edit
+                  </Button>
+                )
+              }
+            />
 
-          <div className="space-y-3 text-xs">
-            <div>
-              <label className="block text-[#8998AC] mb-1">Nama Strategi</label>
-              <input
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                required
-                minLength={2}
-                maxLength={120}
-                className="w-full rounded-xl border border-[rgba(145,170,200,0.2)] bg-[#070D17] px-3 py-2 text-[#F0F4F8]"
-              />
-            </div>
-            <div>
-              <label className="block text-[#8998AC] mb-1">Simbol Broker Eksak</label>
-              <input
-                value={instrument}
-                onChange={(e) => setInstrument(e.target.value)}
-                required
-                maxLength={32}
-                placeholder="XAUUSD / XAUUSD.vx"
-                className="w-full rounded-xl border border-[rgba(145,170,200,0.2)] bg-[#070D17] px-3 py-2 text-[#F0F4F8]"
-              />
-            </div>
-            <div>
-              <label className="block text-[#8998AC] mb-1">Deskripsi</label>
-              <textarea
-                rows={2}
-                value={desc}
-                onChange={(e) => setDesc(e.target.value)}
-                className="w-full rounded-xl border border-[rgba(145,170,200,0.2)] bg-[#070D17] px-3 py-2 text-[#F0F4F8]"
-              />
-            </div>
-            <div>
-              <label className="block text-[#8998AC] mb-1">Score Threshold</label>
-              <input
-                type="number"
-                min={10}
-                max={200}
-                value={scoreThreshold}
-                onChange={(e) => setScoreThreshold(e.target.value)}
-                className="w-full rounded-xl border border-[rgba(145,170,200,0.2)] bg-[#070D17] px-3 py-2 text-[#F0F4F8] tabular-nums"
-              />
-            </div>
-            <div>
-              <label className="block text-[#8998AC] mb-2">Modul SMC / ICT Aktif</label>
-              <div className="flex flex-wrap gap-1.5">
-                {DEFAULT_MODULES.map((m) => {
-                  const on = selectedModules.includes(m);
-                  return (
-                    <button
-                      key={m}
-                      type="button"
-                      onClick={() => toggleMod(m)}
-                      className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold border transition ${
-                        on
-                          ? 'border-[#19C7C8]/60 bg-[#19C7C8]/15 text-[#19C7C8]'
-                          : 'border-[rgba(145,170,200,0.16)] bg-[#0B1422] text-[#8998AC]'
-                      }`}
-                    >
-                      {m}
-                    </button>
-                  );
-                })}
+            <div className="space-y-3">
+              <div>
+                <FieldLabel>Nama Strategi</FieldLabel>
+                <TextInput
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  required
+                  minLength={2}
+                  maxLength={120}
+                />
+              </div>
+              <div>
+                <FieldLabel hint="Sesuai simbol broker MT5">Simbol Broker Eksak</FieldLabel>
+                <TextInput
+                  mono
+                  value={instrument}
+                  onChange={(e) => setInstrument(e.target.value)}
+                  required
+                  maxLength={32}
+                  placeholder="XAUUSD / XAUUSD.vx"
+                />
+              </div>
+              <div>
+                <FieldLabel>Deskripsi</FieldLabel>
+                <TextAreaInput rows={2} value={desc} onChange={(e) => setDesc(e.target.value)} />
+              </div>
+              <div>
+                <FieldLabel hint="10–200">Score Threshold</FieldLabel>
+                <TextInput
+                  type="number"
+                  mono
+                  min={10}
+                  max={200}
+                  value={scoreThreshold}
+                  onChange={(e) => setScoreThreshold(e.target.value)}
+                />
+              </div>
+              <div>
+                <FieldLabel hint={`${selectedModules.length}/${DEFAULT_MODULES.length} aktif`}>
+                  Modul SMC / ICT Aktif
+                </FieldLabel>
+                <div className="flex flex-wrap gap-1.5">
+                  {DEFAULT_MODULES.map((m) => {
+                    const on = selectedModules.includes(m);
+                    return (
+                      <button
+                        key={m}
+                        type="button"
+                        onClick={() => toggleMod(m)}
+                        className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold border transition cursor-pointer ${
+                          on
+                            ? 'border-[#1ED3D4]/55 bg-[#1E3D34]/55 text-[#1ED3D4]'
+                            : 'border-[rgba(148,176,212,0.16)] bg-[#070D18] text-[#92A4BC] hover:text-[#EEF3F9]'
+                        }`}
+                      >
+                        {m}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
             </div>
+
+            <Button type="submit" variant="gold" size="md" fullWidth loading={busy}>
+              {busy
+                ? 'Menyimpan...'
+                : editingId
+                  ? 'Simpan Perubahan (Versi Baru)'
+                  : 'Simpan Strategi & Buat 3 Profil Mode'}
+            </Button>
+          </form>
+        </SurfaceCard>
+
+        {/* Right: Saved Strategies Catalog */}
+        <SurfaceCard padding="lg" className="lg:col-span-7 space-y-3.5">
+          <SectionHeader
+            title={`Daftar Strategi Tersimpan (${filteredStrategies.length}/${strategies.length})`}
+          />
+
+          <div className="flex flex-wrap items-center gap-2.5">
+            <div className="relative flex-1 min-w-[180px]">
+              <Search className="h-4 w-4 text-[#64768E] absolute left-3 top-2.5 pointer-events-none" />
+              <TextInput
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Cari nama atau simbol strategi..."
+                className="pl-9"
+              />
+            </div>
+            <SegmentedTabs
+              size="sm"
+              activeId={statusFilter}
+              onChange={setStatusFilter}
+              items={[
+                { id: 'ALL', label: 'Semua' },
+                { id: 'ENABLED', label: 'Aktif' },
+                { id: 'DISABLED', label: 'Nonaktif' },
+              ]}
+            />
           </div>
 
-          <button
-            type="submit"
-            disabled={busy}
-            className="w-full rounded-xl bg-[#D6AE63] py-2.5 text-xs font-extrabold text-[#070D17] hover:bg-[#D6AE63]/90 disabled:opacity-50"
-          >
-            {busy
-              ? 'Menyimpan...'
-              : editingId
-                ? 'Simpan Perubahan (Versi Baru)'
-                : 'Simpan Strategi & Buat 3 Profil Mode'}
-          </button>
-        </form>
-
-        <div className="lg:col-span-7 dbs-card p-5 space-y-3">
-          <h2 className="font-display text-sm font-bold text-[#F0F4F8]">
-            Daftar Strategi Tersimpan ({strategies.length})
-          </h2>
-          {strategies.length === 0 ? (
-            <p className="text-xs text-[#8998AC] py-8 text-center">
-              Belum ada strategi tersimpan. Buat strategi pertama di panel kiri untuk menjalankan backtesting &amp; versioning.
-            </p>
+          {filteredStrategies.length === 0 ? (
+            <EmptyState
+              compact
+              title={
+                strategies.length === 0
+                  ? 'Belum ada strategi tersimpan'
+                  : 'Tidak ada strategi cocok dengan filter'
+              }
+              description="Buat strategi pertama di panel kiri untuk menjalankan backtesting & versioning."
+            />
           ) : (
             <div className="space-y-3">
-              {strategies.map((s) => {
+              {filteredStrategies.map((s) => {
                 const isBusyCard = actionId === s.id;
                 return (
                   <div
                     key={s.id}
                     className={`rounded-xl border p-4 space-y-3 transition ${
                       editingId === s.id
-                        ? 'border-[#D6AE63]/60 bg-[#0F1B2E]'
-                        : 'border-[rgba(145,170,200,0.14)] bg-[#0B1422]'
+                        ? 'border-[#D8B268]/65 bg-[#142238]/75'
+                        : 'border-[rgba(148,176,212,0.14)] bg-[#070D18]'
                     }`}
                   >
                     <div className="flex flex-wrap items-start justify-between gap-2">
                       <div className="space-y-1 min-w-0">
                         <div className="flex items-center gap-2 flex-wrap">
-                          <span className="font-display text-sm font-bold text-[#F0F4F8]">{s.name}</span>
-                          <span className="rounded bg-[#19C7C8]/15 px-2 py-0.5 text-[10px] font-bold text-[#19C7C8]">
-                            {s.instrument}
-                          </span>
-                          <span className="rounded bg-[#D6AE63]/15 px-2 py-0.5 text-[10px] font-bold text-[#D6AE63]">
-                            v{s.version_number ?? 1}
-                          </span>
-                          {s.in_active_cycle && (
-                            <span className="rounded bg-[#E8B85C]/20 border border-[#E8B85C]/50 px-2 py-0.5 text-[10px] font-bold text-[#E8B85C]">
-                              IN ACTIVE CYCLE
-                            </span>
-                          )}
+                          <span className="font-display text-sm font-bold text-[#EEF3F9]">{s.name}</span>
+                          <StatusPill tone="teal">{s.instrument}</StatusPill>
+                          <StatusPill tone="gold">v{s.version_number ?? 1}</StatusPill>
+                          {s.in_active_cycle && <StatusPill tone="warning">IN ACTIVE CYCLE</StatusPill>}
                         </div>
-                        <p className="text-xs text-[#8998AC]">{s.description || '—'}</p>
-                        <p className="text-[11px] text-[#8998AC] tabular-nums">
+                        <p className="text-xs text-[#92A4BC]">{s.description || '—'}</p>
+                        <p className="text-[11px] text-[#64768E] font-mono-num">
                           Dibuat: {fmtDate(s.created_at)} • Diperbarui: {fmtDate(s.updated_at)}
                         </p>
                       </div>
 
-                      <span
-                        className={`rounded-full px-3 py-1 text-[11px] font-bold shrink-0 ${
-                          s.is_active
-                            ? 'bg-[#16C784]/15 text-[#16C784] border border-[#16C784]/40'
-                            : 'bg-[#8998AC]/15 text-[#8998AC] border border-[#8998AC]/30'
-                        }`}
-                      >
+                      <StatusPill tone={s.is_active ? 'positive' : 'neutral'} dot={s.is_active}>
                         {s.is_active ? 'ENABLED' : 'DISABLED'}
-                      </span>
+                      </StatusPill>
                     </div>
 
-                    <div className="flex flex-wrap items-center justify-end gap-2 border-t border-[rgba(145,170,200,0.1)] pt-2.5 text-[11px]">
-                      <button
-                        type="button"
+                    <div className="flex flex-wrap items-center justify-end gap-2 border-t border-[rgba(148,176,212,0.1)] pt-2.5">
+                      <Button
+                        variant="secondary"
+                        size="xs"
                         disabled={isBusyCard}
+                        icon={<Pencil className="h-3 w-3 text-[#1ED3D4]" />}
                         onClick={() => startEdit(s)}
-                        className="inline-flex items-center gap-1 rounded-lg border border-[#19C7C8]/35 bg-[#102039] px-2.5 py-1.5 font-semibold text-[#19C7C8] hover:bg-[#19C7C8]/15 disabled:opacity-50"
                       >
-                        <Pencil className="h-3.5 w-3.5" /> Edit
-                      </button>
-                      <button
-                        type="button"
+                        Edit
+                      </Button>
+                      <Button
+                        variant="secondary"
+                        size="xs"
                         disabled={isBusyCard}
+                        icon={<Copy className="h-3 w-3 text-[#D8B268]" />}
                         onClick={() => void handleDuplicate(s)}
-                        className="inline-flex items-center gap-1 rounded-lg border border-[#D6AE63]/35 bg-[#0F1B2E] px-2.5 py-1.5 font-semibold text-[#D6AE63] hover:bg-[#D6AE63]/15 disabled:opacity-50"
                       >
-                        <Copy className="h-3.5 w-3.5" /> Duplicate
-                      </button>
-                      <button
-                        type="button"
+                        Duplicate
+                      </Button>
+                      <Button
+                        variant="secondary"
+                        size="xs"
                         disabled={isBusyCard}
+                        icon={<Power className="h-3 w-3" />}
                         onClick={() => void handleToggleActive(s)}
-                        className="inline-flex items-center gap-1 rounded-lg border border-[rgba(145,170,200,0.25)] bg-[#070D17] px-2.5 py-1.5 font-semibold text-[#F0F4F8] hover:border-[#16C784]/50 disabled:opacity-50"
                       >
-                        <Power className="h-3.5 w-3.5" /> {s.is_active ? 'Disable' : 'Enable'}
-                      </button>
-                      <button
-                        type="button"
+                        {s.is_active ? 'Disable' : 'Enable'}
+                      </Button>
+                      <Button
+                        variant="danger"
+                        size="xs"
                         disabled={isBusyCard}
+                        icon={<Trash2 className="h-3 w-3" />}
                         onClick={() => setDeleteTarget(s)}
-                        className="inline-flex items-center gap-1 rounded-lg border border-[#EA5B62]/45 bg-[#EA5B62]/10 px-2.5 py-1.5 font-semibold text-[#EA5B62] hover:bg-[#EA5B62]/20 disabled:opacity-50"
                       >
-                        <Trash2 className="h-3.5 w-3.5" /> Delete
-                      </button>
+                        Delete
+                      </Button>
                     </div>
                   </div>
                 );
               })}
             </div>
           )}
-        </div>
+        </SurfaceCard>
       </div>
 
-      {/* Delete Confirmation Modal (Exact Section 5 Spec) */}
-      {deleteTarget && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
-          <div className="w-full max-w-md rounded-2xl border border-[#EA5B62]/50 bg-[#0B1422] p-5 space-y-4 shadow-2xl">
-            <div className="flex items-start gap-3">
-              <div className="rounded-xl bg-[#EA5B62]/15 p-2.5 text-[#EA5B62]">
-                <AlertTriangle className="h-5 w-5" />
-              </div>
-              <div className="space-y-1">
-                <h3 className="font-display text-base font-extrabold text-[#F0F4F8]">Hapus Strategi?</h3>
-                <p className="text-xs text-[#B7C4D6]">
-                  Apakah Anda yakin ingin menghapus strategi ini? Tindakan ini tidak dapat dibatalkan.
-                </p>
-                <p className="text-[11px] font-semibold text-[#D6AE63] pt-1">
-                  Target: {deleteTarget.name} ({deleteTarget.instrument} • v{deleteTarget.version_number ?? 1})
-                </p>
-                {deleteTarget.in_active_cycle && (
-                  <p className="text-[11px] font-bold text-[#EA5B62] pt-1">
-                    STRATEGY CURRENTLY IN USE — Strategi sedang dipakai siklus aktif dan tidak akan dihapus paksa.
-                  </p>
-                )}
-              </div>
-            </div>
-            <div className="flex justify-end gap-2 pt-2">
-              <button
-                type="button"
-                disabled={Boolean(actionId)}
-                onClick={() => setDeleteTarget(null)}
-                className="rounded-xl border border-[rgba(145,170,200,0.25)] bg-[#070D17] px-4 py-2 text-xs font-bold text-[#F0F4F8]"
-              >
-                Batal
-              </button>
-              <button
-                type="button"
-                disabled={Boolean(actionId)}
-                onClick={() => void handleConfirmDelete()}
-                className="rounded-xl bg-[#EA5B62] px-4 py-2 text-xs font-extrabold text-white hover:bg-[#EA5B62]/90 disabled:opacity-50"
-              >
-                {actionId ? 'Menghapus...' : 'Hapus Strategi'}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      {/* Delete Confirmation Modal */}
+      <ConfirmModal
+        open={Boolean(deleteTarget)}
+        onClose={() => setDeleteTarget(null)}
+        title="Hapus Strategi?"
+        icon={<AlertTriangle className="h-5 w-5" />}
+        tone="danger"
+        confirmLabel="Hapus Strategi"
+        loading={Boolean(actionId)}
+        onConfirm={handleConfirmDelete}
+      >
+        <p>
+          Apakah Anda yakin ingin menghapus strategi{' '}
+          <strong className="text-[#F0C985]">
+            {deleteTarget?.name} ({deleteTarget?.instrument} • v{deleteTarget?.version_number ?? 1})
+          </strong>
+          ? Tindakan ini tidak dapat dibatalkan.
+        </p>
+        {deleteTarget?.in_active_cycle && (
+          <p className="rounded-lg border border-[#F0525A]/50 bg-[#F0525A]/12 p-2.5 font-bold text-[#F0525A]">
+            STRATEGY CURRENTLY IN USE — Strategi sedang dipakai siklus aktif dan tidak akan dihapus paksa.
+          </p>
+        )}
+      </ConfirmModal>
     </div>
   );
 };

@@ -1,7 +1,8 @@
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { useEffect, useState, useCallback, useRef } from 'react';
 import { RefreshCw } from 'lucide-react';
 import { dbsApi, getAccessToken, getApiBaseUrl, setApiBaseUrl } from '../../api/client';
 import type { DashboardData, SystemHealth, UserProfile } from '../../types/api';
+import { Button, FieldLabel, TextInput } from '../ui';
 import { SplashLogo } from './SplashLogo';
 import { SplashProgress } from './SplashProgress';
 import { InitializationStatus, type InitStepItem } from './InitializationStatus';
@@ -19,23 +20,36 @@ interface SplashScreenProps {
 }
 
 const INITIAL_STEPS: InitStepItem[] = [
-  { id: 'config', label: 'Loading configuration', status: 'pending' },
-  { id: 'backend', label: 'Checking backend connection', status: 'pending' },
-  { id: 'auth', label: 'Checking authentication', status: 'pending' },
-  { id: 'sync', label: 'Synchronizing application services', status: 'pending' },
-  { id: 'mt5', label: 'Checking MT5 connection', status: 'pending' },
-  { id: 'ready', label: 'Preparing dashboard', status: 'pending' },
+  { id: 'config', label: 'Inisialisasi konfigurasi aplikasi', status: 'pending' },
+  { id: 'backend', label: 'Pemeriksaan koneksi Backend API', status: 'pending' },
+  { id: 'auth', label: 'Verifikasi sesi autentikasi', status: 'pending' },
+  { id: 'mt5', label: 'Pemeriksaan koneksi MT5 & EA', status: 'pending' },
+  { id: 'ai', label: 'Inisialisasi modul AI Center', status: 'pending' },
+  { id: 'ready', label: 'Menyiapkan trading workspace', status: 'pending' },
 ];
 
 export const SplashScreen: React.FC<SplashScreenProps> = ({ warmStart = false, onReady }) => {
   const [steps, setSteps] = useState<InitStepItem[]>(INITIAL_STEPS);
-  const [currentMessage, setCurrentMessage] = useState('Initializing application...');
+  const [currentMessage, setCurrentMessage] = useState('Menginisialisasi DBS TRADE...');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [serverInput, setServerInput] = useState(getApiBaseUrl());
   const [exiting, setExiting] = useState(false);
 
+  const mountedRef = useRef(true);
+  const timersRef = useRef<number[]>([]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      timersRef.current.forEach((id) => window.clearTimeout(id));
+      timersRef.current = [];
+    };
+  }, []);
+
   const patchStep = useCallback(
     (id: string, status: InitStepItem['status'], detail?: string) => {
+      if (!mountedRef.current) return;
       setSteps((prev) => prev.map((s) => (s.id === id ? { ...s, status, detail } : s)));
     },
     []
@@ -45,83 +59,110 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({ warmStart = false, o
     setErrorMsg(null);
     setSteps(INITIAL_STEPS.map((s) => ({ ...s, status: 'pending', detail: undefined })));
 
-    // Stage 1: Configuration
-    setCurrentMessage('Loading configuration...');
+    // Stage 1: Brand Reveal & Configuration
+    setCurrentMessage('Memuat konfigurasi aplikasi...');
     patchStep('config', 'running');
     const baseUrl = getApiBaseUrl();
-    patchStep('config', 'done', new URL(baseUrl).host);
+    let hostLabel = baseUrl;
+    try {
+      hostLabel = new URL(baseUrl).host;
+    } catch {
+      // keep raw
+    }
+    patchStep('config', 'done', hostLabel);
 
     // Stage 2: Real Backend Health Check
-    setCurrentMessage('Checking backend connection...');
+    setCurrentMessage('Memeriksa koneksi Backend API...');
     patchStep('backend', 'running');
+    const t0 = performance.now();
     let health: SystemHealth;
     try {
       health = await dbsApi.health();
+      if (!mountedRef.current) return;
+      const ms = Math.round(performance.now() - t0);
       if (health.status !== 'healthy') {
-        patchStep('backend', 'warn', health.status);
+        patchStep('backend', 'warn', `${health.status} (${ms} ms)`);
       } else {
-        patchStep('backend', 'done', '200 OK');
+        patchStep('backend', 'done', `v${health.version} • ${ms} ms`);
       }
     } catch (err) {
-      const msg = (err as Error).message || 'Backend unreachable';
+      if (!mountedRef.current) return;
+      const msg = (err as Error).message || 'Backend tidak dapat dijangkau';
       patchStep('backend', 'error', 'Offline');
-      setCurrentMessage('Backend unavailable');
+      setCurrentMessage('Backend tidak tersedia');
       setErrorMsg(`Tidak dapat terhubung ke backend (${baseUrl}): ${msg}`);
       return;
     }
 
-    // Stage 3: Authentication check
-    setCurrentMessage('Checking authentication...');
+    // Stage 3: Authentication Check
+    setCurrentMessage('Memverifikasi autentikasi...');
     patchStep('auth', 'running');
     let user: UserProfile | null = null;
     if (getAccessToken()) {
       try {
         user = await dbsApi.me();
+        if (!mountedRef.current) return;
         patchStep('auth', 'done', user.role);
       } catch {
-        patchStep('auth', 'warn', 'Sign-in required');
+        if (!mountedRef.current) return;
+        patchStep('auth', 'warn', 'Perlu login');
       }
     } else {
-      patchStep('auth', 'done', 'Guest');
+      patchStep('auth', 'done', 'Tamu');
     }
 
-    // Stage 4 & 5: Synchronize services & Check MT5 (never block app if MT5 is offline!)
+    // Stage 4 & 5: MT5 Connection & AI Module Initialization (never blocks entry if MT5/AI offline!)
     let dashboard: DashboardData | null = null;
     if (user) {
-      setCurrentMessage('Synchronizing application services...');
-      patchStep('sync', 'running');
+      setCurrentMessage('Memeriksa terminal MT5 & EA...');
+      patchStep('mt5', 'running');
       try {
         dashboard = await dbsApi.dashboard();
-        patchStep('sync', 'done', dashboard.active_symbol);
+        if (!mountedRef.current) return;
+        const mt5State = dashboard.vps_ea_status || 'DISCONNECTED';
+        if (mt5State === 'ONLINE') {
+          patchStep('mt5', 'done', `${dashboard.active_symbol} ONLINE`);
+        } else {
+          patchStep('mt5', 'warn', mt5State);
+        }
       } catch {
-        patchStep('sync', 'warn', 'Partial');
+        if (!mountedRef.current) return;
+        patchStep('mt5', 'warn', 'Tertunda');
       }
 
-      setCurrentMessage('Checking MT5 connection...');
-      patchStep('mt5', 'running');
-      const mt5State = dashboard?.vps_ea_status || 'DISCONNECTED';
-      if (mt5State === 'ONLINE') {
-        patchStep('mt5', 'done', 'ONLINE');
+      setCurrentMessage('Menyiapkan modul AI Center...');
+      patchStep('ai', 'running');
+      if (dashboard) {
+        if (dashboard.ai?.enabled === false) {
+          patchStep('ai', 'warn', 'AI PAUSED');
+        } else if (dashboard.ai?.model) {
+          patchStep('ai', 'done', dashboard.ai.operating_mode || 'READY');
+        } else {
+          patchStep('ai', 'warn', 'Belum dikonfigurasi');
+        }
       } else {
-        // Explicitly allow dashboard access even when MT5 is disconnected
-        patchStep('mt5', 'warn', mt5State);
+        patchStep('ai', 'warn', 'Menunggu sinkronisasi');
       }
     } else {
-      patchStep('sync', 'done', 'Deferred');
-      patchStep('mt5', 'done', 'Pending auth');
+      patchStep('mt5', 'done', 'Menunggu login');
+      patchStep('ai', 'done', 'Menunggu login');
     }
 
-    // Stage 6: Prepare Dashboard / Login transition
-    setCurrentMessage('Preparing dashboard...');
-    patchStep('ready', 'done', 'Ready');
+    // Stage 6: Ready
+    setCurrentMessage('Siap masuk ke DBS TRADE...');
+    patchStep('ready', 'done', 'Siap');
 
-    const minDisplayMs = warmStart ? 260 : 750;
-    window.setTimeout(() => {
+    const minDisplayMs = warmStart ? 220 : 650;
+    const t1 = window.setTimeout(() => {
+      if (!mountedRef.current) return;
       setExiting(true);
-      window.setTimeout(() => {
+      const t2 = window.setTimeout(() => {
+        if (!mountedRef.current) return;
         onReady({ health, user, dashboard });
-      }, 300);
+      }, 280);
+      timersRef.current.push(t2);
     }, minDisplayMs);
+    timersRef.current.push(t1);
   }, [onReady, patchStep, warmStart]);
 
   useEffect(() => {
@@ -132,84 +173,87 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({ warmStart = false, o
 
   return (
     <SplashTransition exiting={exiting}>
-      {/* Subtle institutional ambient financial waveform & restrained candlestick details */}
+      {/* Restrained Obsidian & Champagne Gold Atmospheric Backdrop */}
       <div aria-hidden="true" className="pointer-events-none absolute inset-0 overflow-hidden">
-        <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 h-[420px] w-[420px] rounded-full bg-[#19C7C8]/[0.04] blur-3xl" />
-        <div className="absolute top-1/3 left-1/2 -translate-x-1/2 h-[260px] w-[520px] rounded-full bg-[#D6AE63]/[0.04] blur-3xl" />
+        <div className="absolute top-1/3 left-1/2 -translate-x-1/2 -translate-y-1/2 h-[340px] w-[520px] rounded-full bg-[#D8B268]/[0.05] blur-3xl" />
+        <div className="absolute bottom-1/4 left-1/2 -translate-x-1/2 h-[280px] w-[420px] rounded-full bg-[#1ED3D4]/[0.035] blur-3xl" />
         <svg
-          className="absolute bottom-8 left-1/2 -translate-x-1/2 w-[92%] max-w-3xl h-24 opacity-35"
+          className="absolute bottom-6 left-1/2 -translate-x-1/2 w-[92%] max-w-3xl h-20 opacity-30"
           viewBox="0 0 600 80"
           fill="none"
         >
           <path
             d="M0 58 Q60 44 115 52 T230 36 T350 42 T475 20 T600 28"
-            stroke="#19C7C8"
+            stroke="#D8B268"
             strokeWidth="1.5"
             className="animate-dbs-wave"
           />
           <path
             d="M0 64 Q80 54 150 58 T300 44 T450 32 T600 18"
-            stroke="#D6AE63"
+            stroke="#1ED3D4"
             strokeWidth="1"
             opacity="0.55"
             className="animate-dbs-wave"
           />
-          {/* Restrained institutional candlestick silhouettes */}
-          {[90, 130, 170, 210, 250, 290, 330, 370, 410, 450, 490].map((x, idx) => {
-            const up = idx % 3 !== 1;
-            const h = 10 + ((idx * 7) % 18);
-            const y = 52 - h - (idx % 4) * 4;
-            return (
-              <g key={x} opacity="0.35">
-                <line x1={x} y1={y - 5} x2={x} y2={y + h + 5} stroke={up ? '#16C784' : '#EA5B62'} strokeWidth="1" />
-                <rect x={x - 3} y={y} width="6" height={h} rx="1" fill={up ? '#16C784' : '#EA5B62'} />
-              </g>
-            );
-          })}
         </svg>
       </div>
 
-      <div className="relative z-10 flex w-full max-w-md flex-col items-center gap-6">
+      <div className="relative z-10 flex w-full max-w-md flex-col items-center gap-5">
         <SplashLogo compact={warmStart} />
 
         <div className="text-center space-y-1.5">
-          <h1 className="font-display text-2xl sm:text-3xl font-extrabold tracking-[0.14em] text-[#F0F4F8]">
-            DBS TRADE
-          </h1>
-          <p className="text-xs sm:text-sm font-semibold tracking-wide text-[#D6AE63]">
+          <div className="inline-flex items-center gap-2">
+            <h1 className="font-display text-2xl sm:text-3xl font-extrabold tracking-[0.14em] text-[#EEF3F9]">
+              DBS TRADE
+            </h1>
+          </div>
+          <p className="text-xs sm:text-sm font-semibold tracking-wide text-[#F0C985]">
             Institutional Trading Control Center PRO
           </p>
-          <p className="text-[11px] uppercase tracking-[0.22em] text-[#8998AC]">
-            Control • Monitor • Execute • Analyze
-          </p>
+          <div className="flex items-center justify-center gap-2">
+            <span className="rounded-full border border-[#D8B268]/40 bg-[#D8B268]/12 px-2.5 py-0.5 font-mono-num text-[10px] font-bold text-[#F0C985]">
+              v2.0.5
+            </span>
+            <span className="text-[10px] uppercase tracking-[0.2em] text-[#92A4BC]">
+              Control • Monitor • Execute • Analyze
+            </span>
+          </div>
         </div>
 
         <SplashProgress completedSteps={completed} totalSteps={steps.length} hasError={Boolean(errorMsg)} />
         <InitializationStatus steps={steps} currentMessage={currentMessage} />
 
         {errorMsg && (
-          <div className="w-full max-w-sm rounded-xl border border-[#EA5B62]/45 bg-[#EA5B62]/10 p-3.5 space-y-3">
-            <p className="text-xs text-[#EA5B62] leading-relaxed">{errorMsg}</p>
-            <div className="space-y-2">
-              <label className="block text-[11px] text-[#8998AC]">Backend API Base URL</label>
-              <input
+          <div className="w-full max-w-sm rounded-xl border border-[#F0525A]/50 bg-[#F0525A]/10 p-4 space-y-3">
+            <p className="text-xs text-[#F0525A] leading-relaxed">{errorMsg}</p>
+            <div>
+              <FieldLabel htmlFor="splash-server-url">Backend HTTPS API URL</FieldLabel>
+              <TextInput
+                id="splash-server-url"
                 type="url"
+                mono
                 value={serverInput}
                 onChange={(e) => setServerInput(e.target.value)}
-                className="w-full rounded-lg border border-[rgba(145,170,200,0.22)] bg-[#070D17] px-3 py-2 text-xs text-[#F0F4F8] focus:border-[#19C7C8] focus:outline-none"
               />
             </div>
-            <button
-              type="button"
-              onClick={() => {
-                setApiBaseUrl(serverInput);
-                void runBootSequence();
-              }}
-              className="flex w-full items-center justify-center gap-2 rounded-lg bg-[#19C7C8] px-4 py-2 text-xs font-bold text-[#070D17] hover:bg-[#19C7C8]/90 transition"
-            >
-              <RefreshCw className="h-3.5 w-3.5" />
-              Coba Hubungkan Ulang
-            </button>
+            <div className="flex gap-2">
+              <Button
+                variant="gold"
+                size="sm"
+                fullWidth
+                icon={<RefreshCw className="h-3.5 w-3.5" />}
+                onClick={() => {
+                  try {
+                    setApiBaseUrl(serverInput);
+                    void runBootSequence();
+                  } catch (e) {
+                    setErrorMsg((e as Error).message);
+                  }
+                }}
+              >
+                Coba Hubungkan Ulang
+              </Button>
+            </div>
           </div>
         )}
       </div>

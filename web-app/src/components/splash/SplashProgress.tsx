@@ -16,18 +16,18 @@ export const SplashProgress: React.FC<SplashProgressProps> = ({
 
   return (
     <div className="w-full max-w-sm space-y-2">
-      <div className="flex items-center justify-between text-xs text-[#8998AC] tabular-nums">
+      <div className="flex items-center justify-between text-xs text-[#92A4BC] font-mono-num">
         <span>
-          Stage {Math.min(completedSteps, totalSteps)} / {totalSteps}
+          Tahap {Math.min(completedSteps, totalSteps)} / {totalSteps}
         </span>
-        <span className={hasError ? 'text-[#EA5B62]' : 'text-[#D6AE63]'}>{ratio}%</span>
+        <span className={`font-bold ${hasError ? 'text-[#F0525A]' : 'text-[#F0C985]'}`}>{ratio}%</span>
       </div>
-      <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#102039] border border-[rgba(145,170,200,0.14)]">
+      <div className="h-2 w-full overflow-hidden rounded-full bg-[#0A111E] border border-[rgba(148,176,212,0.16)]">
         <div
-          className={`h-full rounded-full transition-all duration-300 ${
+          className={`h-full rounded-full transition-[width] duration-300 ${
             hasError
-              ? 'bg-[#EA5B62]'
-              : 'bg-gradient-to-r from-[#19C7C8] via-[#D6AE63] to-[#16C784]'
+              ? 'bg-[#F0525A]'
+              : 'bg-gradient-to-r from-[#D8B268] via-[#F0C985] to-[#16C784]'
           }`}
           style={{ width: `${ratio}%` }}
         />

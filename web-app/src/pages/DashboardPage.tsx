@@ -1,27 +1,48 @@
-import React from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
+  AlertOctagon,
+  AlertTriangle,
+  ArrowDownRight,
+  ArrowUpRight,
+  BarChart3,
   BrainCircuit,
-  FlaskConical,
+  Calendar,
+  CheckCircle2,
   Lock,
-  Unlock,
   PauseCircle,
   PlayCircle,
-  Server,
   ShieldCheck,
-  SlidersHorizontal,
-  BarChart3,
-  Cpu,
-  AlertTriangle,
+  Sparkles,
+  Target,
+  TrendingDown,
+  TrendingUp,
+  Unlock,
+  Wallet,
 } from 'lucide-react';
+import { dbsApi } from '../api/client';
 import type {
   AICostStats,
   AIUsageStats,
   DashboardData,
+  DealRecord,
   MarketCandlesResponse,
   NavRoute,
+  TradeCycleRecord,
 } from '../types/api';
 import { LightweightXauChart } from '../components/chart/LightweightXauChart';
+import {
+  AlertBanner,
+  Button,
+  ConfirmModal,
+  EmptyState,
+  MetricTile,
+  PageSkeleton,
+  SectionHeader,
+  SegmentedTabs,
+  StatusPill,
+  SurfaceCard,
+} from '../components/ui';
 
 interface DashboardPageProps {
   dashboard: DashboardData | null;
@@ -35,14 +56,29 @@ interface DashboardPageProps {
   onNavigate: (route: NavRoute) => void;
   onStartAuto: () => void;
   onStopAuto: () => void;
+  onGlobalRefresh: () => void;
+  onNotify: (msg: string, isError?: boolean) => void;
   actionBusy: boolean;
 }
 
-const fmtUsd = (v: number | null | undefined) =>
-  v == null ? '—' : `${v < 0 ? '-' : ''}$${Math.abs(v).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+const fmtUsd = (v: number | null | undefined, showPlus = false) => {
+  if (v == null) return '—';
+  const sign = v < 0 ? '-' : showPlus && v > 0 ? '+' : '';
+  return `${sign}$${Math.abs(v).toLocaleString('en-US', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })}`;
+};
 
-const fmtPrice = (v: number | null | undefined) =>
-  v == null ? '—' : v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const fmtNum = (v: number | null | undefined, decimals = 2) =>
+  v == null
+    ? '—'
+    : v.toLocaleString('en-US', {
+        minimumFractionDigits: decimals,
+        maximumFractionDigits: decimals,
+      });
+
+type OpsTab = 'positions' | 'pending' | 'history' | 'logs';
 
 export const DashboardPage: React.FC<DashboardPageProps> = ({
   dashboard,
@@ -56,163 +92,277 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
   onNavigate,
   onStartAuto,
   onStopAuto,
+  onGlobalRefresh,
+  onNotify,
   actionBusy,
 }) => {
-  if (!dashboard) {
-    return (
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-4 animate-pulse">
-        {[1, 2, 3].map((k) => (
-          <div key={k} className="dbs-card h-32 bg-[#102039]/60" />
-        ))}
-      </div>
+  const [opsTab, setOpsTab] = useState<OpsTab>('positions');
+  const [positions, setPositions] = useState<Array<Record<string, unknown>>>([]);
+  const [orders, setOrders] = useState<Array<Record<string, unknown>>>([]);
+  const [deals, setDeals] = useState<DealRecord[]>([]);
+  const [cycles, setCycles] = useState<TradeCycleRecord[]>([]);
+  const [opsLoaded, setOpsLoaded] = useState(false);
+
+  // Explicit Emergency Stop Confirmation Modal (same strict 2-step contract as TradingPage)
+  const [emgModal, setEmgModal] = useState(false);
+  const [emgCancelPending, setEmgCancelPending] = useState(true);
+  const [emgClosePositions, setEmgClosePositions] = useState(false);
+  const [emgBusy, setEmgBusy] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    if (!dashboard) return;
+    Promise.all([
+      dbsApi.positions().catch(() => []),
+      dbsApi.orders().catch(() => []),
+      dbsApi.history().catch(() => [] as DealRecord[]),
+      dbsApi.tradeCycles().catch(() => [] as TradeCycleRecord[]),
+    ]).then(([pos, ord, hist, cyc]) => {
+      if (!active) return;
+      setPositions(pos);
+      setOrders(ord);
+      setDeals(hist);
+      setCycles(cyc);
+      setOpsLoaded(true);
+    });
+    return () => {
+      active = false;
+    };
+  }, [dashboard?.trade_cycle.state, dashboard?.performance_30d?.total_trades, dashboard?.last_heartbeat_utc]);
+
+  const todayUtcDate = new Date().toISOString().slice(0, 10);
+  const todayStats = useMemo(() => {
+    const todays = deals.filter(
+      (d) =>
+        (d.entry_type === 'OUT' || d.entry_type === 'INOUT') &&
+        d.deal_time_utc.slice(0, 10) === todayUtcDate
     );
+    const net = todays.reduce((acc, d) => acc + d.profit + d.commission + d.swap, 0);
+    return { count: todays.length, net };
+  }, [deals, todayUtcDate]);
+
+  const openPositions = useMemo(
+    () => positions.filter((p) => String(p.status).toUpperCase() === 'OPEN'),
+    [positions]
+  );
+  const activeOrders = useMemo(
+    () => orders.filter((o) => ['PENDING', 'PLACED', 'ACTIVE'].includes(String(o.status).toUpperCase())),
+    [orders]
+  );
+
+  const handleEmergencyConfirm = async () => {
+    if (emgBusy) return;
+    setEmgBusy(true);
+    try {
+      await dbsApi.emergencyStop({
+        cancel_pending_orders: emgCancelPending,
+        confirm_close_open_positions: emgClosePositions,
+        reason: 'Operator triggered Emergency Stop from DBS TRADE PRO Dashboard',
+      });
+      setEmgModal(false);
+      onNotify('Emergency Stop dikirim ke backend & antrean EA. Penutupan final menunggu konfirmasi MT5.');
+      onGlobalRefresh();
+    } catch (err) {
+      onNotify((err as Error).message, true);
+    } finally {
+      setEmgBusy(false);
+    }
+  };
+
+  if (!dashboard) {
+    return <PageSkeleton cards={6} />;
   }
 
   const m = dashboard.account_metrics;
-  const candles = chartData?.candles ?? [];
-  const lastClose = candles.length > 0 ? candles[candles.length - 1].close : m.current_bid ?? null;
-  const prevClose = candles.length > 1 ? candles[candles.length - 2].close : null;
-  const priceDelta = lastClose != null && prevClose != null ? lastClose - prevClose : null;
-  const pctDelta = priceDelta != null && prevClose ? (priceDelta / prevClose) * 100 : null;
   const eaOnline = dashboard.vps_ea_status === 'ONLINE';
   const perf = dashboard.performance_30d;
   const rg = dashboard.risk_guard;
+  const fai = dashboard.full_ai_mode;
+  const aiOff = dashboard.ai.enabled === false;
+  const prot = dashboard.position_protection;
+
+  const aiModeText = aiOff
+    ? 'AI PAUSED (OFF)'
+    : dashboard.ai.operating_mode === 'HYBRID'
+      ? 'Full AI + Standard (Hybrid)'
+      : fai?.enabled
+        ? 'Full AI Mode'
+        : 'Standard Mode';
+
+  const latestDecision = fai?.latest_decision || (aiOff ? 'PAUSED' : 'WAIT');
+  const isBull =
+    latestDecision.includes('BUY') || String(fai?.latest_bias || '').toUpperCase() === 'BULLISH';
+  const isBear =
+    latestDecision.includes('SELL') || String(fai?.latest_bias || '').toUpperCase() === 'BEARISH';
+  const latestConfidence = fai?.latest_confidence ?? null;
 
   return (
     <div className="space-y-4">
-      {/* Row 1: Market Overview & Connection Status Strip */}
-      <div className="dbs-card-gold px-4 py-3 flex flex-wrap items-center justify-between gap-4">
-        {/* Instrument & Live Quote */}
-        <div className="flex items-center gap-4 flex-wrap">
-          <div className="flex items-center gap-2.5">
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl border border-[#D6AE63]/45 bg-[#D6AE63]/15 font-display text-xs font-extrabold text-[#D6AE63]">
-              Au
+      {/* Row 1: Hero Account Overview Strip (MT5 Broker Truth) */}
+      <SurfaceCard variant="gold" padding="md">
+        <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-4">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-[#D8B268]/45 bg-[#070D18] text-[#F0C985]">
+              <Wallet className="h-5 w-5" />
             </div>
-            <div>
-              <div className="flex items-center gap-2">
-                <span className="font-display text-base font-extrabold text-[#F0F4F8]">
-                  {dashboard.active_symbol}
-                </span>
-                <span className="text-[11px] text-[#8998AC]">Gold / US Dollar</span>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 flex-wrap">
+                <h1 className="font-display text-sm sm:text-base font-extrabold text-[#EEF3F9]">
+                  Account Overview (MT5)
+                </h1>
+                <StatusPill tone={dashboard.environment === 'LIVE' ? 'negative' : 'teal'}>
+                  {dashboard.environment}
+                </StatusPill>
+                <StatusPill tone="gold">{dashboard.active_symbol}</StatusPill>
               </div>
-              <div className="flex items-center gap-2 tabular-nums">
-                <span className="font-display text-lg font-extrabold text-[#16C784]">
-                  {fmtPrice(lastClose)}
-                </span>
-                {priceDelta != null && pctDelta != null && (
-                  <span
-                    className={`text-xs font-semibold ${
-                      priceDelta >= 0 ? 'text-[#16C784]' : 'text-[#EA5B62]'
-                    }`}
-                  >
-                    {priceDelta >= 0 ? '+' : ''}
-                    {priceDelta.toFixed(2)} ({pctDelta >= 0 ? '+' : ''}
-                    {pctDelta.toFixed(2)}%)
-                  </span>
-                )}
-              </div>
+              <p className="text-[11px] text-[#92A4BC] mt-0.5 truncate">
+                Mode: <strong className="text-[#EEF3F9]">{dashboard.active_mode}</strong>
+                {dashboard.pending_next_mode ? ` → Next: ${dashboard.pending_next_mode}` : ''} •{' '}
+                {fai?.market_execution_active ? 'Direct Market (BUY/SELL NOW)' : 'Pending Limit'}
+              </p>
             </div>
           </div>
 
-          <div className="hidden sm:block h-8 w-px bg-[rgba(145,170,200,0.16)]" />
-
-          <div className="flex items-center gap-5 text-xs tabular-nums">
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 xl:gap-5 font-mono-num">
             <div>
-              <p className="text-[11px] text-[#8998AC]">Bid</p>
-              <p className="font-semibold text-[#F0F4F8]">{fmtPrice(chartData?.current_bid ?? m.current_bid)}</p>
+              <p className="text-[10px] uppercase tracking-wider text-[#64768E]">Balance</p>
+              <p className="text-sm sm:text-base font-bold text-[#EEF3F9]">{fmtUsd(m.balance)}</p>
             </div>
             <div>
-              <p className="text-[11px] text-[#8998AC]">Ask</p>
-              <p className="font-semibold text-[#F0F4F8]">{fmtPrice(chartData?.current_ask ?? m.current_ask)}</p>
+              <p className="text-[10px] uppercase tracking-wider text-[#64768E]">Equity</p>
+              <p className="text-sm sm:text-base font-bold text-[#EEF3F9]">{fmtUsd(m.equity)}</p>
             </div>
             <div>
-              <p className="text-[11px] text-[#8998AC]">Spread</p>
-              <p className="font-semibold text-[#D6AE63]">
-                {m.current_spread_points != null ? `${m.current_spread_points.toFixed(1)} pts` : '—'}
+              <p className="text-[10px] uppercase tracking-wider text-[#64768E]">Floating P/L</p>
+              <p
+                className={`text-sm sm:text-base font-bold ${
+                  (m.floating_pl ?? 0) > 0
+                    ? 'text-[#16C784]'
+                    : (m.floating_pl ?? 0) < 0
+                      ? 'text-[#F0525A]'
+                      : 'text-[#EEF3F9]'
+                }`}
+              >
+                {fmtUsd(m.floating_pl, true)}
+              </p>
+            </div>
+            <div>
+              <p className="text-[10px] uppercase tracking-wider text-[#64768E]">Free Margin</p>
+              <p className="text-sm sm:text-base font-bold text-[#EEF3F9]">{fmtUsd(m.free_margin)}</p>
+            </div>
+            <div>
+              <p className="text-[10px] uppercase tracking-wider text-[#64768E]">Used Margin</p>
+              <p className="text-sm sm:text-base font-semibold text-[#92A4BC]">{fmtUsd(m.used_margin)}</p>
+            </div>
+            <div>
+              <p className="text-[10px] uppercase tracking-wider text-[#64768E]">Margin Level</p>
+              <p className="text-sm sm:text-base font-bold text-[#16C784]">
+                {m.margin_level != null && m.margin_level > 0 ? `${fmtNum(m.margin_level, 1)}%` : '—'}
               </p>
             </div>
           </div>
         </div>
+      </SurfaceCard>
 
-        {/* Environment + MT5 + VPS + EA Indicators */}
-        <div className="flex items-center gap-2.5 flex-wrap">
-          <span
-            className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-bold tracking-wide ${
-              dashboard.environment === 'LIVE'
-                ? 'border-[#EA5B62]/55 bg-[#EA5B62]/15 text-[#EA5B62]'
-                : 'border-[#19C7C8]/45 bg-[#19C7C8]/15 text-[#19C7C8]'
-            }`}
-          >
-            ENV: {dashboard.environment}
-          </span>
-
-          <div className="flex items-center gap-2 rounded-xl border border-[rgba(145,170,200,0.16)] bg-[#0B1422] px-3 py-1.5 text-xs">
-            <Cpu className="h-3.5 w-3.5 text-[#19C7C8]" />
-            <div>
-              <p className="text-[10px] text-[#8998AC] leading-none">MT5</p>
-              <p className={`font-semibold ${eaOnline ? 'text-[#16C784]' : 'text-[#EA5B62]'}`}>
-                {eaOnline ? 'Connected' : dashboard.vps_ea_status}
-              </p>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-2 rounded-xl border border-[rgba(145,170,200,0.16)] bg-[#0B1422] px-3 py-1.5 text-xs">
-            <Server className="h-3.5 w-3.5 text-[#19C7C8]" />
-            <div>
-              <p className="text-[10px] text-[#8998AC] leading-none">VPS</p>
-              <p className={`font-semibold ${eaOnline ? 'text-[#16C784]' : 'text-[#E8B85C]'}`}>
-                {eaOnline ? 'Online' : 'Offline'}
-              </p>
-            </div>
-          </div>
-
-          <button
-            type="button"
-            disabled={actionBusy}
-            onClick={dashboard.auto_trading_enabled ? onStopAuto : onStartAuto}
-            className={`flex items-center gap-2.5 rounded-xl border px-3 py-1.5 text-xs font-semibold transition ${
-              dashboard.auto_trading_enabled
-                ? 'border-[#16C784]/50 bg-[#16C784]/15 text-[#16C784]'
-                : 'border-[rgba(145,170,200,0.2)] bg-[#0B1422] text-[#8998AC] hover:border-[#D6AE63]/50'
-            }`}
-          >
-            <span>EA Auto: {dashboard.auto_trading_enabled ? 'RUNNING' : 'OFF'}</span>
-            <span
-              className={`inline-flex h-4 w-7 items-center rounded-full p-0.5 transition ${
-                dashboard.auto_trading_enabled ? 'bg-[#16C784] justify-end' : 'bg-[#192D46] justify-start'
-              }`}
-            >
-              <span className="h-3 w-3 rounded-full bg-white" />
-            </span>
-          </button>
-        </div>
+      {/* Row 2: 6 Institutional Performance KPIs (100% Real MT5 Deals) */}
+      <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3">
+        <MetricTile
+          compact
+          icon={<BarChart3 className="h-4 w-4 text-[#D8B268]" />}
+          label="Total Trades (30d)"
+          value={String(perf?.total_trades ?? 0)}
+          sublabel={`${perf?.winning_trades ?? 0}W / ${perf?.losing_trades ?? 0}L`}
+        />
+        <MetricTile
+          compact
+          icon={<Target className="h-4 w-4 text-[#1ED3D4]" />}
+          label="Win Rate"
+          value={perf && perf.total_trades > 0 ? `${perf.win_rate_pct.toFixed(1)}%` : '—'}
+          tone="teal"
+          sublabel="Terverifikasi MT5"
+        />
+        <MetricTile
+          compact
+          icon={
+            (perf?.net_profit ?? 0) >= 0 ? (
+              <TrendingUp className="h-4 w-4 text-[#16C784]" />
+            ) : (
+              <TrendingDown className="h-4 w-4 text-[#F0525A]" />
+            )
+          }
+          label="Net Profit (30d)"
+          value={fmtUsd(perf?.net_profit ?? 0, true)}
+          tone={(perf?.net_profit ?? 0) >= 0 ? 'positive' : 'negative'}
+          sublabel="Termasuk comm/swap"
+        />
+        <MetricTile
+          compact
+          icon={<Sparkles className="h-4 w-4 text-[#F0C985]" />}
+          label="Profit Factor"
+          value={perf && perf.total_trades > 0 ? perf.profit_factor.toFixed(2) : '—'}
+          tone="gold"
+          sublabel="30 hari terakhir"
+        />
+        <MetricTile
+          compact
+          icon={<TrendingDown className="h-4 w-4 text-[#F0525A]" />}
+          label="Max Drawdown"
+          value={perf && perf.total_trades > 0 ? `${perf.max_drawdown_pct.toFixed(2)}%` : '0.00%'}
+          tone={perf && perf.max_drawdown_pct > 0 ? 'negative' : 'default'}
+          sublabel="Peak-to-trough"
+        />
+        <MetricTile
+          compact
+          icon={<Calendar className="h-4 w-4 text-[#D8B268]" />}
+          label="Today P/L (UTC)"
+          value={fmtUsd(todayStats.net, true)}
+          tone={todayStats.net > 0 ? 'positive' : todayStats.net < 0 ? 'negative' : 'default'}
+          sublabel={`${todayStats.count} deal hari ini`}
+        />
       </div>
 
-      {/* Critical Alerts if present */}
-      {dashboard.alerts.length > 0 && (
-        <div className="rounded-xl border border-[#E8B85C]/45 bg-[#E8B85C]/10 px-4 py-2.5 flex items-center justify-between gap-3 flex-wrap">
-          <div className="flex items-center gap-2.5 text-xs text-[#F0F4F8]">
-            <AlertTriangle className="h-4 w-4 text-[#E8B85C] shrink-0" />
-            <span>
-              <strong className="text-[#E8B85C]">[{dashboard.alerts[0].severity}]</strong>{' '}
-              {dashboard.alerts[0].title} — {dashboard.alerts[0].message}
-            </span>
-          </div>
-          <button
-            type="button"
-            onClick={() => onNavigate('notifications')}
-            className="text-xs font-semibold text-[#D6AE63] hover:underline"
-          >
-            Lihat Semua ({dashboard.alerts.length})
-          </button>
-        </div>
+      {/* Fail-Closed ERROR_LOCKED or Critical Alert Strip */}
+      {dashboard.trade_cycle.state === 'ERROR_LOCKED' && (
+        <AlertBanner
+          tone="danger"
+          icon={<Lock className="h-4 w-4" />}
+          title="SINGLE CYCLE LOCK: ERROR_LOCKED"
+          action={
+            <Button variant="danger" size="xs" onClick={() => onNavigate('vps-monitor')}>
+              Buka di VPS Monitor
+            </Button>
+          }
+        >
+          {dashboard.trade_cycle.error_message ||
+            'Siklus dikunci fail-closed hingga rekonsiliasi MT5 diverifikasi bersih oleh operator.'}
+        </AlertBanner>
       )}
 
-      {/* Row 2: Main Chart (Left) + Metrik Akun MT5 (Right) */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-        <div className="lg:col-span-8">
+      {dashboard.alerts.length > 0 && dashboard.trade_cycle.state !== 'ERROR_LOCKED' && (
+        <AlertBanner
+          tone={
+            dashboard.alerts[0].severity === 'CRITICAL' || dashboard.alerts[0].severity === 'ERROR'
+              ? 'danger'
+              : 'warning'
+          }
+          icon={<AlertTriangle className="h-4 w-4" />}
+          title={`[${dashboard.alerts[0].severity}] ${dashboard.alerts[0].title}`}
+          action={
+            <Button variant="secondary" size="xs" onClick={() => onNavigate('notifications')}>
+              Semua Alert ({dashboard.alerts.length})
+            </Button>
+          }
+        >
+          {dashboard.alerts[0].message}
+        </AlertBanner>
+      )}
+
+      {/* Row 3: Dominant Live Chart (8 cols) + AI Trading Signal & Execution Control (4 cols) */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
+        <div className="lg:col-span-8 flex flex-col">
           <LightweightXauChart
             chartData={chartData}
+            activeSymbol={dashboard.active_symbol}
             selectedTimeframe={selectedTimeframe}
             onSelectTimeframe={onSelectTimeframe}
             onRefresh={onRefreshChart}
@@ -222,415 +372,547 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
           />
         </div>
 
+        {/* AI Trading Signal & EA Control Card */}
         <div className="lg:col-span-4 flex flex-col gap-4">
-          <div className="dbs-card p-4 flex-1 flex flex-col justify-between">
-            <div>
-              <div className="flex items-center justify-between mb-3">
-                <h2 className="font-display text-sm font-bold text-[#D6AE63] flex items-center gap-2">
-                  <BarChart3 className="h-4 w-4" /> Metrik Akun MT5
-                </h2>
-                <span className="text-[10px] font-semibold uppercase tracking-wider text-[#8998AC]">
-                  Broker Truth
-                </span>
+          <SurfaceCard padding="md" className="flex-1 flex flex-col justify-between gap-4">
+            <div className="space-y-3.5">
+              <SectionHeader
+                icon={<BrainCircuit className="h-4 w-4" />}
+                title="AI Trading Signal"
+                right={
+                  <StatusPill tone={aiOff ? 'negative' : 'teal'} dot pulse={!aiOff}>
+                    {aiModeText}
+                  </StatusPill>
+                }
+              />
+
+              {/* Decision & Confidence Banner */}
+              <div
+                className={`rounded-xl border p-3.5 space-y-2.5 ${
+                  aiOff
+                    ? 'border-[#F0525A]/35 bg-[#F0525A]/8'
+                    : isBull
+                      ? 'border-[#16C784]/40 bg-[#16C784]/10'
+                      : isBear
+                        ? 'border-[#F0525A]/40 bg-[#F0525A]/10'
+                        : 'border-[rgba(148,176,212,0.16)] bg-[#070D18]'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span
+                      className={`flex h-8 w-8 items-center justify-center rounded-lg ${
+                        isBull
+                          ? 'bg-[#16C784]/20 text-[#16C784]'
+                          : isBear
+                            ? 'bg-[#F0525A]/20 text-[#F0525A]'
+                            : 'bg-[#142238] text-[#92A4BC]'
+                      }`}
+                    >
+                      {isBull ? (
+                        <ArrowUpRight className="h-5 w-5" />
+                      ) : isBear ? (
+                        <ArrowDownRight className="h-5 w-5" />
+                      ) : (
+                        <Activity className="h-4 w-4" />
+                      )}
+                    </span>
+                    <div>
+                      <p
+                        className={`font-display text-base font-extrabold tracking-wide ${
+                          isBull
+                            ? 'text-[#16C784]'
+                            : isBear
+                              ? 'text-[#F0525A]'
+                              : 'text-[#EEF3F9]'
+                        }`}
+                      >
+                        {latestDecision}
+                      </p>
+                      <p className="text-[10px] text-[#92A4BC]">
+                        Bias: <strong className="text-[#EEF3F9]">{fai?.latest_bias || 'NEUTRAL'}</strong> •{' '}
+                        {dashboard.ai.model || 'Model belum dipilih'}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="text-right font-mono-num">
+                    <p className="text-[10px] text-[#92A4BC]">Confidence</p>
+                    <p className="text-sm font-bold text-[#F0C985]">
+                      {latestConfidence != null ? `${latestConfidence.toFixed(0)}%` : '—'}
+                    </p>
+                  </div>
+                </div>
+
+                {latestConfidence != null && (
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#050911]">
+                    <div
+                      className={`h-full rounded-full ${
+                        isBull ? 'bg-[#16C784]' : isBear ? 'bg-[#F0525A]' : 'bg-[#D8B268]'
+                      }`}
+                      style={{ width: `${Math.min(100, Math.max(0, latestConfidence))}%` }}
+                    />
+                  </div>
+                )}
               </div>
 
-              <div className="divide-y divide-[rgba(145,170,200,0.1)] text-[13px] tabular-nums">
-                {[
-                  { label: 'Balance', value: fmtUsd(m.balance), cls: 'text-[#F0F4F8] font-bold' },
-                  { label: 'Equity', value: fmtUsd(m.equity), cls: 'text-[#F0F4F8] font-bold' },
-                  { label: 'Free Margin', value: fmtUsd(m.free_margin), cls: 'text-[#F0F4F8]' },
-                  { label: 'Used Margin', value: fmtUsd(m.used_margin), cls: 'text-[#8998AC]' },
-                  {
-                    label: 'Margin Level',
-                    value: m.margin_level != null && m.margin_level > 0 ? `${m.margin_level.toFixed(1)}%` : '—',
-                    cls: 'text-[#F0F4F8]',
-                  },
-                  {
-                    label: 'Floating P/L',
-                    value: fmtUsd(m.floating_pl),
-                    cls:
-                      (m.floating_pl ?? 0) >= 0
-                        ? 'text-[#16C784] font-bold'
-                        : 'text-[#EA5B62] font-bold',
-                  },
-                  {
-                    label: 'Current Spread',
-                    value: m.current_spread_points != null ? `${m.current_spread_points.toFixed(1)} pts` : '—',
-                    cls: 'text-[#D6AE63] font-semibold',
-                  },
-                ].map((row) => (
-                  <div key={row.label} className="flex items-center justify-between py-2.5">
-                    <span className="text-[#8998AC]">{row.label}</span>
-                    <span className={row.cls}>{row.value}</span>
+              {/* Active Exposure Readout (Real MT5 Position or Pending Order) */}
+              {dashboard.active_position ? (
+                <div className="rounded-xl border border-[#1ED3D4]/35 bg-[#070D18] p-3 space-y-1.5 text-xs font-mono-num">
+                  <div className="flex items-center justify-between">
+                    <span className="font-bold text-[#1ED3D4]">
+                      POS #{dashboard.active_position.ticket}
+                    </span>
+                    <StatusPill
+                      tone={dashboard.active_position.direction === 'BUY' ? 'positive' : 'negative'}
+                    >
+                      {dashboard.active_position.direction} {dashboard.active_position.volume} lot
+                    </StatusPill>
                   </div>
-                ))}
+                  <div className="grid grid-cols-3 gap-2 pt-1 text-[11px]">
+                    <div>
+                      <span className="text-[#64768E] block text-[10px]">Entry</span>
+                      <span className="text-[#EEF3F9] font-semibold">{dashboard.active_position.entry}</span>
+                    </div>
+                    <div>
+                      <span className="text-[#64768E] block text-[10px]">Stop Loss</span>
+                      <span className="text-[#F0525A] font-semibold">{dashboard.active_position.sl}</span>
+                    </div>
+                    <div>
+                      <span className="text-[#64768E] block text-[10px]">Take Profit</span>
+                      <span className="text-[#16C784] font-semibold">{dashboard.active_position.tp}</span>
+                    </div>
+                  </div>
+                </div>
+              ) : dashboard.active_pending_order ? (
+                <div className="rounded-xl border border-[#D8B268]/35 bg-[#070D18] p-3 space-y-1.5 text-xs font-mono-num">
+                  <div className="flex items-center justify-between">
+                    <span className="font-bold text-[#F0C985]">
+                      PENDING #{dashboard.active_pending_order.ticket}
+                    </span>
+                    <StatusPill tone="gold">
+                      {dashboard.active_pending_order.order_type} {dashboard.active_pending_order.volume}
+                    </StatusPill>
+                  </div>
+                  <div className="grid grid-cols-3 gap-2 pt-1 text-[11px]">
+                    <div>
+                      <span className="text-[#64768E] block text-[10px]">Entry</span>
+                      <span className="text-[#EEF3F9] font-semibold">{dashboard.active_pending_order.entry}</span>
+                    </div>
+                    <div>
+                      <span className="text-[#64768E] block text-[10px]">SL</span>
+                      <span className="text-[#F0525A] font-semibold">{dashboard.active_pending_order.sl}</span>
+                    </div>
+                    <div>
+                      <span className="text-[#64768E] block text-[10px]">TP</span>
+                      <span className="text-[#16C784] font-semibold">{dashboard.active_pending_order.tp}</span>
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <div className="rounded-xl border border-[rgba(148,176,212,0.12)] bg-[#070D18] p-3 text-xs space-y-1">
+                  <p className="text-[10px] font-bold uppercase tracking-wider text-[#64768E]">
+                    AI Rationale Terbaru
+                  </p>
+                  <p className="text-[#92A4BC] leading-relaxed line-clamp-3">
+                    {fai?.latest_reason ||
+                      'Belum ada sinyal aktif. Aktifkan EA Auto atau buka AI Center untuk menjalankan analisis.'}
+                  </p>
+                </div>
+              )}
+
+              {/* Active Protection Chips */}
+              <div className="flex flex-wrap gap-1.5">
+                <StatusPill tone={prot?.auto_breakeven_enabled ? 'positive' : 'neutral'}>
+                  BEP: {prot?.auto_breakeven_enabled ? `ON (${prot.breakeven_trigger_pct}% TP)` : 'OFF'}
+                </StatusPill>
+                <StatusPill tone={prot?.trailing_stop_enabled ? 'gold' : 'neutral'}>
+                  Trailing: {prot?.trailing_stop_enabled ? `ON (${prot.trailing_distance_points} pts)` : 'OFF'}
+                </StatusPill>
               </div>
             </div>
 
-            {/* Active Pending Limit Order or Active Position Compact Banner */}
-            {(dashboard.active_pending_order || dashboard.active_position) && (
-              <div className="mt-3 rounded-xl border border-[#19C7C8]/35 bg-[#0B1422] p-3 text-xs space-y-1 tabular-nums">
-                {dashboard.active_position ? (
-                  <>
-                    <div className="flex justify-between font-bold text-[#19C7C8]">
-                      <span>POSITION #{dashboard.active_position.ticket}</span>
-                      <span>{dashboard.active_position.direction} {dashboard.active_position.volume} lot</span>
-                    </div>
-                    <div className="flex justify-between text-[#8998AC]">
-                      <span>Entry: {dashboard.active_position.entry}</span>
-                      <span>SL: {dashboard.active_position.sl} • TP: {dashboard.active_position.tp}</span>
-                    </div>
-                  </>
-                ) : dashboard.active_pending_order ? (
-                  <>
-                    <div className="flex justify-between font-bold text-[#D6AE63]">
-                      <span>PENDING #{dashboard.active_pending_order.ticket}</span>
-                      <span>{dashboard.active_pending_order.order_type} {dashboard.active_pending_order.volume} lot</span>
-                    </div>
-                    <div className="flex justify-between text-[#8998AC]">
-                      <span>Entry: {dashboard.active_pending_order.entry}</span>
-                      <span>SL: {dashboard.active_pending_order.sl} • TP: {dashboard.active_pending_order.tp}</span>
-                    </div>
-                    {dashboard.active_pending_order.thesis_status && (
-                      <div className="flex justify-between text-[11px] text-[#19C7C8]">
-                        <span>Thesis: {dashboard.active_pending_order.thesis_status}</span>
-                        <span>
-                          Mod: {dashboard.active_pending_order.modification_count ?? 0}
-                          {dashboard.active_pending_order.last_ai_action
-                            ? ` • ${dashboard.active_pending_order.last_ai_action}`
-                            : ''}
-                        </span>
-                      </div>
-                    )}
-                  </>
-                ) : null}
+            {/* Execution Action Controls */}
+            <div className="space-y-2 pt-2 border-t border-[rgba(148,176,212,0.12)]">
+              <Button
+                variant="gold"
+                size="md"
+                fullWidth
+                loading={actionBusy}
+                disabled={dashboard.auto_trading_enabled}
+                icon={<PlayCircle className="h-4 w-4" />}
+                onClick={onStartAuto}
+              >
+                {dashboard.auto_trading_enabled ? 'AUTO TRADING RUNNING' : 'START AUTO'}
+              </Button>
+              <div className="grid grid-cols-2 gap-2">
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  fullWidth
+                  disabled={actionBusy || !dashboard.auto_trading_enabled}
+                  icon={<PauseCircle className="h-3.5 w-3.5 text-[#F0B949]" />}
+                  onClick={onStopAuto}
+                >
+                  STOP ENTRY
+                </Button>
+                <Button
+                  variant="danger"
+                  size="sm"
+                  fullWidth
+                  icon={<AlertOctagon className="h-3.5 w-3.5" />}
+                  onClick={() => setEmgModal(true)}
+                >
+                  EMERGENCY
+                </Button>
               </div>
-            )}
-          </div>
+            </div>
+          </SurfaceCard>
         </div>
       </div>
 
-      {/* Row 3: 4 Institutional Status Cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
-        {/* Card 1: Status Sistem & Koneksi */}
-        <div className="dbs-card p-4 space-y-2.5">
-          <div className="flex items-center gap-2 text-sm font-bold text-[#F0F4F8]">
-            <Activity className="h-4 w-4 text-[#16C784]" />
-            <span>Status Sistem & Koneksi</span>
-          </div>
-          <div className="space-y-2 text-xs tabular-nums">
-            <div className="flex justify-between">
-              <span className="text-[#8998AC]">Instrumen Aktif</span>
-              <span className="font-bold text-[#F0F4F8]">{dashboard.active_symbol}</span>
-            </div>
-            <div className="flex justify-between">
-              <span className="text-[#8998AC]">Mode Trading</span>
-              <span className="rounded bg-[#19C7C8]/15 px-1.5 py-0.5 font-bold text-[#19C7C8]">
-                {dashboard.active_mode}
-              </span>
-            </div>
-            <div className="flex justify-between">
-              <span className="text-[#8998AC]">Status VPS & EA</span>
-              <span className={`font-bold ${eaOnline ? 'text-[#16C784]' : 'text-[#EA5B62]'}`}>
-                {dashboard.vps_ea_status}
-              </span>
-            </div>
-            <div className="flex justify-between">
-              <span className="text-[#8998AC]">Rekonsiliasi MT5</span>
-              <span className="font-semibold text-[#F0F4F8]">{dashboard.mt5_reconciliation_status}</span>
-            </div>
-            <div className="flex justify-between gap-2">
-              <span className="text-[#8998AC] shrink-0">Heartbeat (UTC)</span>
-              <span className="truncate text-[#8998AC]">
-                {dashboard.last_heartbeat_utc
-                  ? dashboard.last_heartbeat_utc.replace('T', ' ').slice(0, 19)
-                  : 'Belum ada'}
-              </span>
-            </div>
-          </div>
-        </div>
-
-        {/* Card 2: Single Active Trade Cycle Lock */}
-        <div className="dbs-card p-4 flex flex-col justify-between gap-2.5">
-          <div className="space-y-2.5">
-            <div className="flex items-center gap-2 text-sm font-bold text-[#F0F4F8]">
-              <Lock className="h-4 w-4 text-[#D6AE63]" />
-              <span>Single Active Trade Cycle Lock</span>
-            </div>
-            <div className="space-y-2 text-xs">
-              <div className="flex justify-between">
-                <span className="text-[#8998AC]">Status Siklus</span>
-                <span
-                  className={`font-bold ${
-                    dashboard.trade_cycle.state === 'IDLE'
-                      ? 'text-[#16C784]'
-                      : dashboard.trade_cycle.state === 'ERROR_LOCKED'
-                        ? 'text-[#EA5B62]'
-                        : 'text-[#E8B85C]'
-                  }`}
-                >
-                  {dashboard.trade_cycle.state}
-                </span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-[#8998AC]">Status Lock</span>
-                <span className="font-semibold text-[#F0F4F8]">
-                  {dashboard.trade_cycle.is_locked ? 'TERKUNCI (1 ACTIVE)' : 'TERBUKA (IDLE)'}
-                </span>
-              </div>
-            </div>
-          </div>
-
-          <div className="flex items-center justify-center py-2">
-            <div
-              className={`flex h-12 w-12 items-center justify-center rounded-full border-2 ${
-                dashboard.trade_cycle.state === 'ERROR_LOCKED'
-                  ? 'border-[#EA5B62] bg-[#EA5B62]/15 text-[#EA5B62]'
-                  : dashboard.trade_cycle.is_locked
-                    ? 'border-[#D6AE63] bg-[#D6AE63]/15 text-[#D6AE63]'
-                    : 'border-[#19C7C8] bg-[#19C7C8]/15 text-[#19C7C8]'
-              }`}
+      {/* Row 4: Bottom Tabbed Operations Panel (8 cols) + Market & System Status (4 cols) */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+        <SurfaceCard padding="md" className="lg:col-span-8 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <SegmentedTabs
+              size="sm"
+              activeId={opsTab}
+              onChange={setOpsTab}
+              items={[
+                { id: 'positions', label: 'Open Positions', badge: openPositions.length },
+                { id: 'pending', label: 'Pending Orders', badge: activeOrders.length },
+                { id: 'history', label: 'Trade History', badge: deals.length },
+                { id: 'logs', label: 'Execution Logs', badge: cycles.length },
+              ]}
+            />
+            <Button
+              variant="ghost"
+              size="xs"
+              onClick={() =>
+                onNavigate(opsTab === 'history' ? 'history' : opsTab === 'logs' ? 'vps-monitor' : 'trading')
+              }
             >
-              {dashboard.trade_cycle.is_locked ? <Lock className="h-5 w-5" /> : <Unlock className="h-5 w-5" />}
-            </div>
+              Lihat Lengkap →
+            </Button>
           </div>
-        </div>
 
-        {/* Card 3: AI Center */}
-        <div className="dbs-card p-4 space-y-2.5">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2 text-sm font-bold text-[#F0F4F8]">
-              <BrainCircuit className="h-4 w-4 text-[#19C7C8]" />
-              <span>AI Center</span>
+          {!opsLoaded ? (
+            <div className="h-36 rounded-xl bg-[#070D18]/70 animate-pulse" />
+          ) : opsTab === 'positions' ? (
+            openPositions.length === 0 ? (
+              <EmptyState
+                compact
+                title="Tidak ada posisi terbuka saat ini"
+                description="Single Active Cycle Lock dalam kondisi siap menerima entry baru saat kondisi strategi & AI terpenuhi."
+              />
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs font-mono-num">
+                  <thead className="text-[11px] text-[#64768E] border-b border-[rgba(148,176,212,0.12)]">
+                    <tr>
+                      <th className="py-2 pr-3">Ticket</th>
+                      <th className="py-2 pr-3">Symbol</th>
+                      <th className="py-2 pr-3">Type</th>
+                      <th className="py-2 pr-3">Vol</th>
+                      <th className="py-2 pr-3">Entry</th>
+                      <th className="py-2 pr-3">SL / TP</th>
+                      <th className="py-2">P/L</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[rgba(148,176,212,0.08)]">
+                    {openPositions.slice(0, 8).map((p) => {
+                      const pl = Number(p.floating_profit ?? p.realized_profit ?? 0);
+                      return (
+                        <tr key={String(p.id)} className="hover:bg-[#142238]/50">
+                          <td className="py-2 pr-3 font-semibold text-[#EEF3F9]">
+                            #{String(p.broker_position_ticket)}
+                          </td>
+                          <td className="py-2 pr-3">{String(p.symbol || dashboard.active_symbol)}</td>
+                          <td className="py-2 pr-3">
+                            <StatusPill tone={String(p.direction) === 'BUY' ? 'positive' : 'negative'}>
+                              {String(p.direction)}
+                            </StatusPill>
+                          </td>
+                          <td className="py-2 pr-3">{String(p.volume_current)}</td>
+                          <td className="py-2 pr-3">{String(p.price_open)}</td>
+                          <td className="py-2 pr-3">
+                            <span className="text-[#F0525A]">{String(p.sl)}</span> /{' '}
+                            <span className="text-[#16C784]">{String(p.tp)}</span>
+                          </td>
+                          <td
+                            className={`py-2 font-bold ${
+                              pl >= 0 ? 'text-[#16C784]' : 'text-[#F0525A]'
+                            }`}
+                          >
+                            {fmtUsd(pl, true)}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )
+          ) : opsTab === 'pending' ? (
+            activeOrders.length === 0 ? (
+              <EmptyState compact title="Tidak ada pending limit order aktif" />
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs font-mono-num">
+                  <thead className="text-[11px] text-[#64768E] border-b border-[rgba(148,176,212,0.12)]">
+                    <tr>
+                      <th className="py-2 pr-3">Ticket</th>
+                      <th className="py-2 pr-3">Type</th>
+                      <th className="py-2 pr-3">Vol</th>
+                      <th className="py-2 pr-3">Entry / SL / TP</th>
+                      <th className="py-2">Status</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[rgba(148,176,212,0.08)]">
+                    {activeOrders.slice(0, 8).map((o) => (
+                      <tr key={String(o.id)} className="hover:bg-[#142238]/50">
+                        <td className="py-2 pr-3 font-semibold">#{String(o.broker_ticket)}</td>
+                        <td className="py-2 pr-3 text-[#1ED3D4] font-bold">{String(o.order_type)}</td>
+                        <td className="py-2 pr-3">{String(o.volume)}</td>
+                        <td className="py-2 pr-3">
+                          {String(o.price_open)} / <span className="text-[#F0525A]">{String(o.sl)}</span> /{' '}
+                          <span className="text-[#16C784]">{String(o.tp)}</span>
+                        </td>
+                        <td className="py-2">
+                          <StatusPill tone="gold">{String(o.status)}</StatusPill>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )
+          ) : opsTab === 'history' ? (
+            deals.length === 0 ? (
+              <EmptyState
+                compact
+                title="Belum ada deal tertutup dari MT5"
+                description="Riwayat deal otomatis tersinkronisasi dari MT5 EA v2.0.4 setiap rekonsiliasi."
+              />
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs font-mono-num">
+                  <thead className="text-[11px] text-[#64768E] border-b border-[rgba(148,176,212,0.12)]">
+                    <tr>
+                      <th className="py-2 pr-3">Ticket</th>
+                      <th className="py-2 pr-3">Symbol</th>
+                      <th className="py-2 pr-3">Dir</th>
+                      <th className="py-2 pr-3">Vol</th>
+                      <th className="py-2 pr-3">Price</th>
+                      <th className="py-2 pr-3">Profit</th>
+                      <th className="py-2">Time (UTC)</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[rgba(148,176,212,0.08)]">
+                    {deals.slice(0, 8).map((d) => (
+                      <tr key={d.broker_deal_ticket} className="hover:bg-[#142238]/50">
+                        <td className="py-2 pr-3 font-semibold text-[#EEF3F9]">#{d.broker_deal_ticket}</td>
+                        <td className="py-2 pr-3">{d.symbol}</td>
+                        <td className="py-2 pr-3">
+                          <StatusPill tone={d.direction === 'BUY' ? 'positive' : 'negative'}>
+                            {d.direction}
+                          </StatusPill>
+                        </td>
+                        <td className="py-2 pr-3">{d.volume.toFixed(2)}</td>
+                        <td className="py-2 pr-3">{d.price.toFixed(2)}</td>
+                        <td
+                          className={`py-2 pr-3 font-bold ${
+                            d.profit >= 0 ? 'text-[#16C784]' : 'text-[#F0525A]'
+                          }`}
+                        >
+                          {fmtUsd(d.profit, true)}
+                        </td>
+                        <td className="py-2 text-[#92A4BC]">{d.deal_time_utc.replace('T', ' ').slice(0, 19)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )
+          ) : cycles.length === 0 ? (
+            <EmptyState compact title="Belum ada log siklus eksekusi" />
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs font-mono-num">
+                <thead className="text-[11px] text-[#64768E] border-b border-[rgba(148,176,212,0.12)]">
+                  <tr>
+                    <th className="py-2 pr-3">Setup ID</th>
+                    <th className="py-2 pr-3">Mode</th>
+                    <th className="py-2 pr-3">State</th>
+                    <th className="py-2 pr-3">Lock</th>
+                    <th className="py-2">Time (UTC)</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[rgba(148,176,212,0.08)]">
+                  {cycles.slice(0, 8).map((c) => (
+                    <tr key={c.id} className="hover:bg-[#142238]/50">
+                      <td className="py-2 pr-3 text-[#EEF3F9] truncate max-w-[160px]">{c.setup_id}</td>
+                      <td className="py-2 pr-3 text-[#92A4BC]">{c.trading_mode_locked}</td>
+                      <td className="py-2 pr-3">
+                        <StatusPill
+                          tone={
+                            c.state === 'CLOSED'
+                              ? 'positive'
+                              : c.state === 'ERROR_LOCKED' || c.state === 'REJECTED'
+                                ? 'negative'
+                                : 'teal'
+                          }
+                        >
+                          {c.state}
+                        </StatusPill>
+                      </td>
+                      <td className="py-2 pr-3">{c.is_active_lock ? 'LOCKED' : 'RELEASED'}</td>
+                      <td className="py-2 text-[#92A4BC]">{c.locked_at.replace('T', ' ').slice(0, 19)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
             </div>
-            <span
-              className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
-                dashboard.ai.enabled === false
-                  ? 'bg-[#EA5B62]/15 text-[#EA5B62] border border-[#EA5B62]/45'
-                  : dashboard.ai.model
-                    ? 'bg-[#16C784]/15 text-[#16C784] border border-[#16C784]/40'
-                    : 'bg-[#E8B85C]/15 text-[#E8B85C] border border-[#E8B85C]/40'
-              }`}
-            >
-              {dashboard.ai.enabled === false
-                ? 'PAUSED (OFF)'
-                : dashboard.ai.model
-                  ? 'Aktif'
-                  : 'Belum Dipilih'}
-            </span>
-          </div>
-          <div className="space-y-2 text-xs tabular-nums">
-            <div className="flex justify-between gap-2">
-              <span className="text-[#8998AC]">Provider / Model</span>
-              <span className="truncate font-semibold text-[#F0F4F8]">
-                {dashboard.ai.provider || '—'} / {dashboard.ai.model || '—'}
-              </span>
-            </div>
-            <div className="flex justify-between">
-              <span className="text-[#8998AC]">AI Usage (30d)</span>
-              <span className="text-[#F0F4F8]">
-                {aiUsage ? `${aiUsage.total_requests} req (${aiUsage.cache_hits} cache)` : '0 req'}
-              </span>
-            </div>
-            <div className="flex justify-between">
-              <span className="text-[#8998AC]">Estimasi Biaya Bln</span>
-              <span className="text-[#D6AE63]">
-                {aiCost
-                  ? `$${aiCost.monthly_estimated_cost_usd.toFixed(4)} / $${aiCost.monthly_budget_usd.toFixed(2)}`
-                  : `$0.0000 / $${dashboard.ai.monthly_budget_usd.toFixed(2)}`}
-              </span>
-            </div>
-            <div className="flex justify-between">
-              <span className="text-[#8998AC]">Status Analisis</span>
-              <span
-                className={
-                  dashboard.ai.enabled === false
-                    ? 'text-[#EA5B62] font-bold'
-                    : aiCost?.hard_stop_triggered && !dashboard.full_ai_mode?.enabled
-                      ? 'text-[#EA5B62] font-bold'
-                      : 'text-[#16C784]'
+          )}
+        </SurfaceCard>
+
+        {/* Market, Risk & System Telemetry Status Card */}
+        <SurfaceCard padding="md" className="lg:col-span-4 space-y-3">
+          <SectionHeader
+            icon={<ShieldCheck className="h-4 w-4" />}
+            title="Market & System Status"
+            right={
+              <StatusPill
+                tone={
+                  dashboard.trade_cycle.state === 'ERROR_LOCKED'
+                    ? 'negative'
+                    : dashboard.trade_cycle.is_locked
+                      ? 'gold'
+                      : 'positive'
+                }
+                icon={
+                  dashboard.trade_cycle.is_locked ? (
+                    <Lock className="h-3 w-3" />
+                  ) : (
+                    <Unlock className="h-3 w-3" />
+                  )
                 }
               >
-                {dashboard.ai.enabled === false
-                  ? 'AI PAUSED (0 Token)'
-                  : dashboard.ai.operating_mode === 'HYBRID'
-                    ? `HYBRID (${dashboard.full_ai_mode?.latest_decision || 'SIAP'})`
-                    : dashboard.full_ai_mode?.enabled
-                      ? `FULL AI (${dashboard.full_ai_mode.latest_decision || 'SIAP'})`
-                      : dashboard.ai.model
-                        ? 'STANDARD (Konfirmasi)'
-                        : 'WAIT / No Trade'}
-              </span>
-            </div>
-          </div>
-        </div>
+                {dashboard.trade_cycle.state}
+              </StatusPill>
+            }
+          />
 
-        {/* Card 4: Risk Guard */}
-        <div className="dbs-card p-4 space-y-2.5">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2 text-sm font-bold text-[#F0F4F8]">
-              <ShieldCheck className="h-4 w-4 text-[#D6AE63]" />
-              <span>Risk Guard</span>
-            </div>
-            <span
-              className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
-                dashboard.risk_status.is_risk_off
-                  ? 'bg-[#EA5B62]/20 text-[#EA5B62] border border-[#EA5B62]/60'
-                  : dashboard.risk_status.risk_mode === 'AGGRESSIVE'
-                    ? 'bg-[#E8B85C]/20 text-[#E8B85C] border border-[#E8B85C]/50'
-                    : dashboard.risk_status.configured
-                      ? 'bg-[#16C784]/15 text-[#16C784] border border-[#16C784]/40'
-                      : 'bg-[#E8B85C]/15 text-[#E8B85C] border border-[#E8B85C]/40'
-              }`}
-            >
-              {dashboard.risk_status.is_risk_off
-                ? 'RISK OFF'
-                : dashboard.risk_status.risk_mode || (dashboard.risk_status.configured ? 'Dikonfirmasi' : 'Belum Diatur')}
-            </span>
+          <div className="divide-y divide-[rgba(148,176,212,0.08)] text-xs font-mono-num">
+            {[
+              {
+                label: 'Backend WebSocket',
+                val: wsConnected ? 'Connected' : 'Reconnecting',
+                cls: wsConnected ? 'text-[#16C784]' : 'text-[#F0B949]',
+              },
+              {
+                label: 'MT5 Terminal & EA',
+                val: eaOnline ? 'ONLINE' : dashboard.vps_ea_status,
+                cls: eaOnline ? 'text-[#16C784]' : 'text-[#F0525A]',
+              },
+              {
+                label: 'Rekonsiliasi MT5',
+                val: dashboard.mt5_reconciliation_status,
+                cls:
+                  dashboard.mt5_reconciliation_status === 'OK'
+                    ? 'text-[#16C784]'
+                    : 'text-[#F0B949]',
+              },
+              {
+                label: 'Heartbeat (UTC)',
+                val: dashboard.last_heartbeat_utc
+                  ? dashboard.last_heartbeat_utc.replace('T', ' ').slice(11, 19)
+                  : 'Belum ada',
+                cls: 'text-[#92A4BC]',
+              },
+              {
+                label: 'Risk Guard Mode',
+                val: dashboard.risk_status.is_risk_off
+                  ? 'RISK OFF'
+                  : dashboard.risk_status.risk_mode || 'CONFIGURED',
+                cls: dashboard.risk_status.is_risk_off ? 'text-[#F0525A] font-bold' : 'text-[#16C784]',
+              },
+              {
+                label: 'Lot Policy',
+                val:
+                  rg?.lot_mode === 'MANUAL'
+                    ? `Manual (${rg.configured_lot ?? '—'})`
+                    : rg?.lot_mode === 'AUTO'
+                      ? `Auto (${rg.auto_risk_percent ?? '—'}%)`
+                      : '—',
+                cls: 'text-[#EEF3F9]',
+              },
+              {
+                label: 'AI Usage (30d)',
+                val: aiUsage
+                  ? `${aiUsage.total_requests} req • $${(aiCost?.monthly_estimated_cost_usd ?? 0).toFixed(3)}`
+                  : '0 req',
+                cls: 'text-[#F0C985]',
+              },
+            ].map((row) => (
+              <div key={row.label} className="flex items-center justify-between gap-2 py-2">
+                <span className="flex items-center gap-1.5 text-[#92A4BC]">
+                  <CheckCircle2 className="h-3 w-3 text-[#64768E] shrink-0" />
+                  {row.label}
+                </span>
+                <span className={`font-semibold truncate ${row.cls}`}>{row.val}</span>
+              </div>
+            ))}
           </div>
-          <div className="space-y-2 text-xs tabular-nums">
-            <div className="flex justify-between">
-              <span className="text-[#8998AC]">Daily Loss Limit</span>
-              <span className="text-[#F0F4F8]">
-                {rg?.max_daily_loss_pct != null ? `${rg.max_daily_loss_pct}%` : '—'}
-              </span>
-            </div>
-            <div className="flex justify-between">
-              <span className="text-[#8998AC]">Max Drawdown</span>
-              <span className="text-[#F0F4F8]">
-                {rg?.max_drawdown_pct != null ? `${rg.max_drawdown_pct}%` : '—'}
-              </span>
-            </div>
-            <div className="flex justify-between">
-              <span className="text-[#8998AC]">Max Open Positions</span>
-              <span className="font-bold text-[#19C7C8]">1 (Single Cycle)</span>
-            </div>
-            <div className="flex justify-between">
-              <span className="text-[#8998AC]">Lot Policy</span>
-              <span className="text-[#F0F4F8]">
-                {rg?.lot_mode === 'MANUAL'
-                  ? `Manual (${rg.configured_lot ?? '—'})`
-                  : rg?.lot_mode === 'AUTO'
-                    ? `Auto (${rg.auto_risk_percent ?? '—'}%)`
-                    : '—'}
-              </span>
-            </div>
-            <div className="flex justify-between">
-              <span className="text-[#8998AC]">Max Spread</span>
-              <span className="text-[#F0F4F8]">
-                {rg?.max_spread_points != null ? `${rg.max_spread_points} pts` : '—'}
-              </span>
-            </div>
+
+          <div className="grid grid-cols-3 gap-2 pt-1">
+            <Button variant="secondary" size="xs" fullWidth onClick={() => onNavigate('risk')}>
+              Risk &amp; BEP
+            </Button>
+            <Button variant="secondary" size="xs" fullWidth onClick={() => onNavigate('ai-center')}>
+              AI Center
+            </Button>
+            <Button variant="secondary" size="xs" fullWidth onClick={() => onNavigate('reports')}>
+              Reports
+            </Button>
           </div>
-        </div>
+        </SurfaceCard>
       </div>
 
-      {/* Row 4: Trading Performance (30 Hari) — 100% Real Aggregated Deals */}
-      <div className="dbs-card p-4">
-        <div className="flex items-center justify-between mb-3">
-          <h2 className="font-display text-sm font-bold text-[#F0F4F8] flex items-center gap-2">
-            <BarChart3 className="h-4 w-4 text-[#D6AE63]" /> Performa Trading (30 Hari — Data Riil MT5)
-          </h2>
-          <span className="text-[11px] text-[#8998AC]">
-            {perf && perf.total_trades > 0 ? 'Terverifikasi Deal MT5' : 'Belum ada deal tertutup 30 hari terakhir'}
-          </span>
-        </div>
-
-        <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3 tabular-nums">
-          {[
-            { label: 'Total Trade', value: String(perf?.total_trades ?? 0), cls: 'text-[#F0F4F8]' },
-            { label: 'Win Trade', value: String(perf?.winning_trades ?? 0), cls: 'text-[#16C784]' },
-            { label: 'Loss Trade', value: String(perf?.losing_trades ?? 0), cls: 'text-[#EA5B62]' },
-            { label: 'Win Rate', value: perf && perf.total_trades > 0 ? `${perf.win_rate_pct.toFixed(2)}%` : '—', cls: 'text-[#19C7C8]' },
-            {
-              label: 'Net Profit',
-              value: fmtUsd(perf?.net_profit ?? 0),
-              cls: (perf?.net_profit ?? 0) >= 0 ? 'text-[#16C784]' : 'text-[#EA5B62]',
-            },
-            { label: 'Profit Factor', value: perf && perf.total_trades > 0 ? perf.profit_factor.toFixed(2) : '—', cls: 'text-[#D6AE63]' },
-            {
-              label: 'Max Drawdown',
-              value: perf && perf.total_trades > 0 ? `-${perf.max_drawdown_pct.toFixed(2)}%` : '0.00%',
-              cls: 'text-[#EA5B62]',
-            },
-          ].map((stat) => (
-            <div
-              key={stat.label}
-              className="rounded-xl border border-[rgba(145,170,200,0.12)] bg-[#0B1422]/85 px-3 py-2.5"
-            >
-              <p className="text-[11px] text-[#8998AC]">{stat.label}</p>
-              <p className={`font-display text-base sm:text-lg font-extrabold mt-0.5 ${stat.cls}`}>
-                {stat.value}
-              </p>
-            </div>
-          ))}
-        </div>
-      </div>
-
-      {/* Row 5: Bottom Quick Action Controls (Limit Only — No Market Order Pathway) */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
-        <button
-          type="button"
-          disabled={actionBusy || dashboard.auto_trading_enabled}
-          onClick={onStartAuto}
-          className="dbs-btn-gold rounded-xl p-3.5 flex items-center gap-3 text-left disabled:opacity-50"
-        >
-          <PlayCircle className="h-7 w-7 text-[#D6AE63] shrink-0" />
-          <div className="min-w-0">
-            <p className="text-sm font-bold text-[#F0F4F8] truncate">Jalankan EA</p>
-            <p className="text-[11px] text-[#8998AC] truncate">Aktifkan Auto Trade</p>
-          </div>
-        </button>
-
-        <button
-          type="button"
-          disabled={actionBusy || !dashboard.auto_trading_enabled}
-          onClick={onStopAuto}
-          className="dbs-card p-3.5 flex items-center gap-3 text-left hover:border-[#EA5B62]/50 disabled:opacity-50"
-        >
-          <PauseCircle className="h-7 w-7 text-[#EA5B62] shrink-0" />
-          <div className="min-w-0">
-            <p className="text-sm font-bold text-[#F0F4F8] truncate">Hentikan EA</p>
-            <p className="text-[11px] text-[#8998AC] truncate">Stop Entry Baru</p>
-          </div>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => onNavigate('risk')}
-          className="dbs-card p-3.5 flex items-center gap-3 text-left hover:border-[#19C7C8]/50"
-        >
-          <SlidersHorizontal className="h-7 w-7 text-[#19C7C8] shrink-0" />
-          <div className="min-w-0">
-            <p className="text-sm font-bold text-[#F0F4F8] truncate">Pengaturan EA</p>
-            <p className="text-[11px] text-[#8998AC] truncate">Parameter & Risk</p>
-          </div>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => onNavigate('backtesting')}
-          className="dbs-card p-3.5 flex items-center gap-3 text-left hover:border-[#19C7C8]/50"
-        >
-          <FlaskConical className="h-7 w-7 text-[#19C7C8] shrink-0" />
-          <div className="min-w-0">
-            <p className="text-sm font-bold text-[#F0F4F8] truncate">Backtesting</p>
-            <p className="text-[11px] text-[#8998AC] truncate">Uji Strategi</p>
-          </div>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => onNavigate('reports')}
-          className="dbs-card p-3.5 flex items-center gap-3 text-left hover:border-[#D6AE63]/50 col-span-2 sm:col-span-1"
-        >
-          <BarChart3 className="h-7 w-7 text-[#D6AE63] shrink-0" />
-          <div className="min-w-0">
-            <p className="text-sm font-bold text-[#F0F4F8] truncate">Laporan</p>
-            <p className="text-[11px] text-[#8998AC] truncate">Performa & Statistik</p>
-          </div>
-        </button>
-      </div>
+      {/* Explicit 2-Step Emergency Stop Confirmation Modal */}
+      <ConfirmModal
+        open={emgModal}
+        onClose={() => setEmgModal(false)}
+        title="Konfirmasi Emergency Stop"
+        icon={<AlertOctagon className="h-5 w-5" />}
+        tone="danger"
+        confirmLabel="EKSEKUSI EMERGENCY STOP"
+        loading={emgBusy}
+        onConfirm={handleEmergencyConfirm}
+      >
+        <p>
+          Seluruh entry baru akan segera diblokir di backend. Posisi hanya dianggap tertutup setelah MT5 mengonfirmasi melalui rekonsiliasi.
+        </p>
+        <label className="flex items-center gap-2.5 rounded-xl border border-[rgba(148,176,212,0.16)] bg-[#070D18] p-2.5 text-[#EEF3F9] cursor-pointer">
+          <input
+            type="checkbox"
+            checked={emgCancelPending}
+            onChange={(e) => setEmgCancelPending(e.target.checked)}
+            className="accent-[#D8B268]"
+          />
+          <span>Batalkan Pending Limit Order aktif (`CANCEL_PENDING`)</span>
+        </label>
+        <label className="flex items-center gap-2.5 rounded-xl border border-[#F0525A]/45 bg-[#F0525A]/10 p-2.5 text-[#F0525A] font-semibold cursor-pointer">
+          <input
+            type="checkbox"
+            checked={emgClosePositions}
+            onChange={(e) => setEmgClosePositions(e.target.checked)}
+            className="accent-[#F0525A]"
+          />
+          <span>Konfirmasi eksplisit: tutup seluruh posisi terbuka di MT5 (`CLOSE_POSITION`)</span>
+        </label>
+      </ConfirmModal>
     </div>
   );
 };

@@ -40,17 +40,17 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        val deepNavy = Color.parseColor("#070D17")
+        val obsidianBg = Color.parseColor("#050911")
         @Suppress("DEPRECATION")
-        window.statusBarColor = deepNavy
+        window.statusBarColor = obsidianBg
         @Suppress("DEPRECATION")
-        window.navigationBarColor = deepNavy
-        window.decorView.setBackgroundColor(deepNavy)
+        window.navigationBarColor = obsidianBg
+        window.decorView.setBackgroundColor(obsidianBg)
 
         val tokenStore = SecureTokenStore(applicationContext)
 
         val rootContainer = FrameLayout(this).apply {
-            setBackgroundColor(deepNavy)
+            setBackgroundColor(obsidianBg)
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
@@ -67,7 +67,7 @@ class MainActivity : ComponentActivity() {
         }
 
         webView = WebView(this).apply {
-            setBackgroundColor(deepNavy)
+            setBackgroundColor(obsidianBg)
             setLayerType(View.LAYER_TYPE_HARDWARE, null)
             overScrollMode = View.OVER_SCROLL_NEVER
             layoutParams = FrameLayout.LayoutParams(
@@ -87,8 +87,10 @@ class MainActivity : ComponentActivity() {
                 allowContentAccess = false
                 mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                 mediaPlaybackRequiresUserGesture = false
-                cacheMode = WebSettings.LOAD_DEFAULT
+                cacheMode = WebSettings.LOAD_NO_CACHE
             }
+            // Clear stale WebView HTTP cache across APK upgrades (all web assets are bundled locally)
+            clearCache(true)
 
             addJavascriptInterface(
                 DbsNativeBridge(applicationContext, this, tokenStore, activityScope),
