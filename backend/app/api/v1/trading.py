@@ -24,6 +24,7 @@ from app.models.entities import (
     BrokerAccount,
     Deal,
     DetectedSetup,
+    DualAIConsensusRun,
     LotSetting,
     MT5Connection,
     Notification,
@@ -418,8 +419,30 @@ async def get_dashboard(
         .limit(1)
     )
     latest_fai = latest_fai_res.scalar_one_or_none()
+    latest_dual_res = await db.execute(
+        select(DualAIConsensusRun)
+        .where(DualAIConsensusRun.broker_account_id == acct.id)
+        .order_by(DualAIConsensusRun.created_at.desc())
+        .limit(1)
+    )
+    latest_dual = latest_dual_res.scalar_one_or_none()
+    pending_dual_res = await db.execute(
+        select(DualAIConsensusRun)
+        .where(
+            DualAIConsensusRun.broker_account_id == acct.id,
+            DualAIConsensusRun.approval_status == "PENDING_USER",
+            DualAIConsensusRun.consensus_status.in_(["CONSENSUS_BUY", "CONSENSUS_SELL"]),
+        )
+        .order_by(DualAIConsensusRun.created_at.desc())
+        .limit(1)
+    )
+    pending_dual = pending_dual_res.scalar_one_or_none()
+    if pending_dual and pending_dual.signal_valid_until is not None:
+        vu = pending_dual.signal_valid_until if pending_dual.signal_valid_until.tzinfo else pending_dual.signal_valid_until.replace(tzinfo=UTC)
+        if datetime.now(UTC) > vu:
+            pending_dual = None
     market_exec_active = bool(
-        acct.full_ai_mode_enabled
+        (acct.full_ai_mode_enabled or str(getattr(acct, "ai_operating_mode", "")).upper() == "DUAL_AI")
         and acct.market_execution_enabled
         and (acct.environment.upper() != "LIVE" or acct.live_market_execution_confirmed_at is not None)
     )
@@ -541,6 +564,31 @@ async def get_dashboard(
             "latest_confidence": latest_fai.confidence_score if latest_fai else None,
             "latest_reason": latest_fai.reasoning_summary if latest_fai else None,
             "latest_at": latest_fai.created_at.isoformat() if latest_fai else None,
+        },
+        "dual_ai": {
+            "enabled": str(getattr(acct, "ai_operating_mode", "STANDARD")).upper() == "DUAL_AI",
+            "execution_mode": str(getattr(acct, "dual_ai_execution_mode", "ANALYSIS_ONLY")).upper(),
+            "ai1_label": (
+                f"{acct.dual_ai_ai1_provider_slug} / {acct.dual_ai_ai1_model_id}"
+                if acct.dual_ai_ai1_model_id
+                else (f"{ai_provider_name} / {ai_cfg.model_id}" if ai_is_connected and ai_cfg else None)
+            ),
+            "ai2_label": (
+                f"{acct.dual_ai_ai2_provider_slug} / {acct.dual_ai_ai2_model_id}"
+                if acct.dual_ai_ai2_model_id
+                else (f"{ai_provider_name} / {ai_cfg.model_id}" if ai_is_connected and ai_cfg else None)
+            ),
+            "latest_consensus_status": latest_dual.consensus_status if latest_dual else None,
+            "latest_run_at": latest_dual.created_at.isoformat() if latest_dual else None,
+            "pending_approval_run_id": pending_dual.id if pending_dual else None,
+            "pending_approval_direction": pending_dual.consensus_direction if pending_dual else None,
+            "pending_approval_order_type": pending_dual.ai1_order_type if pending_dual else None,
+            "pending_approval_entry": pending_dual.ai1_entry_price if pending_dual else None,
+            "pending_approval_valid_until": (
+                pending_dual.signal_valid_until.isoformat()
+                if pending_dual and pending_dual.signal_valid_until
+                else None
+            ),
         },
         "risk_status": {
             "configured": bool(risk_cfg and (risk_cfg.configured_by_user or (risk_cfg.risk_mode == "OFF" and risk_cfg.off_acknowledged))),

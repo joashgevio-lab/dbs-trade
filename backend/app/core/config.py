@@ -20,7 +20,7 @@ class Settings(BaseSettings):
     )
 
     app_name: str = "DBS TRADE"
-    app_version: str = "2.0.4"
+    app_version: str = "2.1.0"
     env: str = "development"
     debug: bool = False
     api_prefix: str = "/api/v1"

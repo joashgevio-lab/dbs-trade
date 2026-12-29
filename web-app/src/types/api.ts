@@ -101,7 +101,7 @@ export interface DashboardData {
   } | null;
   ai: {
     enabled?: boolean;
-    operating_mode?: 'STANDARD' | 'FULL_AI' | 'HYBRID' | string;
+    operating_mode?: 'STANDARD' | 'FULL_AI' | 'HYBRID' | 'DUAL_AI' | string;
     provider: string | null;
     model: string | null;
     monthly_budget_usd: number;
@@ -109,7 +109,7 @@ export interface DashboardData {
   position_protection?: PositionProtectionConfig;
   full_ai_mode?: {
     ai_enabled?: boolean;
-    ai_operating_mode?: 'STANDARD' | 'FULL_AI' | 'HYBRID' | string;
+    ai_operating_mode?: 'STANDARD' | 'FULL_AI' | 'HYBRID' | 'DUAL_AI' | string;
     enabled: boolean;
     market_execution_enabled: boolean;
     market_execution_active: boolean;
@@ -120,6 +120,19 @@ export interface DashboardData {
     latest_confidence: number | null;
     latest_reason: string | null;
     latest_at: string | null;
+  };
+  dual_ai?: {
+    enabled: boolean;
+    execution_mode: DualAIExecutionMode | string;
+    ai1_label: string | null;
+    ai2_label: string | null;
+    latest_consensus_status: string | null;
+    latest_run_at: string | null;
+    pending_approval_run_id: string | null;
+    pending_approval_direction: string | null;
+    pending_approval_order_type: string | null;
+    pending_approval_entry: number | null;
+    pending_approval_valid_until: string | null;
   };
   risk_status: {
     configured: boolean;
@@ -393,7 +406,202 @@ export interface PendingEvaluationRecord {
   created_at: string;
 }
 
-export type AIOperatingMode = 'STANDARD' | 'FULL_AI' | 'HYBRID';
+export type AIOperatingMode = 'STANDARD' | 'FULL_AI' | 'HYBRID' | 'DUAL_AI';
+
+export type DualAIExecutionMode = 'ANALYSIS_ONLY' | 'MANUAL_APPROVAL' | 'AUTOMATIC';
+
+export interface DualAIRoleSlot {
+  credential_id: string | null;
+  credential_label: string | null;
+  provider_slug: string | null;
+  provider_name: string | null;
+  model_id: string | null;
+  using_default_fallback: boolean;
+  configured: boolean;
+}
+
+export interface DualAIRunRecord {
+  id: string;
+  correlation_id: string;
+  broker_account_id: string;
+  trade_cycle_id: string | null;
+  trade_command_id: string | null;
+  symbol: string;
+  timeframe: string;
+  trigger_reason: string;
+  execution_mode: DualAIExecutionMode | string;
+  snapshot_hash: string;
+  snapshot_bid: number | null;
+  snapshot_ask: number | null;
+  snapshot_spread_points: number | null;
+  snapshot_timestamp_utc: string | null;
+  ai1: {
+    provider_slug: string;
+    model_id: string;
+    status: string;
+    direction: string;
+    order_type: string;
+    entry_price: number | null;
+    entry_zone_low: number | null;
+    entry_zone_high: number | null;
+    stop_loss: number | null;
+    take_profit_1: number | null;
+    take_profit_2: number | null;
+    take_profit_3: number | null;
+    risk_reward: number | null;
+    confidence: number;
+    reason: string;
+    invalidation: string;
+    analysis: Record<string, string | undefined>;
+    latency_ms: number;
+    prompt_tokens: number;
+    completion_tokens: number;
+    total_tokens: number;
+    estimated_cost_usd: number;
+    error_code: string | null;
+  };
+  ai2: {
+    provider_slug: string;
+    model_id: string;
+    status: string;
+    blind_bias: string | null;
+    blind_tradable: boolean | null;
+    blind_confidence: number | null;
+    blind_summary: string;
+    blind_trap_risk: string;
+    verdict: string;
+    direction_agreed: boolean;
+    confidence: number;
+    critique: string;
+    differences: string[];
+    stage2_called: boolean;
+    latency_ms: number;
+    prompt_tokens: number;
+    completion_tokens: number;
+    total_tokens: number;
+    estimated_cost_usd: number;
+    error_code: string | null;
+  };
+  consensus: {
+    status: string;
+    direction: string;
+    reason: string;
+    signal_valid_until: string | null;
+    approval_status: string;
+    approved_at: string | null;
+    execution_status: string;
+    execution_price: number | null;
+    risk_status: string | null;
+    risk_rejections: string[];
+    reanalysis_of_run_id: string | null;
+  };
+  metrics: {
+    total_latency_ms: number;
+    total_tokens: number;
+    total_estimated_cost_usd: number;
+    realized_pnl_usd: number | null;
+    closed_deals_count: number;
+  };
+  created_at: string;
+}
+
+export interface DualAIScorecard {
+  total_runs: number;
+  consensus_approved: number;
+  rejected_count: number;
+  conflict_count: number;
+  wait_or_no_trade_count: number;
+  error_or_timeout_count: number;
+  price_drift_or_expired_count: number;
+  executed_trades: number;
+  verified_closed_trades: number;
+  winning_trades: number;
+  losing_trades: number;
+  verified_win_rate_pct: number;
+  verified_net_pnl_usd: number;
+  ai1_avg_latency_ms: number;
+  ai2_avg_latency_ms: number;
+  ai1_total_tokens: number;
+  ai2_total_tokens: number;
+  total_tokens: number;
+  total_estimated_cost_usd: number;
+  agreement_rate_pct: number;
+}
+
+export interface DualAIModeStatus {
+  account_id: string;
+  environment: string;
+  symbol: string;
+  is_active_mode: boolean;
+  config: {
+    ai_enabled: boolean;
+    ai_operating_mode: AIOperatingMode | string;
+    execution_mode: DualAIExecutionMode | string;
+    market_execution_enabled: boolean;
+    live_market_execution_confirmed: boolean;
+    scanner_prefilter: boolean;
+    auto_reanalysis: boolean;
+    timeout_sec: number;
+    max_retries: number;
+    signal_ttl_sec: number;
+    min_confidence: number;
+    max_price_drift_points: number;
+    ai1: DualAIRoleSlot;
+    ai2: DualAIRoleSlot;
+    same_model_warning: boolean;
+  };
+  safety_status: {
+    risk_engine_active: boolean;
+    single_active_cycle_lock: string;
+    is_cycle_locked: boolean;
+    mt5_ea_status: string;
+    reconciliation_status: string;
+    emergency_stop_active: boolean;
+    auto_trading_enabled: boolean;
+  };
+  latest_run: DualAIRunRecord | null;
+  pending_approval_run: DualAIRunRecord | null;
+  scorecard: DualAIScorecard;
+}
+
+export interface DualAIConfigPayload {
+  account_id?: string | null;
+  ai_enabled: boolean;
+  activate_dual_ai_mode: boolean;
+  execution_mode: DualAIExecutionMode;
+  market_execution_enabled: boolean;
+  confirm_live_market_execution?: boolean;
+  confirmation_phrase?: string;
+  scanner_prefilter: boolean;
+  auto_reanalysis: boolean;
+  timeout_sec: number;
+  max_retries: number;
+  signal_ttl_sec: number;
+  min_confidence: number;
+  max_price_drift_points: number;
+  ai1_credential_id?: string | null;
+  ai1_model_id?: string | null;
+  ai2_credential_id?: string | null;
+  ai2_model_id?: string | null;
+}
+
+export interface DualAIAnalyzeResult {
+  mode: string;
+  status: string;
+  correlation_id: string;
+  command_id: string | null;
+  run: DualAIRunRecord | null;
+  reason: string;
+}
+
+export interface DualAIActionResult {
+  status: string;
+  command_id?: string | null;
+  drift_points?: number | null;
+  reanalysis_recommended?: boolean;
+  reason: string;
+  run: DualAIRunRecord;
+}
 
 export interface PositionProtectionConfig {
   account_id?: string;

@@ -156,7 +156,7 @@ export const SettingsPage: React.FC<{
               <p>
                 Product:{' '}
                 <strong className="text-[#EEF3F9]">
-                  DBS TRADE Institutional Control Center PRO v2.0.5
+                  DBS TRADE Institutional Control Center PRO v2.1.0
                 </strong>
               </p>
               <p>

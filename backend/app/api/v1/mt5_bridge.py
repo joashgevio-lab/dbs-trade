@@ -16,6 +16,7 @@ from app.auth.dependencies import get_current_user, get_owned_account
 from app.core.config import get_settings
 from app.core.security import SecretCipher, generate_secure_token
 from app.database.session import get_db
+from app.decision.dual_ai_engine import run_dual_ai_pipeline
 from app.decision.pipeline import (
     run_decision_pipeline,
     run_full_ai_decision_pipeline,
@@ -521,6 +522,40 @@ async def ea_market_data(
 
             if not getattr(ctx.account, "ai_enabled", True):
                 pipeline_status = "AI_PAUSED"
+            elif getattr(ctx.account, "ai_operating_mode", "STANDARD").upper() == "DUAL_AI":
+                candles_by_tf = {
+                    "H4": await _load_tf("H4", 80),
+                    "H1": await _load_tf("H1", 80),
+                    "M30": await _load_tf("M30", 80),
+                    "M15": await _load_tf("M15", 80),
+                    "M5": await _load_tf("M5", 80),
+                    "M1": await _load_tf("M1", 60),
+                }
+                snap_res = await db.execute(
+                    select(AccountSnapshot)
+                    .where(AccountSnapshot.broker_account_id == ctx.account.id)
+                    .order_by(AccountSnapshot.created_at.desc())
+                    .limit(1)
+                )
+                risk_res = await db.execute(select(RiskSetting).where(RiskSetting.broker_account_id == ctx.account.id))
+                lot_res = await db.execute(select(LotSetting).where(LotSetting.broker_account_id == ctx.account.id))
+                active_cycle = await trade_cycle_manager.get_active_cycle(db, ctx.account.id)
+                if active_cycle is not None:
+                    pipeline_status = f"LOCKED_WAIT_CLOSE:{active_cycle.state}"
+                elif ctx.account.auto_trading_enabled:
+                    dual_outcome = await run_dual_ai_pipeline(
+                        db,
+                        account=ctx.account,
+                        mt5_conn=ctx.connection,
+                        latest_snapshot=snap_res.scalar_one_or_none(),
+                        risk_setting=risk_res.scalar_one_or_none(),
+                        lot_setting=lot_res.scalar_one_or_none(),
+                        mode_config=mode_cfg,
+                        candles_by_tf=candles_by_tf,
+                        trigger_reason="CLOSED_CANDLE_SYNC",
+                    )
+                    pipeline_status = f"DUAL_AI:{dual_outcome.status}"
+                    await db.commit()
             elif (
                 getattr(ctx.account, "ai_operating_mode", "STANDARD").upper() in ("FULL_AI", "HYBRID")
                 or ctx.account.full_ai_mode_enabled
@@ -529,6 +564,7 @@ async def ea_market_data(
                 if eff_ai_mode == "STANDARD" and ctx.account.full_ai_mode_enabled:
                     eff_ai_mode = "FULL_AI"
                 candles_by_tf = {
+                    "H4": await _load_tf("H4", 80),
                     "H1": await _load_tf("H1", 80),
                     "M30": await _load_tf("M30", 80),
                     "M15": await _load_tf("M15", 80),

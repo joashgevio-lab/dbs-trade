@@ -181,11 +181,13 @@ export const AppShell: React.FC<AppShellProps> = ({
   const aiOff = dashboard?.ai?.enabled === false;
   const aiModeLabel = aiOff
     ? 'AI OFF'
-    : dashboard?.ai?.operating_mode === 'HYBRID'
-      ? 'Hybrid AI'
-      : dashboard?.full_ai_mode?.enabled
-        ? 'Full AI'
-        : 'Standard';
+    : dashboard?.ai?.operating_mode === 'DUAL_AI'
+      ? 'Dual-AI'
+      : dashboard?.ai?.operating_mode === 'HYBRID'
+        ? 'Hybrid AI'
+        : dashboard?.full_ai_mode?.enabled
+          ? 'Full AI'
+          : 'Standard';
   const liveBid = lastBid ?? dashboard?.account_metrics?.current_bid ?? null;
   const liveAsk = lastAsk ?? dashboard?.account_metrics?.current_ask ?? null;
   const liveSpread = dashboard?.account_metrics?.current_spread_points ?? null;
@@ -215,7 +217,7 @@ export const AppShell: React.FC<AppShellProps> = ({
                     DBS TRADE
                   </span>
                   <span className="rounded-full border border-[#D8B268]/45 bg-[#D8B268]/14 px-1.5 py-0.2 font-mono-num text-[9px] font-bold text-[#F0C985]">
-                    v2.0.5
+                    v2.1.0
                   </span>
                 </div>
                 <p className="text-[10px] text-[#64768E] truncate">Institutional Control PRO</p>

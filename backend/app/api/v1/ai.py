@@ -20,6 +20,7 @@ from app.ai.schemas import (
     AIProviderOut,
     AITestConnectionRequest,
     AITestConnectionResponse,
+    DualAIConfigUpdate,
     FullAIModeConfigUpdate,
 )
 from app.audit.service import record_audit
@@ -27,6 +28,7 @@ from app.auth.dependencies import get_current_user, get_owned_account
 from app.core.security import SecretCipher, mask_secret
 from app.core.url_safety import validate_custom_ai_base_url
 from app.database.session import get_db
+from app.decision.dual_ai_engine import dispatch_dual_ai_run_to_mt5, run_dual_ai_pipeline
 from app.decision.pipeline import run_full_ai_decision_pipeline, run_pending_order_reanalysis
 from app.market_data.validator import Candle
 from app.models.entities import (
@@ -38,6 +40,8 @@ from app.models.entities import (
     AIModelCatalogSnapshot,
     AIProvider,
     AIUsage,
+    Deal,
+    DualAIConsensusRun,
     LotSetting,
     MarketData,
     MT5Connection,
@@ -686,7 +690,7 @@ async def get_full_ai_mode_status(
             "emergency_stop_active": acct.emergency_stop_active,
             "auto_trading_enabled": acct.auto_trading_enabled,
             "market_execution_allowed_now": bool(
-                acct.full_ai_mode_enabled
+                (acct.full_ai_mode_enabled or eff_mode == "DUAL_AI")
                 and acct.market_execution_enabled
                 and (acct.environment.upper() != "LIVE" or acct.live_market_execution_confirmed_at is not None)
             ),
@@ -873,6 +877,7 @@ async def trigger_full_ai_analysis(
     mode_cfg = default_mode_configs().get(acct.active_mode, default_mode_configs()["INTRADAY"])
 
     candles_by_tf = {
+        "H4": await _load_account_tf_candles(db, account_id=acct.id, symbol=acct.active_symbol, timeframe="H4"),
         "H1": await _load_account_tf_candles(db, account_id=acct.id, symbol=acct.active_symbol, timeframe="H1"),
         "M30": await _load_account_tf_candles(db, account_id=acct.id, symbol=acct.active_symbol, timeframe="M30"),
         "M15": await _load_account_tf_candles(db, account_id=acct.id, symbol=acct.active_symbol, timeframe="M15"),
@@ -883,7 +888,7 @@ async def trigger_full_ai_analysis(
     active_cycle = await trade_cycle_manager.get_active_cycle(db, acct.id)
     if active_cycle is not None:
         return {
-            "mode": "FULL_AI_ANALYSIS",
+            "mode": "DUAL_AI_CONSENSUS" if str(acct.ai_operating_mode).upper() == "DUAL_AI" else "FULL_AI_ANALYSIS",
             "status": "BLOCKED_LOCK",
             "correlation_id": active_cycle.setup_id,
             "ai_called": False,
@@ -895,6 +900,32 @@ async def trigger_full_ai_analysis(
                 f"Order/posisi aktif sedang berjalan ({active_cycle.state}). "
                 "Tidak dilakukan cancel/re-analisa; AI menunggu posisi close dulu agar hemat token."
             ),
+        }
+
+    if str(acct.ai_operating_mode).upper() == "DUAL_AI":
+        dual_out = await run_dual_ai_pipeline(
+            db,
+            account=acct,
+            mt5_conn=mt5,
+            latest_snapshot=snap_res.scalar_one_or_none(),
+            risk_setting=risk_res.scalar_one_or_none(),
+            lot_setting=lot_res.scalar_one_or_none(),
+            mode_config=mode_cfg,
+            candles_by_tf=candles_by_tf,
+            trigger_reason="MANUAL_USER_ANALYSIS",
+        )
+        await db.commit()
+        return {
+            "mode": "DUAL_AI_CONSENSUS",
+            "status": dual_out.status,
+            "correlation_id": dual_out.correlation_id,
+            "ai_called": dual_out.run is not None,
+            "decision": dual_out.run.consensus_status if dual_out.run else None,
+            "market_bias": dual_out.run.ai2_blind_bias if dual_out.run else None,
+            "confidence": dual_out.run.ai1_confidence if dual_out.run else None,
+            "command_id": dual_out.command.command_id if dual_out.command else None,
+            "run_id": dual_out.run.id if dual_out.run else None,
+            "reason": dual_out.reason,
         }
 
     out = await run_full_ai_decision_pipeline(
@@ -1007,3 +1038,604 @@ async def list_pending_evaluations(
         }
         for ev in res.scalars().all()
     ]
+
+
+# ---------------------------------------------------------------------------
+# DBS TRADE v2.1.0 — Dual-AI Institutional Trading Intelligence Endpoints
+# ---------------------------------------------------------------------------
+def _serialize_dual_ai_run(
+    run: DualAIConsensusRun,
+    *,
+    realized_pnl_usd: float | None = None,
+    closed_deals_count: int = 0,
+) -> dict[str, Any]:
+    return {
+        "id": run.id,
+        "correlation_id": run.correlation_id,
+        "broker_account_id": run.broker_account_id,
+        "trade_cycle_id": run.trade_cycle_id,
+        "trade_command_id": run.trade_command_id,
+        "symbol": run.symbol,
+        "timeframe": run.timeframe,
+        "trigger_reason": run.trigger_reason,
+        "execution_mode": run.execution_mode,
+        "snapshot_hash": run.snapshot_hash,
+        "snapshot_bid": run.snapshot_bid,
+        "snapshot_ask": run.snapshot_ask,
+        "snapshot_spread_points": run.snapshot_spread_points,
+        "snapshot_timestamp_utc": run.snapshot_timestamp_utc.isoformat() if run.snapshot_timestamp_utc else None,
+        "ai1": {
+            "provider_slug": run.ai1_provider_slug,
+            "model_id": run.ai1_model_id,
+            "status": run.ai1_status,
+            "direction": run.ai1_direction,
+            "order_type": run.ai1_order_type,
+            "entry_price": run.ai1_entry_price,
+            "entry_zone_low": run.ai1_entry_zone_low,
+            "entry_zone_high": run.ai1_entry_zone_high,
+            "stop_loss": run.ai1_stop_loss,
+            "take_profit_1": run.ai1_take_profit_1,
+            "take_profit_2": run.ai1_take_profit_2,
+            "take_profit_3": run.ai1_take_profit_3,
+            "risk_reward": run.ai1_risk_reward,
+            "confidence": run.ai1_confidence,
+            "reason": run.ai1_reason,
+            "invalidation": run.ai1_invalidation,
+            "analysis": _format_analysis_details(run.ai1_analysis_json),
+            "latency_ms": run.ai1_latency_ms,
+            "prompt_tokens": run.ai1_prompt_tokens,
+            "completion_tokens": run.ai1_completion_tokens,
+            "total_tokens": run.ai1_total_tokens,
+            "estimated_cost_usd": run.ai1_estimated_cost_usd,
+            "error_code": run.ai1_error_code,
+        },
+        "ai2": {
+            "provider_slug": run.ai2_provider_slug,
+            "model_id": run.ai2_model_id,
+            "status": run.ai2_status,
+            "blind_bias": run.ai2_blind_bias,
+            "blind_tradable": run.ai2_blind_tradable,
+            "blind_confidence": run.ai2_blind_confidence,
+            "blind_summary": run.ai2_blind_summary,
+            "blind_trap_risk": run.ai2_blind_trap_risk,
+            "verdict": run.ai2_verdict,
+            "direction_agreed": run.ai2_direction_agreed,
+            "confidence": run.ai2_confidence,
+            "critique": run.ai2_critique,
+            "differences": list(run.ai2_differences_json or []),
+            "stage2_called": run.ai2_stage2_called,
+            "latency_ms": run.ai2_latency_ms,
+            "prompt_tokens": run.ai2_prompt_tokens,
+            "completion_tokens": run.ai2_completion_tokens,
+            "total_tokens": run.ai2_total_tokens,
+            "estimated_cost_usd": run.ai2_estimated_cost_usd,
+            "error_code": run.ai2_error_code,
+        },
+        "consensus": {
+            "status": run.consensus_status,
+            "direction": run.consensus_direction,
+            "reason": run.consensus_reason,
+            "signal_valid_until": run.signal_valid_until.isoformat() if run.signal_valid_until else None,
+            "approval_status": run.approval_status,
+            "approved_at": run.approved_at.isoformat() if run.approved_at else None,
+            "execution_status": run.execution_status,
+            "execution_price": run.execution_price,
+            "risk_status": run.risk_status,
+            "risk_rejections": list(run.risk_rejections_json or []),
+            "reanalysis_of_run_id": run.reanalysis_of_run_id,
+        },
+        "metrics": {
+            "total_latency_ms": run.total_latency_ms,
+            "total_tokens": run.total_tokens,
+            "total_estimated_cost_usd": run.total_estimated_cost_usd,
+            "realized_pnl_usd": realized_pnl_usd,
+            "closed_deals_count": closed_deals_count,
+        },
+        "created_at": run.created_at.isoformat(),
+    }
+
+
+async def _load_cycle_realized_pnl_map(
+    db: AsyncSession,
+    *,
+    broker_account_id: str,
+    cycle_ids: list[str],
+) -> dict[str, tuple[float, int]]:
+    """Return map {trade_cycle_id: (realized_net_pnl_usd, closed_deals_count)} from authoritative MT5 Deals."""
+    clean_ids = [cid for cid in cycle_ids if cid]
+    if not clean_ids:
+        return {}
+    res = await db.execute(
+        select(Deal).where(
+            Deal.broker_account_id == broker_account_id,
+            Deal.trade_cycle_id.in_(clean_ids),
+        )
+    )
+    out: dict[str, list[float]] = {}
+    for d in res.scalars().all():
+        if (d.entry_type or "").upper() in ("OUT", "INOUT") and d.trade_cycle_id:
+            pnl = float(d.profit + d.commission + d.swap + d.fee)
+            out.setdefault(d.trade_cycle_id, []).append(pnl)
+    return {cid: (round(sum(vals), 2), len(vals)) for cid, vals in out.items()}
+
+
+async def _compute_dual_ai_scorecard(db: AsyncSession, *, broker_account_id: str) -> dict[str, Any]:
+    """Compute real Dual-AI performance scorecard based strictly on persisted runs & verified MT5 Deals."""
+    res = await db.execute(
+        select(DualAIConsensusRun)
+        .where(DualAIConsensusRun.broker_account_id == broker_account_id)
+        .order_by(DualAIConsensusRun.created_at.desc())
+        .limit(500)
+    )
+    runs = list(res.scalars().all())
+    total_runs = len(runs)
+    if total_runs == 0:
+        return {
+            "total_runs": 0,
+            "consensus_approved": 0,
+            "rejected_count": 0,
+            "conflict_count": 0,
+            "wait_or_no_trade_count": 0,
+            "error_or_timeout_count": 0,
+            "price_drift_or_expired_count": 0,
+            "executed_trades": 0,
+            "verified_closed_trades": 0,
+            "winning_trades": 0,
+            "losing_trades": 0,
+            "verified_win_rate_pct": 0.0,
+            "verified_net_pnl_usd": 0.0,
+            "ai1_avg_latency_ms": 0,
+            "ai2_avg_latency_ms": 0,
+            "ai1_total_tokens": 0,
+            "ai2_total_tokens": 0,
+            "total_tokens": 0,
+            "total_estimated_cost_usd": 0.0,
+            "agreement_rate_pct": 0.0,
+        }
+
+    consensus_approved = sum(1 for r in runs if r.consensus_status in ("CONSENSUS_BUY", "CONSENSUS_SELL"))
+    rejected_count = sum(1 for r in runs if r.consensus_status == "REJECTED")
+    conflict_count = sum(1 for r in runs if r.consensus_status == "CONFLICT")
+    wait_no_trade = sum(1 for r in runs if r.consensus_status in ("WAIT", "NO_TRADE"))
+    error_count = sum(1 for r in runs if r.consensus_status == "HOLD_ERROR")
+    drift_expired = sum(1 for r in runs if r.consensus_status in ("EXPIRED", "PRICE_DRIFT_CANCELLED"))
+    executed_trades = sum(1 for r in runs if r.execution_status == "QUEUED_MT5")
+
+    cycle_ids = [r.trade_cycle_id for r in runs if r.trade_cycle_id]
+    pnl_map = await _load_cycle_realized_pnl_map(db, broker_account_id=broker_account_id, cycle_ids=cycle_ids)
+    verified_pnls = [pnl_map[cid][0] for cid in pnl_map]
+    winning_trades = sum(1 for p in verified_pnls if p > 0)
+    losing_trades = sum(1 for p in verified_pnls if p < 0)
+    verified_closed = len(verified_pnls)
+    win_rate = round((winning_trades / verified_closed) * 100.0, 2) if verified_closed > 0 else 0.0
+    net_pnl = round(sum(verified_pnls), 2)
+
+    actionable_ai1 = sum(1 for r in runs if r.ai1_direction in ("BUY", "SELL"))
+    agreement_rate = round((consensus_approved / actionable_ai1) * 100.0, 1) if actionable_ai1 > 0 else 0.0
+
+    return {
+        "total_runs": total_runs,
+        "consensus_approved": consensus_approved,
+        "rejected_count": rejected_count,
+        "conflict_count": conflict_count,
+        "wait_or_no_trade_count": wait_no_trade,
+        "error_or_timeout_count": error_count,
+        "price_drift_or_expired_count": drift_expired,
+        "executed_trades": executed_trades,
+        "verified_closed_trades": verified_closed,
+        "winning_trades": winning_trades,
+        "losing_trades": losing_trades,
+        "verified_win_rate_pct": win_rate,
+        "verified_net_pnl_usd": net_pnl,
+        "ai1_avg_latency_ms": int(sum(r.ai1_latency_ms for r in runs) / total_runs),
+        "ai2_avg_latency_ms": int(sum(r.ai2_latency_ms for r in runs) / total_runs),
+        "ai1_total_tokens": sum(r.ai1_total_tokens for r in runs),
+        "ai2_total_tokens": sum(r.ai2_total_tokens for r in runs),
+        "total_tokens": sum(r.total_tokens for r in runs),
+        "total_estimated_cost_usd": round(sum(r.total_estimated_cost_usd for r in runs), 6),
+        "agreement_rate_pct": agreement_rate,
+    }
+
+
+@router.get("/dual-mode/status")
+async def get_dual_ai_status(
+    account_id: str | None = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    acct = await get_owned_account(db, user_id=current_user.id, account_id=account_id)
+    mt5_res = await db.execute(select(MT5Connection).where(MT5Connection.broker_account_id == acct.id))
+    mt5 = mt5_res.scalar_one_or_none()
+    risk_res = await db.execute(select(RiskSetting).where(RiskSetting.broker_account_id == acct.id))
+    risk_cfg = risk_res.scalar_one_or_none()
+    active_cycle = await trade_cycle_manager.get_active_cycle(db, acct.id)
+
+    active_cfg_res = await db.execute(select(AIActiveConfig).where(AIActiveConfig.user_id == current_user.id))
+    active_cfg = active_cfg_res.scalar_one_or_none()
+
+    async def _describe_slot(cred_id: str | None, stored_slug: str | None, stored_model: str | None) -> dict[str, Any]:
+        eff_cred_id = cred_id or (active_cfg.credential_id if active_cfg else None)
+        using_fallback = cred_id is None
+        cred_label = None
+        provider_slug = stored_slug
+        provider_name = None
+        model_id = stored_model or (active_cfg.model_id if active_cfg and using_fallback else None)
+        if eff_cred_id:
+            cred = await db.get(AICredential, eff_cred_id)
+            if cred and cred.user_id == current_user.id:
+                cred_label = cred.label
+                prov = await db.get(AIProvider, cred.provider_id)
+                if prov:
+                    provider_slug = prov.slug
+                    provider_name = prov.display_name
+            else:
+                eff_cred_id = None
+        return {
+            "credential_id": eff_cred_id,
+            "credential_label": cred_label,
+            "provider_slug": provider_slug,
+            "provider_name": provider_name,
+            "model_id": model_id,
+            "using_default_fallback": using_fallback,
+            "configured": bool(eff_cred_id and model_id),
+        }
+
+    ai1_slot = await _describe_slot(
+        acct.dual_ai_ai1_credential_id, acct.dual_ai_ai1_provider_slug, acct.dual_ai_ai1_model_id
+    )
+    ai2_slot = await _describe_slot(
+        acct.dual_ai_ai2_credential_id, acct.dual_ai_ai2_provider_slug, acct.dual_ai_ai2_model_id
+    )
+    same_model_warning = bool(
+        ai1_slot["configured"]
+        and ai2_slot["configured"]
+        and ai1_slot["provider_slug"] == ai2_slot["provider_slug"]
+        and ai1_slot["model_id"] == ai2_slot["model_id"]
+    )
+
+    latest_res = await db.execute(
+        select(DualAIConsensusRun)
+        .where(DualAIConsensusRun.broker_account_id == acct.id)
+        .order_by(DualAIConsensusRun.created_at.desc())
+        .limit(1)
+    )
+    latest_run = latest_res.scalar_one_or_none()
+
+    pending_res = await db.execute(
+        select(DualAIConsensusRun)
+        .where(
+            DualAIConsensusRun.broker_account_id == acct.id,
+            DualAIConsensusRun.approval_status == "PENDING_USER",
+            DualAIConsensusRun.consensus_status.in_(["CONSENSUS_BUY", "CONSENSUS_SELL"]),
+        )
+        .order_by(DualAIConsensusRun.created_at.desc())
+        .limit(1)
+    )
+    pending_run = pending_res.scalar_one_or_none()
+    if pending_run and pending_run.signal_valid_until is not None:
+        vu = pending_run.signal_valid_until if pending_run.signal_valid_until.tzinfo else pending_run.signal_valid_until.replace(tzinfo=UTC)
+        if datetime.now(UTC) > vu:
+            pending_run = None
+
+    cycle_ids = [r.trade_cycle_id for r in (latest_run, pending_run) if r and r.trade_cycle_id]
+    pnl_map = await _load_cycle_realized_pnl_map(db, broker_account_id=acct.id, cycle_ids=cycle_ids)
+
+    scorecard = await _compute_dual_ai_scorecard(db, broker_account_id=acct.id)
+
+    return {
+        "account_id": acct.id,
+        "environment": acct.environment,
+        "symbol": acct.active_symbol,
+        "is_active_mode": str(acct.ai_operating_mode).upper() == "DUAL_AI",
+        "config": {
+            "ai_enabled": bool(acct.ai_enabled),
+            "ai_operating_mode": str(acct.ai_operating_mode).upper(),
+            "execution_mode": str(acct.dual_ai_execution_mode).upper(),
+            "market_execution_enabled": bool(acct.market_execution_enabled),
+            "live_market_execution_confirmed": acct.live_market_execution_confirmed_at is not None,
+            "scanner_prefilter": bool(acct.dual_ai_scanner_prefilter),
+            "auto_reanalysis": bool(acct.dual_ai_auto_reanalysis),
+            "timeout_sec": int(acct.dual_ai_timeout_sec),
+            "max_retries": int(acct.dual_ai_max_retries),
+            "signal_ttl_sec": int(acct.dual_ai_signal_ttl_sec),
+            "min_confidence": float(acct.dual_ai_min_confidence),
+            "max_price_drift_points": float(acct.dual_ai_max_price_drift_points),
+            "ai1": ai1_slot,
+            "ai2": ai2_slot,
+            "same_model_warning": same_model_warning,
+        },
+        "safety_status": {
+            "risk_engine_active": bool(risk_cfg and risk_cfg.configured_by_user),
+            "single_active_cycle_lock": active_cycle.state if active_cycle else "IDLE",
+            "is_cycle_locked": active_cycle is not None,
+            "mt5_ea_status": mt5.connection_status if mt5 else "DISCONNECTED",
+            "reconciliation_status": mt5.reconciliation_status if mt5 else "UNKNOWN",
+            "emergency_stop_active": acct.emergency_stop_active,
+            "auto_trading_enabled": acct.auto_trading_enabled,
+        },
+        "latest_run": (
+            _serialize_dual_ai_run(
+                latest_run,
+                realized_pnl_usd=pnl_map[latest_run.trade_cycle_id][0] if latest_run.trade_cycle_id in pnl_map else None,
+                closed_deals_count=pnl_map[latest_run.trade_cycle_id][1] if latest_run.trade_cycle_id in pnl_map else 0,
+            )
+            if latest_run
+            else None
+        ),
+        "pending_approval_run": (
+            _serialize_dual_ai_run(pending_run) if pending_run else None
+        ),
+        "scorecard": scorecard,
+    }
+
+
+@router.put("/dual-mode/config")
+async def update_dual_ai_config(
+    payload: DualAIConfigUpdate,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    acct = await get_owned_account(db, user_id=current_user.id, account_id=payload.account_id)
+
+    # Strict LIVE market execution confirmation guard (never bypassed!)
+    if payload.market_execution_enabled and acct.environment.upper() == "LIVE":
+        if (
+            not payload.confirm_live_market_execution
+            or payload.confirmation_phrase.strip().upper() != "ENABLE LIVE MARKET EXECUTION"
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    "Market execution pada akun LIVE wajib konfirmasi eksplisit dan frasa "
+                    "'ENABLE LIVE MARKET EXECUTION'."
+                ),
+            )
+        acct.live_market_execution_confirmed_at = datetime.now(UTC)
+    elif not payload.market_execution_enabled:
+        acct.live_market_execution_confirmed_at = None
+
+    # Strict user ownership validation on BOTH AI 1 & AI 2 BYOK credentials (zero IDOR!)
+    async def _validate_cred(cred_id: str | None, role_label: str) -> tuple[str | None, str | None]:
+        if not cred_id:
+            return None, None
+        cred = await db.get(AICredential, cred_id)
+        if cred is None or cred.user_id != current_user.id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"BYOK credential untuk {role_label} tidak ditemukan atau bukan milik akun ini.",
+            )
+        prov = await db.get(AIProvider, cred.provider_id)
+        return cred.id, (prov.slug if prov else "custom")
+
+    ai1_cid, ai1_slug = await _validate_cred(payload.ai1_credential_id, "AI 1 (Primary Analyst)")
+    ai2_cid, ai2_slug = await _validate_cred(payload.ai2_credential_id, "AI 2 (Independent Validator)")
+
+    acct.ai_enabled = payload.ai_enabled
+    if payload.activate_dual_ai_mode:
+        acct.ai_operating_mode = "DUAL_AI"
+        acct.full_ai_mode_enabled = False
+    acct.dual_ai_execution_mode = payload.execution_mode.upper()
+    acct.market_execution_enabled = payload.market_execution_enabled
+    acct.dual_ai_scanner_prefilter = payload.scanner_prefilter
+    acct.dual_ai_auto_reanalysis = payload.auto_reanalysis
+    acct.dual_ai_timeout_sec = payload.timeout_sec
+    acct.dual_ai_max_retries = payload.max_retries
+    acct.dual_ai_signal_ttl_sec = payload.signal_ttl_sec
+    acct.dual_ai_min_confidence = payload.min_confidence
+    acct.dual_ai_max_price_drift_points = payload.max_price_drift_points
+    acct.dual_ai_ai1_credential_id = ai1_cid
+    acct.dual_ai_ai1_provider_slug = ai1_slug
+    acct.dual_ai_ai1_model_id = payload.ai1_model_id.strip() if payload.ai1_model_id else None
+    acct.dual_ai_ai2_credential_id = ai2_cid
+    acct.dual_ai_ai2_provider_slug = ai2_slug
+    acct.dual_ai_ai2_model_id = payload.ai2_model_id.strip() if payload.ai2_model_id else None
+
+    await record_audit(
+        db,
+        event_type="DUAL_AI_CONFIG_UPDATED",
+        resource_type="broker_account",
+        actor_type="USER",
+        user_id=current_user.id,
+        broker_account_id=acct.id,
+        resource_id=acct.id,
+        severity="WARNING" if payload.execution_mode.upper() == "AUTOMATIC" else "INFO",
+        details={
+            "ai_operating_mode": acct.ai_operating_mode,
+            "execution_mode": acct.dual_ai_execution_mode,
+            "ai1_provider": ai1_slug,
+            "ai1_model": acct.dual_ai_ai1_model_id,
+            "ai2_provider": ai2_slug,
+            "ai2_model": acct.dual_ai_ai2_model_id,
+            "min_confidence": acct.dual_ai_min_confidence,
+            "timeout_sec": acct.dual_ai_timeout_sec,
+            "max_retries": acct.dual_ai_max_retries,
+            "signal_ttl_sec": acct.dual_ai_signal_ttl_sec,
+            "scanner_prefilter": acct.dual_ai_scanner_prefilter,
+            "auto_reanalysis": acct.dual_ai_auto_reanalysis,
+            "max_price_drift_points": acct.dual_ai_max_price_drift_points,
+        },
+    )
+    await db.commit()
+    return await get_dual_ai_status(account_id=acct.id, current_user=current_user, db=db)
+
+
+@router.post("/dual-mode/analyze")
+async def trigger_dual_ai_analysis(
+    account_id: str | None = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    acct = await get_owned_account(db, user_id=current_user.id, account_id=account_id)
+    if not acct.ai_enabled:
+        return {
+            "mode": "DUAL_AI_CONSENSUS",
+            "status": "AI_PAUSED",
+            "correlation_id": "ai_paused",
+            "run": None,
+            "command_id": None,
+            "reason": "AI Center sedang dimatikan (AI Aktif: OFF). Nyalakan AI Master terlebih dahulu.",
+        }
+
+    mt5_res = await db.execute(select(MT5Connection).where(MT5Connection.broker_account_id == acct.id))
+    mt5 = mt5_res.scalar_one_or_none()
+    snap_res = await db.execute(
+        select(AccountSnapshot)
+        .where(AccountSnapshot.broker_account_id == acct.id)
+        .order_by(AccountSnapshot.created_at.desc())
+        .limit(1)
+    )
+    risk_res = await db.execute(select(RiskSetting).where(RiskSetting.broker_account_id == acct.id))
+    lot_res = await db.execute(select(LotSetting).where(LotSetting.broker_account_id == acct.id))
+    mode_cfg = default_mode_configs().get(acct.active_mode, default_mode_configs()["INTRADAY"])
+
+    candles_by_tf = {
+        "H4": await _load_account_tf_candles(db, account_id=acct.id, symbol=acct.active_symbol, timeframe="H4"),
+        "H1": await _load_account_tf_candles(db, account_id=acct.id, symbol=acct.active_symbol, timeframe="H1"),
+        "M30": await _load_account_tf_candles(db, account_id=acct.id, symbol=acct.active_symbol, timeframe="M30"),
+        "M15": await _load_account_tf_candles(db, account_id=acct.id, symbol=acct.active_symbol, timeframe="M15"),
+        "M5": await _load_account_tf_candles(db, account_id=acct.id, symbol=acct.active_symbol, timeframe="M5"),
+        "M1": await _load_account_tf_candles(db, account_id=acct.id, symbol=acct.active_symbol, timeframe="M1", limit=60),
+    }
+
+    out = await run_dual_ai_pipeline(
+        db,
+        account=acct,
+        mt5_conn=mt5,
+        latest_snapshot=snap_res.scalar_one_or_none(),
+        risk_setting=risk_res.scalar_one_or_none(),
+        lot_setting=lot_res.scalar_one_or_none(),
+        mode_config=mode_cfg,
+        candles_by_tf=candles_by_tf,
+        trigger_reason="MANUAL_USER_ANALYSIS",
+    )
+    await db.commit()
+    return {
+        "mode": "DUAL_AI_CONSENSUS",
+        "status": out.status,
+        "correlation_id": out.correlation_id,
+        "command_id": out.command.command_id if out.command else None,
+        "run": _serialize_dual_ai_run(out.run) if out.run else None,
+        "reason": out.reason,
+    }
+
+
+@router.get("/dual-mode/history")
+async def list_dual_ai_history(
+    account_id: str | None = Query(default=None),
+    limit: int = Query(default=25, ge=1, le=100),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
+    acct = await get_owned_account(db, user_id=current_user.id, account_id=account_id)
+    res = await db.execute(
+        select(DualAIConsensusRun)
+        .where(DualAIConsensusRun.broker_account_id == acct.id)
+        .order_by(DualAIConsensusRun.created_at.desc())
+        .limit(limit)
+    )
+    runs = list(res.scalars().all())
+    cycle_ids = [r.trade_cycle_id for r in runs if r.trade_cycle_id]
+    pnl_map = await _load_cycle_realized_pnl_map(db, broker_account_id=acct.id, cycle_ids=cycle_ids)
+    return [
+        _serialize_dual_ai_run(
+            r,
+            realized_pnl_usd=pnl_map[r.trade_cycle_id][0] if r.trade_cycle_id in pnl_map else None,
+            closed_deals_count=pnl_map[r.trade_cycle_id][1] if r.trade_cycle_id in pnl_map else 0,
+        )
+        for r in runs
+    ]
+
+
+@router.post("/dual-mode/runs/{run_id}/approve")
+async def approve_dual_ai_run(
+    run_id: str,
+    account_id: str | None = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    acct = await get_owned_account(db, user_id=current_user.id, account_id=account_id)
+    run = await db.get(DualAIConsensusRun, run_id)
+    if run is None or run.user_id != current_user.id or run.broker_account_id != acct.id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Sinyal Dual-AI tidak ditemukan.")
+    if run.approval_status != "PENDING_USER":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Sinyal tidak sedang menunggu persetujuan (status={run.approval_status}).",
+        )
+
+    mt5_res = await db.execute(select(MT5Connection).where(MT5Connection.broker_account_id == acct.id))
+    snap_res = await db.execute(
+        select(AccountSnapshot)
+        .where(AccountSnapshot.broker_account_id == acct.id)
+        .order_by(AccountSnapshot.created_at.desc())
+        .limit(1)
+    )
+    risk_res = await db.execute(select(RiskSetting).where(RiskSetting.broker_account_id == acct.id))
+    lot_res = await db.execute(select(LotSetting).where(LotSetting.broker_account_id == acct.id))
+    mode_cfg = default_mode_configs().get(acct.active_mode, default_mode_configs()["INTRADAY"])
+
+    m5_bars = await _load_account_tf_candles(db, account_id=acct.id, symbol=acct.active_symbol, timeframe="M5", limit=5)
+    latest_candle_utc = m5_bars[-1].time_utc if m5_bars else (run.snapshot_timestamp_utc or datetime.now(UTC))
+
+    dispatch = await dispatch_dual_ai_run_to_mt5(
+        db,
+        run=run,
+        account=acct,
+        mt5_conn=mt5_res.scalar_one_or_none(),
+        latest_snapshot=snap_res.scalar_one_or_none(),
+        risk_setting=risk_res.scalar_one_or_none(),
+        lot_setting=lot_res.scalar_one_or_none(),
+        mode_config=mode_cfg,
+        latest_candle_utc=latest_candle_utc,
+        actor_type="USER",
+        approved_by_user_id=current_user.id,
+    )
+    await db.commit()
+    return {
+        "status": dispatch.status,
+        "command_id": dispatch.command.command_id if dispatch.command else None,
+        "drift_points": dispatch.drift_points,
+        "reanalysis_recommended": dispatch.status in ("EXPIRED", "PRICE_DRIFT_CANCELLED"),
+        "reason": dispatch.reason,
+        "run": _serialize_dual_ai_run(run),
+    }
+
+
+@router.post("/dual-mode/runs/{run_id}/reject")
+async def reject_dual_ai_run(
+    run_id: str,
+    account_id: str | None = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    acct = await get_owned_account(db, user_id=current_user.id, account_id=account_id)
+    run = await db.get(DualAIConsensusRun, run_id)
+    if run is None or run.user_id != current_user.id or run.broker_account_id != acct.id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Sinyal Dual-AI tidak ditemukan.")
+    if run.approval_status != "PENDING_USER":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Sinyal tidak sedang menunggu persetujuan (status={run.approval_status}).",
+        )
+
+    run.approval_status = "USER_REJECTED"
+    run.execution_status = "USER_REJECTED"
+    run.approved_by_user_id = current_user.id
+    run.approved_at = datetime.now(UTC)
+
+    await record_audit(
+        db,
+        event_type="DUAL_AI_SIGNAL_REJECTED_BY_USER",
+        resource_type="dual_ai_run",
+        actor_type="USER",
+        user_id=current_user.id,
+        broker_account_id=acct.id,
+        resource_id=run.id,
+        details={"correlation_id": run.correlation_id, "consensus_status": run.consensus_status},
+    )
+    await db.commit()
+    return {
+        "status": "USER_REJECTED",
+        "reason": "Sinyal Dual-AI dibatalkan secara manual oleh pengguna.",
+        "run": _serialize_dual_ai_run(run),
+    }

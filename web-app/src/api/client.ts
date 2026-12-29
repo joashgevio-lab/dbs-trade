@@ -7,6 +7,11 @@ import type {
   AIUsageStats,
   DashboardData,
   DealRecord,
+  DualAIActionResult,
+  DualAIAnalyzeResult,
+  DualAIConfigPayload,
+  DualAIModeStatus,
+  DualAIRunRecord,
   FullAIAnalysisRecord,
   FullAIAnalyzeResult,
   FullAIModeConfigPayload,
@@ -318,7 +323,7 @@ export const dbsApi = {
         device_identifier: `${isAndroid ? 'android' : 'web'}-${navigator.userAgent.slice(0, 44)}`,
         device_name: isAndroid ? 'DBS TRADE Android PRO' : 'DBS TRADE Web PRO',
         platform: isAndroid ? 'ANDROID' : 'WEB',
-        app_version: '2.0.5',
+        app_version: '2.1.0',
       }),
     });
   },
@@ -424,11 +429,37 @@ export const dbsApi = {
     request<FullAIAnalyzeResult>('/ai/full-mode/analyze', {
       method: 'POST',
       body: '{}',
-      timeoutMs: 30000,
+      timeoutMs: 90000,
     }),
   fullAiHistory: (limit = 20) => request<FullAIAnalysisRecord[]>(`/ai/full-mode/history?limit=${limit}`),
   pendingEvaluations: (limit = 20) =>
     request<PendingEvaluationRecord[]>(`/ai/full-mode/pending-evaluations?limit=${limit}`),
+
+  // v2.1.0 Dual-AI Institutional Intelligence API
+  dualAiStatus: () => request<DualAIModeStatus>('/ai/dual-mode/status'),
+  updateDualAiConfig: (payload: DualAIConfigPayload) =>
+    request<DualAIModeStatus>('/ai/dual-mode/config', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  runDualAiAnalyze: () =>
+    request<DualAIAnalyzeResult>('/ai/dual-mode/analyze', {
+      method: 'POST',
+      body: '{}',
+      timeoutMs: 95000,
+    }),
+  dualAiHistory: (limit = 25) => request<DualAIRunRecord[]>(`/ai/dual-mode/history?limit=${limit}`),
+  approveDualAiRun: (runId: string) =>
+    request<DualAIActionResult>(`/ai/dual-mode/runs/${encodeURIComponent(runId)}/approve`, {
+      method: 'POST',
+      body: '{}',
+      timeoutMs: 30000,
+    }),
+  rejectDualAiRun: (runId: string) =>
+    request<DualAIActionResult>(`/ai/dual-mode/runs/${encodeURIComponent(runId)}/reject`, {
+      method: 'POST',
+      body: '{}',
+    }),
 
   riskSettings: () => request<Record<string, unknown>>('/risk/settings'),
   updateRiskSettings: (payload: Record<string, unknown>) =>
