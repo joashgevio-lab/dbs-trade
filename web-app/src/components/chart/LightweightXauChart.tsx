@@ -95,10 +95,12 @@ export const LightweightXauChart: React.FC<LightweightXauChartProps> = ({
   const displaySymbol = chartData?.symbol || activeSymbol || '—';
 
   const formattedBars = useMemo<FormattedBar[]>(() => {
-    if (!chartData || chartData.timeframe.toUpperCase() !== selectedTimeframe.toUpperCase()) {
+    // BUG-026: Keep previous TF bars rendered smoothly while new TF candles are fetching
+    // (prevent chart canvas teardown/flicker during TF switches)
+    if (!chartData || !chartData.candles?.length) {
       return [];
     }
-    const raw = chartData.candles ?? [];
+    const raw = chartData.candles;
     const parsed: FormattedBar[] = [];
     for (const c of raw) {
       const ts = Math.floor(new Date(c.time_utc).getTime() / 1000);

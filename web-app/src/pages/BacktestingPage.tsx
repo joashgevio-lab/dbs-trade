@@ -97,12 +97,14 @@ export const BacktestingPage: React.FC<{
       }))
     : [];
 
+  // BUG-024: Backend returns `wins` & `losses` (not `winning_trades`)
   const totalTrades = Number(result?.total_trades ?? 0);
   const winTrades = Number(
-    result?.winning_trades ??
+    result?.wins ??
+      result?.winning_trades ??
       Math.round((totalTrades * Number(result?.win_rate_pct ?? 0)) / 100)
   );
-  const lossTrades = Math.max(0, totalTrades - winTrades);
+  const lossTrades = Number(result?.losses ?? Math.max(0, totalTrades - winTrades));
 
   return (
     <div className="space-y-4">

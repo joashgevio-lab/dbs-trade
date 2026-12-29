@@ -21,7 +21,7 @@ mkdir -p "${BACKUP_DIR}"
 
 pg_dump -h "${PGHOST}" -p "${PGPORT}" -U "${PGUSER}" -d "${PGDATABASE}" --format=plain --no-owner \
   | gzip -9 \
-  | gpg --batch --yes --symmetric --cipher-algo AES256 --passphrase-file "${BACKUP_PASSPHRASE_FILE}" \
+  | gpg --batch --yes --pinentry-mode loopback --symmetric --cipher-algo AES256 --passphrase-file "${BACKUP_PASSPHRASE_FILE}" \
   > "${OUT_FILE}"
 
 sha256sum "${OUT_FILE}" > "${OUT_FILE}.sha256"

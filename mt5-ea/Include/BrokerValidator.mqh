@@ -61,6 +61,12 @@ bool ValidatePendingLimitCommand(const DbsTradeCommand &cmd, string &reject_reas
       return false;
    }
 
+   if(cmd.symbol != InpSymbol)
+   {
+      reject_reason = "SYMBOL_MISMATCH_WITH_EA_INPUT";
+      return false;
+   }
+
    if(!SymbolSelect(cmd.symbol, true))
    {
       reject_reason = "SYMBOL_NOT_AVAILABLE";
@@ -187,6 +193,12 @@ bool ValidateModifyPendingCommand(const DbsTradeCommand &cmd, ulong &ticket_out,
       reject_reason = "MT5_TERMINAL_TRADE_NOT_ALLOWED";
       return false;
    }
+   if(cmd.symbol != InpSymbol)
+   {
+      reject_reason = "SYMBOL_MISMATCH_WITH_EA_INPUT";
+      return false;
+   }
+
    if(!SymbolSelect(cmd.symbol, true))
    {
       reject_reason = "SYMBOL_NOT_AVAILABLE";
@@ -293,6 +305,12 @@ bool ValidateMarketOrderCommand(const DbsTradeCommand &cmd, string &reject_reaso
       reject_reason = "MT5_TERMINAL_TRADE_NOT_ALLOWED";
       return false;
    }
+   if(cmd.symbol != InpSymbol)
+   {
+      reject_reason = "SYMBOL_MISMATCH_WITH_EA_INPUT";
+      return false;
+   }
+
    if(!SymbolSelect(cmd.symbol, true))
    {
       reject_reason = "SYMBOL_NOT_AVAILABLE";

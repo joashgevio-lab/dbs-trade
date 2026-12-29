@@ -34,17 +34,21 @@ export const ReportsPage: React.FC<{
   const [confirmReset, setConfirmReset] = useState(false);
   const [report, setReport] = useState<ReportsAnalyticsResponse | null>(null);
 
-  const loadReport = useCallback(async () => {
-    setLoading(true);
-    try {
-      const data = await dbsApi.reportsAnalytics(days, includeBeforeReset);
-      setReport(data);
-    } catch (e) {
-      onNotify((e as Error).message, true);
-    } finally {
-      setLoading(false);
-    }
-  }, [days, includeBeforeReset, onNotify]);
+  const loadReport = useCallback(
+    async (overrideIncludeBeforeReset?: boolean) => {
+      const effectiveInclude = overrideIncludeBeforeReset ?? includeBeforeReset;
+      setLoading(true);
+      try {
+        const data = await dbsApi.reportsAnalytics(days, effectiveInclude);
+        setReport(data);
+      } catch (e) {
+        onNotify((e as Error).message, true);
+      } finally {
+        setLoading(false);
+      }
+    },
+    [days, includeBeforeReset, onNotify]
+  );
 
   useEffect(() => {
     void loadReport();
@@ -58,7 +62,8 @@ export const ReportsPage: React.FC<{
       setConfirmReset(false);
       setIncludeBeforeReset(false);
       onNotify('Reports & Analytics berhasil di-reset ke 0 (baseline baru aktif, anti-balik saat MT5 sync).');
-      await loadReport();
+      // BUG-023: Pass explicit false to avoid stale closure race
+      await loadReport(false);
       onGlobalRefresh?.();
     } catch (e) {
       onNotify((e as Error).message, true);
@@ -74,7 +79,7 @@ export const ReportsPage: React.FC<{
       await dbsApi.restoreReportsAnalytics();
       setIncludeBeforeReset(false);
       onNotify('Baseline reset dihapus — seluruh riwayat analitik MT5 dipulihkan.');
-      await loadReport();
+      await loadReport(false);
       onGlobalRefresh?.();
     } catch (e) {
       onNotify((e as Error).message, true);
@@ -141,14 +146,16 @@ export const ReportsPage: React.FC<{
             >
               Export CSV
             </Button>
-            <Button
-              variant="secondary"
-              size="sm"
-              icon={<Printer className="h-3.5 w-3.5" />}
-              onClick={() => window.print()}
-            >
-              Print / PDF
-            </Button>
+            {!window.DbsNativeBridge?.isNativeAndroid?.() && (
+              <Button
+                variant="secondary"
+                size="sm"
+                icon={<Printer className="h-3.5 w-3.5" />}
+                onClick={() => window.print()}
+              >
+                Print / PDF
+              </Button>
+            )}
           </div>
         }
       />

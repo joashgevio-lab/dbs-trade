@@ -162,8 +162,13 @@ class SingleActiveTradeCycleManager:
             cycle.error_message = error_message
 
         if next_state == CycleState.ERROR_LOCKED:
+            now_err = datetime.now(UTC)
             cycle.is_active_lock = True
             cycle.broker_verified_closed = False
+            params = dict(cycle.locked_params_json or {})
+            params["error_locked_at"] = now_err.isoformat()
+            cycle.locked_params_json = params
+            cycle.updated_at = now_err
         elif next_state in TERMINAL_STATES:
             cycle.is_active_lock = False
             cycle.broker_verified_closed = broker_verified_closed or not needs_mt5_verification
@@ -229,15 +234,17 @@ class SingleActiveTradeCycleManager:
         expiry_minutes: int,
         deviation_points: int = 20,
         idempotency_suffix: str | None = None,
+        authorized_by_actor: str = "SYSTEM",
     ) -> TradeCommand:
         """Create at most ONE pending limit command (BUY_LIMIT or SELL_LIMIT) per trade cycle (or per verified replacement)."""
         if order_type not in ("BUY_LIMIT", "SELL_LIMIT"):
             raise ValueError(f"Market orders are permanently disabled. Forbidden order_type: {order_type}")
 
+        prefix = "place_limit_usr" if authorized_by_actor.upper() == "USER" else "place_limit"
         idem_key = (
-            f"place_limit:{cycle.id}:{cycle.setup_id}:{idempotency_suffix}"
+            f"{prefix}:{cycle.id}:{cycle.setup_id}:{idempotency_suffix}"
             if idempotency_suffix
-            else f"place_limit:{cycle.id}:{cycle.setup_id}"
+            else f"{prefix}:{cycle.id}:{cycle.setup_id}"
         )
         existing_res = await db.execute(
             select(TradeCommand).where(TradeCommand.idempotency_key == idem_key)
@@ -283,15 +290,17 @@ class SingleActiveTradeCycleManager:
         deviation_points: int = 25,
         expiry_minutes: int = 2,
         idempotency_suffix: str | None = None,
+        authorized_by_actor: str = "SYSTEM",
     ) -> TradeCommand:
-        """Create an idempotent opt-in market execution command (BUY_NOW / SELL_NOW) for FULL AI ANALYSIS MODE."""
+        """Create an idempotent opt-in market execution command (BUY_NOW / SELL_NOW) for FULL AI / DUAL AI MODE."""
         if order_type not in ("BUY_NOW", "SELL_NOW"):
             raise ValueError(f"Market command requires BUY_NOW or SELL_NOW, got: {order_type}")
 
+        prefix = "place_market_usr" if authorized_by_actor.upper() == "USER" else "place_market"
         idem_key = (
-            f"place_market:{cycle.id}:{cycle.setup_id}:{idempotency_suffix}"
+            f"{prefix}:{cycle.id}:{cycle.setup_id}:{idempotency_suffix}"
             if idempotency_suffix
-            else f"place_market:{cycle.id}:{cycle.setup_id}"
+            else f"{prefix}:{cycle.id}:{cycle.setup_id}"
         )
         existing_res = await db.execute(
             select(TradeCommand).where(TradeCommand.idempotency_key == idem_key)
@@ -407,7 +416,8 @@ class SingleActiveTradeCycleManager:
         """Fail-closed: keep or create an ERROR_LOCKED cycle when broker state is uncertain."""
         target = cycle or await self.get_active_cycle(db, broker_account.id)
         if target is None:
-            target = TradeCycle(
+            now_err = datetime.now(UTC)
+            new_cycle = TradeCycle(
                 broker_account_id=broker_account.id,
                 setup_id=f"err_{uuid.uuid4().hex[:16]}",
                 trading_mode_locked=broker_account.active_mode,
@@ -415,13 +425,29 @@ class SingleActiveTradeCycleManager:
                 direction=None,
                 state=CycleState.ERROR_LOCKED.value,
                 is_active_lock=True,
-                locked_at=datetime.now(UTC),
+                locked_at=now_err,
                 lock_reason=reason,
                 error_message=reason,
                 broker_verified_closed=False,
+                locked_params_json={"error_locked_at": now_err.isoformat()},
             )
-            db.add(target)
-            await db.flush()
+            try:
+                async with db.begin_nested():
+                    db.add(new_cycle)
+                    await db.flush()
+                target = new_cycle
+            except IntegrityError:
+                # Concurrent active cycle won the partial unique index -> transition it fail-closed (TRD-006)
+                target = await self.get_active_cycle(db, broker_account.id)
+                if target is None:
+                    raise
+                await self.transition(
+                    db,
+                    target,
+                    CycleState.ERROR_LOCKED,
+                    reason=reason,
+                    error_message=reason,
+                )
         else:
             await self.transition(
                 db,

@@ -68,8 +68,12 @@ export const TradingPage: React.FC<TradingPageProps> = ({
   };
 
   useEffect(() => {
+    if (!dashboard?.has_account) {
+      setLoadingLists(false);
+      return;
+    }
     void load();
-  }, [dashboard?.trade_cycle.state]);
+  }, [dashboard?.has_account, dashboard?.trade_cycle?.state]);
 
   const handleToggle = async (start: boolean) => {
     if (busy) return;
@@ -94,14 +98,19 @@ export const TradingPage: React.FC<TradingPageProps> = ({
     if (emgStatus === 'pending') return;
     setEmgStatus('pending');
     try {
-      await dbsApi.emergencyStop({
+      const res = await dbsApi.emergencyStop({
         cancel_pending_orders: emgCancelPending,
         confirm_close_open_positions: emgClosePositions,
         reason: 'Operator triggered Emergency Stop from DBS TRADE PRO Workstation',
       });
       setEmgStatus('confirmed');
       setEmgModal(false);
-      onNotify('Emergency Stop dikirim ke backend & antrean EA. Penutupan final menunggu konfirmasi MT5.');
+      const queued = Array.isArray(res.queued_commands) ? res.queued_commands.length : 0;
+      onNotify(
+        queued > 0
+          ? `Emergency Stop aktif (${queued} perintah MT5 diantrekan). Penutupan final menunggu konfirmasi MT5.`
+          : 'Emergency Stop aktif: entry baru diblokir (tidak ada perintah close/cancel yang diantrekan di DB).'
+      );
       onGlobalRefresh();
       await load();
     } catch (err) {
@@ -112,6 +121,15 @@ export const TradingPage: React.FC<TradingPageProps> = ({
 
   const isMarketActive = Boolean(dashboard?.full_ai_mode?.market_execution_active);
   const prot = dashboard?.position_protection;
+  // BUG-026: Separate active orders/positions from historical rows for accurate header counts
+  const activeOrdersList = orders.filter((o) =>
+    ['PENDING', 'PLACED', 'ACTIVE'].includes(String(o.status).toUpperCase())
+  );
+  const openPositionsList = positions.filter((p) =>
+    ['OPEN', 'PARTIAL', 'CLOSING'].includes(String(p.status).toUpperCase())
+  );
+  const displayedOrders = activeOrdersList.length > 0 ? activeOrdersList : orders;
+  const displayedPositions = openPositionsList.length > 0 ? openPositionsList : positions;
 
   return (
     <div className="space-y-4">
@@ -194,12 +212,12 @@ export const TradingPage: React.FC<TradingPageProps> = ({
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <SurfaceCard padding="md" className="space-y-3">
           <SectionHeader
-            title={`Pending Limit Orders (${orders.length})`}
+            title={`Pending Limit Orders (${activeOrdersList.length} aktif / ${orders.length} total)`}
             right={<StatusPill tone="gold">Broker Synced</StatusPill>}
           />
           {loadingLists ? (
             <div className="h-28 rounded-xl bg-[#070D18]/70 animate-pulse" />
-          ) : orders.length === 0 ? (
+          ) : displayedOrders.length === 0 ? (
             <EmptyState compact title="Tidak ada pending order aktif" />
           ) : (
             <>
@@ -215,7 +233,7 @@ export const TradingPage: React.FC<TradingPageProps> = ({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[rgba(148,176,212,0.08)]">
-                    {orders.slice(0, 10).map((o) => (
+                    {displayedOrders.slice(0, 10).map((o) => (
                       <tr key={String(o.id)} className="hover:bg-[#142238]/50">
                         <td className="py-2 pr-3 font-semibold text-[#EEF3F9]">#{String(o.broker_ticket)}</td>
                         <td className="py-2 pr-3 text-[#1ED3D4] font-bold">{String(o.order_type)}</td>
@@ -233,7 +251,7 @@ export const TradingPage: React.FC<TradingPageProps> = ({
                 </table>
               </div>
               <div className="sm:hidden space-y-2 font-mono-num text-xs">
-                {orders.slice(0, 10).map((o) => (
+                {displayedOrders.slice(0, 10).map((o) => (
                   <div key={String(o.id)} className="dbs-surface-inset p-3 space-y-1">
                     <div className="flex justify-between">
                       <span className="font-bold text-[#EEF3F9]">#{String(o.broker_ticket)}</span>
@@ -253,12 +271,12 @@ export const TradingPage: React.FC<TradingPageProps> = ({
 
         <SurfaceCard padding="md" className="space-y-3">
           <SectionHeader
-            title={`MT5 Positions (${positions.length})`}
+            title={`MT5 Positions (${openPositionsList.length} aktif / ${positions.length} total)`}
             right={<StatusPill tone="teal">MT5 Truth</StatusPill>}
           />
           {loadingLists ? (
             <div className="h-28 rounded-xl bg-[#070D18]/70 animate-pulse" />
-          ) : positions.length === 0 ? (
+          ) : displayedPositions.length === 0 ? (
             <EmptyState compact title="Tidak ada posisi tercatat" />
           ) : (
             <>
@@ -275,7 +293,7 @@ export const TradingPage: React.FC<TradingPageProps> = ({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[rgba(148,176,212,0.08)]">
-                    {positions.slice(0, 10).map((p) => {
+                    {displayedPositions.slice(0, 10).map((p) => {
                       const pl = Number(p.floating_profit || p.realized_profit || 0);
                       return (
                         <tr key={String(p.id)} className="hover:bg-[#142238]/50">
@@ -297,7 +315,7 @@ export const TradingPage: React.FC<TradingPageProps> = ({
                             {pl >= 0 ? '+' : '-'}${Math.abs(pl).toFixed(2)}
                           </td>
                           <td className="py-2">
-                            <StatusPill tone={String(p.status) === 'OPEN' ? 'teal' : 'neutral'}>
+                            <StatusPill tone={['OPEN', 'PARTIAL'].includes(String(p.status)) ? 'teal' : 'neutral'}>
                               {String(p.status)}
                             </StatusPill>
                           </td>
@@ -308,7 +326,7 @@ export const TradingPage: React.FC<TradingPageProps> = ({
                 </table>
               </div>
               <div className="sm:hidden space-y-2 font-mono-num text-xs">
-                {positions.slice(0, 10).map((p) => {
+                {displayedPositions.slice(0, 10).map((p) => {
                   const pl = Number(p.floating_profit || p.realized_profit || 0);
                   return (
                     <div key={String(p.id)} className="dbs-surface-inset p-3 space-y-1">

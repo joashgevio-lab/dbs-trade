@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.entities import AIProvider
@@ -71,7 +72,13 @@ async def seed_ai_providers(db: AsyncSession) -> None:
     added = False
     for spec in DEFAULT_AI_PROVIDERS:
         if spec["slug"] not in existing_slugs:
-            db.add(AIProvider(**spec))
-            added = True
+            try:
+                async with db.begin_nested():
+                    db.add(AIProvider(**spec))
+                    await db.flush()
+                added = True
+            except IntegrityError:
+                # Another worker seeded the same provider concurrently
+                continue
     if added:
         await db.commit()

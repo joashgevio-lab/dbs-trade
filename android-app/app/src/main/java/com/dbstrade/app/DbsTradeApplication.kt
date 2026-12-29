@@ -1,12 +1,12 @@
 package com.dbstrade.app
 
 import android.app.Application
-import com.dbstrade.app.core.storage.NonTradingSyncWorker
+import androidx.work.WorkManager
 
 class DbsTradeApplication : Application() {
     override fun onCreate() {
         super.onCreate()
-        // Schedule non-trading periodic dashboard/alert sync via WorkManager
-        NonTradingSyncWorker.schedule(this)
+        // SEC-010: Cancel all legacy NonTradingSyncWorker jobs (previously enqueued non-uniquely on every launch)
+        WorkManager.getInstance(this).cancelAllWork()
     }
 }

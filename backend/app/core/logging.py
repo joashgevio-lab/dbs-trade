@@ -15,14 +15,20 @@ SENSITIVE_KEYS = {
     "apikey",
     "secret",
     "ea_secret",
+    "ea_client_secret_once",
     "client_secret",
     "access_token",
     "refresh_token",
     "token",
+    "ticket",
+    "push_token",
     "authorization",
     "x-dbs-signature",
     "x-api-key",
+    "x-goog-api-key",
     "encrypted_api_key",
+    "jwt_secret_key",
+    "secret_encryption_key",
 }
 
 SECRET_PATTERNS = [
@@ -30,13 +36,19 @@ SECRET_PATTERNS = [
     re.compile(r"(sk-ant-[A-Za-z0-9_\-]{12,})"),
     re.compile(r"(AIza[0-9A-Za-z_\-]{20,})"),
     re.compile(r"(Bearer\s+[A-Za-z0-9\-_\.]{16,})", re.IGNORECASE),
+    re.compile(r"(eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,})"),
+    re.compile(r"(wst_[A-Za-z0-9_\-]{16,})"),
+    re.compile(r"((?:postgres(?:ql)?|redis)://[^:\s]+:)([^@\s]+)(@)", re.IGNORECASE),
 ]
 
 
 def redact_string(text: str) -> str:
     result = text
     for pattern in SECRET_PATTERNS:
-        result = pattern.sub("[REDACTED]", result)
+        if pattern.groups == 3:
+            result = pattern.sub(r"\1[REDACTED]\3", result)
+        else:
+            result = pattern.sub("[REDACTED]", result)
     return result
 
 

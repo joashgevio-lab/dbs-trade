@@ -1,12 +1,15 @@
-"""Authentication service with Argon2id, JWT access tokens, and Refresh Token Rotation + Reuse Detection."""
+"""Authentication service with Argon2id (non-blocking), atomic Refresh Rotation + Reuse Detection."""
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from datetime import UTC, datetime, timedelta
+from functools import lru_cache
 
 from fastapi import HTTPException, status
 from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.audit.service import record_audit
@@ -29,6 +32,13 @@ from app.models.entities import (
     SessionRecord,
     User,
 )
+from app.monitoring.ws_hub import ws_hub
+
+
+@lru_cache(maxsize=1)
+def _get_dummy_argon2_hash() -> str:
+    """Static Argon2id hash used to equalize login latency when email does not exist (SEC-017)."""
+    return hash_password("dbs-trade-constant-time-dummy-password-9f8e7d6c")
 
 
 def _ensure_utc(dt: datetime) -> datetime:
@@ -43,6 +53,13 @@ async def register_user(
     ip_address: str | None = None,
 ) -> User:
     normalized_email = payload.email.strip().lower()
+    cleaned_name = payload.full_name.strip()
+    if len(cleaned_name) < 2:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Full name must contain at least 2 non-whitespace characters",
+        )
+
     existing = await db.execute(select(User).where(User.email == normalized_email))
     if existing.scalar_one_or_none() is not None:
         raise HTTPException(
@@ -50,17 +67,25 @@ async def register_user(
             detail="Email is already registered",
         )
 
+    pw_hash = await asyncio.to_thread(hash_password, payload.password)
     user = User(
         email=normalized_email,
-        password_hash=hash_password(payload.password),
-        full_name=payload.full_name.strip(),
+        password_hash=pw_hash,
+        full_name=cleaned_name,
         role="USER",
         timezone=payload.timezone.strip() or "UTC",
         is_active=True,
         is_verified=False,
     )
-    db.add(user)
-    await db.flush()
+    try:
+        async with db.begin_nested():
+            db.add(user)
+            await db.flush()
+    except IntegrityError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Email is already registered",
+        ) from exc
 
     # Initialize safe default AIActiveConfig (no provider/model selected, fallback OFF)
     db.add(AIActiveConfig(user_id=user.id, fallback_enabled=False, hard_stop_on_budget=True))
@@ -135,7 +160,14 @@ async def login_user(
 
     result = await db.execute(select(User).where(User.email == normalized_email))
     user = result.scalar_one_or_none()
-    if user is None or not verify_password(payload.password, user.password_hash):
+    if user is None:
+        # Equalize Argon2id latency to prevent timing-based email enumeration (SEC-017)
+        await asyncio.to_thread(verify_password, payload.password, _get_dummy_argon2_hash())
+        password_ok = False
+    else:
+        password_ok = await asyncio.to_thread(verify_password, payload.password, user.password_hash)
+
+    if user is None or not password_ok:
         await record_audit(
             db,
             event_type="AUTH_LOGIN_FAILED",
@@ -158,6 +190,7 @@ async def login_user(
 
     device_id: str | None = None
     if payload.device_identifier:
+        now = datetime.now(UTC)
         dev_res = await db.execute(
             select(Device).where(
                 Device.user_id == user.id,
@@ -165,18 +198,28 @@ async def login_user(
             )
         )
         device = dev_res.scalar_one_or_none()
-        now = datetime.now(UTC)
         if device is None:
-            device = Device(
-                user_id=user.id,
-                device_identifier=payload.device_identifier,
-                device_name=payload.device_name or "Android Device",
-                platform=payload.platform,
-                app_version=payload.app_version,
-                last_seen_at=now,
-            )
-            db.add(device)
-            await db.flush()
+            try:
+                async with db.begin_nested():
+                    device = Device(
+                        user_id=user.id,
+                        device_identifier=payload.device_identifier,
+                        device_name=payload.device_name or "Android Device",
+                        platform=payload.platform,
+                        app_version=payload.app_version,
+                        last_seen_at=now,
+                    )
+                    db.add(device)
+                    await db.flush()
+            except IntegrityError:
+                dev_res2 = await db.execute(
+                    select(Device).where(
+                        Device.user_id == user.id,
+                        Device.device_identifier == payload.device_identifier,
+                    )
+                )
+                device = dev_res2.scalar_one()
+                device.last_seen_at = now
         else:
             device.last_seen_at = now
             device.app_version = payload.app_version
@@ -227,6 +270,43 @@ async def login_user(
     )
 
 
+async def _revoke_family_on_reuse(
+    db: AsyncSession,
+    *,
+    session_rec: SessionRecord,
+    now: datetime,
+    ip_address: str | None,
+) -> None:
+    fam_res = await db.execute(
+        select(SessionRecord.id).where(
+            SessionRecord.token_family_id == session_rec.token_family_id,
+            SessionRecord.revoked_at.is_(None),
+        )
+    )
+    family_sids = list(fam_res.scalars().all())
+    await db.execute(
+        update(SessionRecord)
+        .where(
+            SessionRecord.token_family_id == session_rec.token_family_id,
+            SessionRecord.revoked_at.is_(None),
+        )
+        .values(revoked_at=now, revoked_reason="TOKEN_REUSE_DETECTED")
+    )
+    await record_audit(
+        db,
+        event_type="AUTH_REFRESH_REUSE_DETECTED",
+        resource_type="session",
+        actor_type="SYSTEM",
+        user_id=session_rec.user_id,
+        resource_id=session_rec.token_family_id,
+        severity="CRITICAL",
+        details={"reused_session_id": session_rec.id},
+        ip_address=ip_address,
+        commit=True,
+    )
+    await ws_hub.disconnect_sessions(session_rec.user_id, family_sids + [session_rec.id])
+
+
 async def rotate_refresh_token(
     db: AsyncSession,
     raw_refresh_token: str,
@@ -246,27 +326,7 @@ async def rotate_refresh_token(
 
     now = datetime.now(UTC)
     if session_rec.revoked_at is not None:
-        # Refresh token reuse detected -> revoke ENTIRE token family immediately!
-        await db.execute(
-            update(SessionRecord)
-            .where(
-                SessionRecord.token_family_id == session_rec.token_family_id,
-                SessionRecord.revoked_at.is_(None),
-            )
-            .values(revoked_at=now, revoked_reason="TOKEN_REUSE_DETECTED")
-        )
-        await record_audit(
-            db,
-            event_type="AUTH_REFRESH_REUSE_DETECTED",
-            resource_type="session",
-            actor_type="SYSTEM",
-            user_id=session_rec.user_id,
-            resource_id=session_rec.token_family_id,
-            severity="CRITICAL",
-            details={"reused_session_id": session_rec.id},
-            ip_address=ip_address,
-            commit=True,
-        )
+        await _revoke_family_on_reuse(db, session_rec=session_rec, now=now, ip_address=ip_address)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Refresh token reuse detected. Session family revoked.",
@@ -276,6 +336,7 @@ async def rotate_refresh_token(
         session_rec.revoked_at = now
         session_rec.revoked_reason = "EXPIRED"
         await db.commit()
+        await ws_hub.disconnect_session(session_rec.user_id, session_rec.id)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Refresh token expired",
@@ -289,9 +350,21 @@ async def rotate_refresh_token(
             detail="User not active",
         )
 
-    # Revoke current token and issue rotated successor in the same family
-    session_rec.revoked_at = now
-    session_rec.revoked_reason = "ROTATED"
+    # Atomically claim & revoke the active refresh session to defeat concurrent rotation race (SEC-012)
+    claim_res = await db.execute(
+        update(SessionRecord)
+        .where(
+            SessionRecord.id == session_rec.id,
+            SessionRecord.revoked_at.is_(None),
+        )
+        .values(revoked_at=now, revoked_reason="ROTATED")
+    )
+    if int(getattr(claim_res, "rowcount", 0) or 0) == 0:
+        await _revoke_family_on_reuse(db, session_rec=session_rec, now=now, ip_address=ip_address)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Refresh token reuse detected. Session family revoked.",
+        )
 
     settings = get_settings()
     next_raw_refresh = generate_secure_token(48)
@@ -343,28 +416,38 @@ async def logout_session(
     raw_refresh_token: str | None = None,
     ip_address: str | None = None,
 ) -> None:
+    """Always revoke caller's active session AND any supplied refresh token session (SEC-022)."""
     now = datetime.now(UTC)
-    target_session: SessionRecord | None = None
+    revoked_ids: set[str] = set()
+
+    # 1. Always revoke caller's active JWT session
+    cur_res = await db.execute(
+        select(SessionRecord).where(
+            SessionRecord.id == session_id,
+            SessionRecord.user_id == user_id,
+        )
+    )
+    cur_sess = cur_res.scalar_one_or_none()
+    if cur_sess is not None:
+        if cur_sess.revoked_at is None:
+            cur_sess.revoked_at = now
+            cur_sess.revoked_reason = "LOGOUT"
+        revoked_ids.add(cur_sess.id)
+
+    # 2. Additionally revoke supplied refresh_token session if it refers to another row
     if raw_refresh_token:
-        res = await db.execute(
+        ref_res = await db.execute(
             select(SessionRecord).where(
                 SessionRecord.refresh_token_hash == sha256_hex(raw_refresh_token),
                 SessionRecord.user_id == user_id,
             )
         )
-        target_session = res.scalar_one_or_none()
-    if target_session is None:
-        res = await db.execute(
-            select(SessionRecord).where(
-                SessionRecord.id == session_id,
-                SessionRecord.user_id == user_id,
-            )
-        )
-        target_session = res.scalar_one_or_none()
-
-    if target_session is not None and target_session.revoked_at is None:
-        target_session.revoked_at = now
-        target_session.revoked_reason = "LOGOUT"
+        ref_sess = ref_res.scalar_one_or_none()
+        if ref_sess is not None:
+            if ref_sess.revoked_at is None:
+                ref_sess.revoked_at = now
+                ref_sess.revoked_reason = "LOGOUT"
+            revoked_ids.add(ref_sess.id)
 
     await record_audit(
         db,
@@ -372,7 +455,9 @@ async def logout_session(
         resource_type="session",
         actor_type="USER",
         user_id=user_id,
-        resource_id=target_session.id if target_session else session_id,
+        resource_id=session_id,
+        details={"revoked_sessions": sorted(revoked_ids)},
         ip_address=ip_address,
     )
     await db.commit()
+    await ws_hub.disconnect_sessions(user_id, revoked_ids or {session_id})

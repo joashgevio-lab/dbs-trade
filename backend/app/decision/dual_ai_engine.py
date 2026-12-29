@@ -22,13 +22,17 @@ import time
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any
 
 from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.adapters.providers import build_adapter
+from app.ai.optimizer.service import (
+    ai_optimizer,
+    estimate_token_count,
+    estimate_usage_cost_usd,
+)
 from app.ai.prompts.dual_ai_templates import (
     DUAL_AI_PROMPT_VERSION,
     build_ai1_analyst_prompt,
@@ -45,7 +49,9 @@ from app.ai.schemas import (
     DualAI2VerdictEnum,
 )
 from app.audit.service import create_notification, record_audit
+from app.core.rate_limit import ai_analysis_lock
 from app.core.security import SecretCipher
+from app.core.url_safety import async_validate_custom_ai_base_url
 from app.decision.market_context import build_full_ai_market_context
 from app.decision.pipeline import _build_risk_summary_dict, _load_active_strategy_context
 from app.lot.calculator import BrokerSymbolSpec
@@ -55,7 +61,6 @@ from app.models.entities import (
     AIActiveConfig,
     AIAnalysis,
     AICredential,
-    AIModel,
     AIProvider,
     AIUsage,
     BrokerAccount,
@@ -69,6 +74,7 @@ from app.models.entities import (
     TradeCycle,
 )
 from app.risk.engine import RiskDecision, RiskInputContext, RiskOperatingMode, risk_engine
+from app.risk.metrics import compute_account_risk_metrics, is_ea_online_and_fresh
 from app.strategies.builder.engine import evaluate_strategy_setup
 from app.strategies.modes import ModeConfig
 from app.trade_cycle.manager import CycleState, trade_cycle_manager
@@ -178,7 +184,7 @@ def evaluate_dual_ai_consensus(
             reason=f"Simbol AI 2 ({ai2_blind.symbol}) tidak cocok dengan simbol akun ({symbol}). Fail-closed HOLD.",
         )
 
-    # 5. Blind independent safety & conflict checks
+    # 5. Blind independent safety & conflict checks (AI-006: enforce recommended_stance & blind confidence)
     if ai2_blind.independent_bias == DualAI2BlindBiasEnum.DANGEROUS or not ai2_blind.tradable:
         return ConsensusEvaluation(
             status="REJECTED",
@@ -188,6 +194,38 @@ def evaluate_dual_ai_consensus(
                 f"(bias={ai2_blind.independent_bias.value}, tradable={ai2_blind.tradable}): "
                 f"{ai2_blind.trap_or_reversal_risk or ai2_blind.structure_summary}"
             )[:600],
+        )
+
+    stance = (ai2_blind.recommended_stance or "").upper()
+    if stance == "AVOID_MARKET":
+        return ConsensusEvaluation(
+            status="REJECTED",
+            direction="NONE",
+            reason=f"AI 2 Blind Analysis merekomendasikan AVOID_MARKET: {ai2_blind.trap_or_reversal_risk or ai2_blind.structure_summary}"[:600],
+        )
+    if stance == "WAIT":
+        return ConsensusEvaluation(
+            status="WAIT",
+            direction="NONE",
+            reason=f"AI 2 Blind Analysis merekomendasikan WAIT: {ai2_blind.structure_summary}"[:600],
+        )
+    if (
+        (ai1.direction == DualAI1DirectionEnum.BUY and stance == "LOOK_FOR_SELL")
+        or (ai1.direction == DualAI1DirectionEnum.SELL and stance == "LOOK_FOR_BUY")
+    ):
+        return ConsensusEvaluation(
+            status="CONFLICT",
+            direction="NONE",
+            reason=f"CONFLICT stance independen: AI 1 mengusulkan {ai1.direction.value}, namun AI 2 Blind merekomendasikan {stance}.",
+        )
+    if min_confidence > 0.0 and ai2_blind.confidence < min_confidence:
+        return ConsensusEvaluation(
+            status="WAIT",
+            direction="NONE",
+            reason=(
+                f"Confidence AI 2 Blind Analysis ({ai2_blind.confidence:.1f}%) "
+                f"di bawah batas minimum ({min_confidence:.1f}%)."
+            ),
         )
 
     if (
@@ -391,22 +429,30 @@ async def _resolve_role_provider(
 
     prov = await db.get(AIProvider, cred.provider_id)
     provider_slug = prov.slug if prov else "custom"
-    base_url = (cred.custom_base_url or "").strip() or (prov.base_url_default if prov else "")
+    if provider_slug == "custom":
+        try:
+            validated_url = await async_validate_custom_ai_base_url(
+                cred.custom_base_url, provider_slug="custom", resolve_dns=True
+            )
+            base_url = validated_url or ""
+        except Exception as exc:
+            return RoleProviderBundle(
+                adapter=None,
+                provider_id=prov.id if prov else None,
+                provider_slug=provider_slug,
+                model_id="none",
+                credential_id=cred.id,
+                error_code="SSRF_BLOCKED",
+                error_message=f"URL provider kustom ditolak validasi keamanan: {exc}",
+            )
+    else:
+        base_url = prov.base_url_default if prov else ""
 
     model_id = (explicit_model_id or "").strip()
     if not model_id and active_cfg and active_cfg.credential_id == cred.id and active_cfg.model_id:
         model_id = active_cfg.model_id.strip()
-    if not model_id and prov:
-        m_res = await db.execute(
-            select(AIModel)
-            .where(AIModel.provider_id == prov.id, AIModel.is_available.is_(True))
-            .order_by(AIModel.supports_structured_output.desc(), AIModel.model_id.asc())
-            .limit(1)
-        )
-        m_row = m_res.scalar_one_or_none()
-        if m_row:
-            model_id = m_row.model_id
     if not model_id:
+        # Fail-closed instead of guessing alphabetically (avoids selecting dall-e/whisper/o1-pro — AI-005)
         return RoleProviderBundle(
             adapter=None,
             provider_id=prov.id if prov else None,
@@ -414,11 +460,12 @@ async def _resolve_role_provider(
             model_id="none",
             credential_id=cred.id,
             error_code="MODEL_NOT_SELECTED",
-            error_message=f"Model untuk provider {provider_slug} belum dipilih.",
+            error_message=f"Model untuk provider {provider_slug} belum dipilih secara eksplisit.",
         )
 
     try:
         api_key = SecretCipher().decrypt(cred.encrypted_api_key)
+        adapter = build_adapter(provider_slug, api_key=api_key, base_url=base_url)
     except Exception as exc:
         return RoleProviderBundle(
             adapter=None,
@@ -427,11 +474,11 @@ async def _resolve_role_provider(
             model_id=model_id,
             credential_id=cred.id,
             error_code="DECRYPT_ERROR",
-            error_message=f"Gagal mendekripsi API key: {exc}",
+            error_message=f"Gagal menginisialisasi adapter/API key: {exc}",
         )
 
     return RoleProviderBundle(
-        adapter=build_adapter(provider_slug, api_key=api_key, base_url=base_url),
+        adapter=adapter,
         provider_id=prov.id if prov else None,
         provider_slug=provider_slug,
         model_id=model_id,
@@ -446,19 +493,14 @@ async def _estimate_model_cost(
     model_id: str,
     call_result: NormalizedAICallResult,
 ) -> float:
-    est_cost = float(call_result.estimated_cost_usd or 0.0)
-    if provider_id and call_result.total_tokens > 0 and est_cost == 0.0:
-        m_res = await db.execute(
-            select(AIModel).where(AIModel.provider_id == provider_id, AIModel.model_id == model_id)
-        )
-        m_row = m_res.scalar_one_or_none()
-        if m_row and m_row.input_price_per_1m is not None and m_row.output_price_per_1m is not None:
-            est_cost = round(
-                (call_result.prompt_tokens / 1_000_000.0) * m_row.input_price_per_1m
-                + (call_result.completion_tokens / 1_000_000.0) * m_row.output_price_per_1m,
-                6,
-            )
-    return est_cost
+    return await estimate_usage_cost_usd(
+        db,
+        provider_id=provider_id,
+        model_id=model_id,
+        prompt_tokens=call_result.prompt_tokens,
+        completion_tokens=call_result.completion_tokens,
+        reported_cost_usd=float(call_result.estimated_cost_usd or 0.0),
+    )
 
 
 async def _invoke_json_with_retry(
@@ -470,13 +512,17 @@ async def _invoke_json_with_retry(
     max_retries: int,
     max_output_tokens: int = 3072,
 ) -> tuple[NormalizedAICallResult | None, str | None]:
-    """Execute provider JSON call with explicit asyncio timeout & bounded retries."""
+    """Execute provider JSON call with explicit asyncio timeout, accurate retry codes & cumulative token accounting (AI-012)."""
     if bundle.adapter is None:
         return None, bundle.error_code or "NOT_CONFIGURED"
 
     attempts = max(1, 1 + max_retries)
     last_result: NormalizedAICallResult | None = None
     last_error: str | None = None
+    acc_prompt = 0
+    acc_completion = 0
+    acc_total = 0
+    acc_latency = 0
 
     for attempt in range(attempts):
         t0 = time.monotonic()
@@ -491,31 +537,65 @@ async def _invoke_json_with_retry(
                 ),
                 timeout=float(timeout_sec) + 2.0,
             )
-            last_result = res
+            acc_prompt += res.prompt_tokens
+            acc_completion += res.completion_tokens
+            acc_total += res.total_tokens
+            acc_latency += res.latency_ms
+            last_result = NormalizedAICallResult(
+                ok=res.ok,
+                provider_slug=res.provider_slug,
+                model_id=res.model_id,
+                raw_text=res.raw_text,
+                parsed_json=res.parsed_json,
+                prompt_tokens=acc_prompt,
+                completion_tokens=acc_completion,
+                total_tokens=acc_total,
+                estimated_cost_usd=res.estimated_cost_usd,
+                latency_ms=acc_latency,
+                error_code=res.error_code,
+                error_message=res.error_message,
+            )
             if res.ok and res.parsed_json is not None:
-                return res, None
+                return last_result, None
             last_error = res.error_code or "PROVIDER_ERROR"
-            # Retry only on transient errors
-            if last_error not in ("TIMEOUT", "RATE_LIMITED", "HTTP_ERROR", "CONNECTION_ERROR", "INVALID_JSON"):
+            # Retry only on actual transient error codes emitted by adapters (AI-012)
+            if last_error not in (
+                "TIMEOUT",
+                "RATE_LIMITED",
+                "MALFORMED_JSON",
+                "PROVIDER_ERROR",
+                "HTTP_500",
+                "HTTP_502",
+                "HTTP_503",
+                "HTTP_504",
+            ):
                 break
         except TimeoutError:
             elapsed = int((time.monotonic() - t0) * 1000)
+            acc_latency += elapsed
             last_result = NormalizedAICallResult(
                 ok=False,
                 provider_slug=bundle.provider_slug,
                 model_id=bundle.model_id,
-                latency_ms=elapsed,
+                prompt_tokens=acc_prompt,
+                completion_tokens=acc_completion,
+                total_tokens=acc_total,
+                latency_ms=acc_latency,
                 error_code="TIMEOUT",
                 error_message=f"Provider call exceeded {timeout_sec}s timeout",
             )
             last_error = "TIMEOUT"
         except Exception as exc:
             elapsed = int((time.monotonic() - t0) * 1000)
+            acc_latency += elapsed
             last_result = NormalizedAICallResult(
                 ok=False,
                 provider_slug=bundle.provider_slug,
                 model_id=bundle.model_id,
-                latency_ms=elapsed,
+                prompt_tokens=acc_prompt,
+                completion_tokens=acc_completion,
+                total_tokens=acc_total,
+                latency_ms=acc_latency,
                 error_code="PROVIDER_EXCEPTION",
                 error_message=str(exc)[:300],
             )
@@ -594,9 +674,15 @@ async def dispatch_dual_ai_run_to_mt5(
         account.market_execution_enabled
         and (account.environment.upper() != "LIVE" or account.live_market_execution_confirmed_at is not None)
     )
-    # If Direct Market Execution is OFF, never dispatch market order
+    # Fail-closed: NEVER silently mutate BUY_NOW/SELL_NOW into BUY_LIMIT/SELL_LIMIT when market exec is OFF (AI-004)
     if not allow_mkt and order_type in ("BUY_NOW", "SELL_NOW"):
-        order_type = "BUY_LIMIT" if run.consensus_direction == "BUY" else "SELL_LIMIT"
+        run.execution_status = "RISK_REJECTED"
+        run.risk_status = "REJECTED"
+        run.risk_rejections_json = [f"MARKET_EXECUTION_DISABLED:{order_type}"]
+        return DualAIDispatchResult(
+            status="RISK_REJECTED",
+            reason=f"Direct Market Execution dinonaktifkan untuk order {order_type}.",
+        )
 
     drifted, drift_pts, drift_reason = check_price_drift(
         direction=run.consensus_direction,
@@ -609,7 +695,7 @@ async def dispatch_dual_ai_run_to_mt5(
         stop_loss=run.ai1_stop_loss,
         take_profit_1=run.ai1_take_profit_1,
         max_drift_points=float(getattr(account, "dual_ai_max_price_drift_points", 150.0)),
-        point_size=broker_spec.point,
+        point_size=broker_spec.point if broker_spec else 0.01,
     )
     if drifted:
         run.consensus_status = "PRICE_DRIFT_CANCELLED"
@@ -714,13 +800,22 @@ async def dispatch_dual_ai_run_to_mt5(
     # while Automatic Dual-AI requires auto_trading_enabled=True.
     effective_auto_flag = True if actor_type == "USER" else account.auto_trading_enabled
 
+    if daily_loss_pct == 0.0 and weekly_loss_pct == 0.0 and drawdown_pct == 0.0 and consecutive_losses == 0:
+        rm = await compute_account_risk_metrics(
+            db, broker_account_id=account.id, latest_snapshot=latest_snapshot, now_utc=now
+        )
+        daily_loss_pct = rm.daily_loss_pct
+        weekly_loss_pct = rm.weekly_loss_pct
+        drawdown_pct = rm.drawdown_pct
+        consecutive_losses = rm.consecutive_losses
+
     risk_ctx = RiskInputContext(
         environment=account.environment,
         auto_trading_enabled=effective_auto_flag,
         live_trading_enabled=account.live_trading_enabled,
         live_risk_confirmed=account.live_risk_confirmed_at is not None,
         emergency_stop_active=account.emergency_stop_active,
-        ea_online=bool(mt5_conn and mt5_conn.connection_status == "ONLINE"),
+        ea_online=is_ea_online_and_fresh(mt5_conn, now_utc=now),
         reconciliation_ok=bool(mt5_conn and mt5_conn.reconciliation_status == "OK"),
         order_type=order_type,
         direction=run.consensus_direction,
@@ -808,6 +903,14 @@ async def dispatch_dual_ai_run_to_mt5(
 
     if not risk_passed or not risk_dec.lot_result or not risk_dec.lot_result.calculated_lot:
         run.execution_status = "RISK_REJECTED"
+        if actor_type == "USER":
+            run.approval_status = "RISK_REJECTED"
+        # Sync unified AIAnalysis record with final risk rejection (AI-016)
+        an_res = await db.execute(select(AIAnalysis).where(AIAnalysis.correlation_id == run.correlation_id).limit(1))
+        an_rec = an_res.scalar_one_or_none()
+        if an_rec is not None:
+            an_rec.trade_cycle_id = cycle.id
+            an_rec.risk_status = "REJECTED"
         await trade_cycle_manager.transition(
             db,
             cycle,
@@ -821,7 +924,7 @@ async def dispatch_dual_ai_run_to_mt5(
             risk_decision=risk_dec,
         )
 
-    # 5. Approved -> Queue idempotent MT5 TradeCommand
+    # 5. Approved -> Queue idempotent MT5 TradeCommand (tag actor so Manual Approval dispatches cleanly — BUG-002)
     await trade_cycle_manager.transition(db, cycle, CycleState.APPROVED, reason=f"DUAL_AI_APPROVED:{order_type}")
     if order_type in ("BUY_LIMIT", "SELL_LIMIT"):
         cmd = await trade_cycle_manager.create_idempotent_pending_limit_command(
@@ -833,6 +936,7 @@ async def dispatch_dual_ai_run_to_mt5(
             stop_loss=stop_loss,
             take_profit=take_profit,
             expiry_minutes=mode_config.pending_order_expiry_minutes,
+            authorized_by_actor=actor_type,
         )
     else:
         cmd = await trade_cycle_manager.create_idempotent_market_command(
@@ -844,7 +948,15 @@ async def dispatch_dual_ai_run_to_mt5(
             stop_loss=stop_loss,
             take_profit=take_profit,
             deviation_points=int(account.max_market_slippage_points),
+            authorized_by_actor=actor_type,
         )
+
+    # Sync unified AIAnalysis record with active trade_cycle_id and risk_status (AI-016)
+    an_res2 = await db.execute(select(AIAnalysis).where(AIAnalysis.correlation_id == run.correlation_id).limit(1))
+    an_rec2 = an_res2.scalar_one_or_none()
+    if an_rec2 is not None:
+        an_rec2.trade_cycle_id = cycle.id
+        an_rec2.risk_status = risk_status_str
 
     run.trade_command_id = cmd.command_id
     run.execution_price = cmd.entry_price
@@ -932,6 +1044,70 @@ async def run_dual_ai_pipeline(
             correlation_id=corr_id,
             reason="AI Center sedang dinonaktifkan (AI Aktif: OFF). 0 token terpakai.",
         )
+
+    # Acquire per-account in-flight analysis lock at top level to block concurrent duplicate LLM calls (AI-009)
+    lock_token: str | None = None
+    if reanalysis_depth == 0:
+        lock_token = ai_analysis_lock.acquire(account.id)
+        if lock_token is None:
+            return DualAIPipelineOutcome(
+                status="ANALYSIS_IN_PROGRESS",
+                correlation_id=corr_id,
+                reason="Analisis Dual-AI untuk akun ini sedang berjalan. Menunggu selesai (0 token).",
+            )
+    try:
+        return await _run_dual_ai_pipeline_locked(
+            db,
+            t_pipeline_start=t_pipeline_start,
+            corr_id=corr_id,
+            now=now,
+            account=account,
+            mt5_conn=mt5_conn,
+            latest_snapshot=latest_snapshot,
+            risk_setting=risk_setting,
+            lot_setting=lot_setting,
+            mode_config=mode_config,
+            candles_by_tf=candles_by_tf,
+            trigger_reason=trigger_reason,
+            daily_loss_pct=daily_loss_pct,
+            weekly_loss_pct=weekly_loss_pct,
+            drawdown_pct=drawdown_pct,
+            consecutive_losses=consecutive_losses,
+            adapter1_override=adapter1_override,
+            adapter2_override=adapter2_override,
+            reanalysis_of_run_id=reanalysis_of_run_id,
+            reanalysis_depth=reanalysis_depth,
+            now_utc=now_utc,
+        )
+    finally:
+        if lock_token is not None:
+            ai_analysis_lock.release(account.id, lock_token)
+
+
+async def _run_dual_ai_pipeline_locked(
+    db: AsyncSession,
+    *,
+    t_pipeline_start: float,
+    corr_id: str,
+    now: datetime,
+    account: BrokerAccount,
+    mt5_conn: MT5Connection | None,
+    latest_snapshot: AccountSnapshot | None,
+    risk_setting: RiskSetting | None,
+    lot_setting: LotSetting | None,
+    mode_config: ModeConfig,
+    candles_by_tf: dict[str, list[Candle]],
+    trigger_reason: str = "MANUAL_USER_ANALYSIS",
+    daily_loss_pct: float = 0.0,
+    weekly_loss_pct: float = 0.0,
+    drawdown_pct: float = 0.0,
+    consecutive_losses: int = 0,
+    adapter1_override: AIProviderAdapter | None = None,
+    adapter2_override: AIProviderAdapter | None = None,
+    reanalysis_of_run_id: str | None = None,
+    reanalysis_depth: int = 0,
+    now_utc: datetime | None = None,
+) -> DualAIPipelineOutcome:
 
     # 2. Single Active Trade Cycle Lock & Open Position Guard (0 tokens while trade open)
     existing_lock = await trade_cycle_manager.get_active_cycle(db, account.id)
@@ -1026,10 +1202,41 @@ async def run_dual_ai_pipeline(
     )
     primary_tf = str(market_ctx.get("primary_timeframe", "M5"))
     snapshot_json = json.dumps(market_ctx, separators=(",", ":"), sort_keys=True, default=str)
+    # Strip scanner_hint from AI 2 Blind payload to eliminate directional anchoring bias (AI-006)
+    blind_market_ctx = {k: v for k, v in market_ctx.items() if k != "scanner_hint"}
+    blind_snapshot_json = json.dumps(blind_market_ctx, separators=(",", ":"), sort_keys=True, default=str)
 
-    # 6. Resolve independent provider adapters for AI 1 and AI 2
+    # 6. Resolve independent provider adapters for AI 1 and AI 2 + enforce Budget Guard (AI-001)
     active_cfg_res = await db.execute(select(AIActiveConfig).where(AIActiveConfig.user_id == account.user_id))
     active_cfg = active_cfg_res.scalar_one_or_none()
+
+    if active_cfg is not None:
+        est_s1_tokens = estimate_token_count(snapshot_json) + estimate_token_count(blind_snapshot_json)
+        budget = await ai_optimizer.check_budget_limits(
+            db,
+            user_id=account.user_id,
+            config=active_cfg,
+            estimated_input_tokens=est_s1_tokens,
+            max_input_tokens_override=32000,
+        )
+        if not budget.allowed:
+            db.add(
+                AIUsage(
+                    user_id=account.user_id,
+                    broker_account_id=account.id,
+                    setup_id=f"{corr_id}:budget",
+                    provider_slug="dual_ai",
+                    model_id="dual_ai",
+                    status="BUDGET_BLOCKED",
+                    error_code=budget.reason,
+                )
+            )
+            await db.flush()
+            return DualAIPipelineOutcome(
+                status="BUDGET_BLOCKED",
+                correlation_id=corr_id,
+                reason=f"Dual-AI diblokir oleh budget guard ({budget.reason}). 0 token terpakai.",
+            )
 
     bundle1 = await _resolve_role_provider(
         db,
@@ -1082,7 +1289,7 @@ async def run_dual_ai_pipeline(
         _invoke_json_with_retry(
             bundle2,
             system_prompt=ai2_blind_prompt,
-            user_payload_json=snapshot_json,
+            user_payload_json=blind_snapshot_json,
             timeout_sec=timeout_sec,
             max_retries=max_retries,
         ),
@@ -1180,76 +1387,116 @@ async def run_dual_ai_pipeline(
         and ai2_blind is not None
         and ai2_blind.tradable
         and ai2_blind.independent_bias != DualAI2BlindBiasEnum.DANGEROUS
+        and (ai2_blind.recommended_stance or "").upper() not in ("AVOID_MARKET", "WAIT")
+        and (min_confidence <= 0.0 or ai2_blind.confidence >= min_confidence)
         and not (
             (ai1_proposal.direction == DualAI1DirectionEnum.BUY and ai2_blind.independent_bias == DualAI2BlindBiasEnum.BEARISH)
             or (ai1_proposal.direction == DualAI1DirectionEnum.SELL and ai2_blind.independent_bias == DualAI2BlindBiasEnum.BULLISH)
+            or (ai1_proposal.direction == DualAI1DirectionEnum.BUY and (ai2_blind.recommended_stance or "").upper() == "LOOK_FOR_SELL")
+            or (ai1_proposal.direction == DualAI1DirectionEnum.SELL and (ai2_blind.recommended_stance or "").upper() == "LOOK_FOR_BUY")
         )
     )
 
     if should_call_stage2 and ai1_proposal is not None and ai2_blind is not None:
-        ai2_stage2_called = True
-        critique_payload = json.dumps(
-            {
-                "market_snapshot": market_ctx,
-                "your_prior_independent_blind_analysis": ai2_blind.model_dump(),
-                "ai1_proposed_signal": ai1_proposal.model_dump(),
-            },
-            separators=(",", ":"),
-            sort_keys=True,
-            default=str,
-        )
-        ai2_s2_res, ai2_s2_err = await _invoke_json_with_retry(
-            bundle2,
-            system_prompt=build_ai2_critique_prompt(account.active_symbol, primary_tf),
-            user_payload_json=critique_payload,
-            timeout_sec=timeout_sec,
-            max_retries=max_retries,
-        )
-        s2_cost = 0.0
-        if ai2_s2_res is not None:
-            s2_cost = await _estimate_model_cost(
-                db, provider_id=bundle2.provider_id, model_id=bundle2.model_id, call_result=ai2_s2_res
+        # Check budget guard before Stage 2 LLM call (AI-001)
+        s2_budget_ok = True
+        if active_cfg is not None:
+            s2_budget = await ai_optimizer.check_budget_limits(
+                db,
+                user_id=account.user_id,
+                config=active_cfg,
+                estimated_input_tokens=estimate_token_count(blind_snapshot_json) + 500,
+                max_input_tokens_override=32000,
             )
-            ai2_prompt_tok += ai2_s2_res.prompt_tokens
-            ai2_comp_tok += ai2_s2_res.completion_tokens
-            ai2_total_tok += ai2_s2_res.total_tokens
-            ai2_latency_ms += ai2_s2_res.latency_ms
-            ai2_cost = round(ai2_cost + s2_cost, 6)
+            if not s2_budget.allowed:
+                s2_budget_ok = False
+                ai2_status = "BUDGET_BLOCKED"
+                ai2_error_code = s2_budget.reason or "BUDGET_BLOCKED"
 
-        s2_status = "OK"
-        if ai2_s2_res is None or not ai2_s2_res.ok or ai2_s2_res.parsed_json is None:
-            s2_status = "TIMEOUT" if ai2_s2_err == "TIMEOUT" else "ERROR"
-            ai2_status = s2_status
-            ai2_error_code = ai2_s2_err or "STAGE2_ERROR"
-        else:
-            try:
-                ai2_critique = DualAI2CritiqueVerdict.model_validate(ai2_s2_res.parsed_json)
-            except (ValidationError, ValueError) as exc:
-                s2_status = "SCHEMA_INVALID"
-                ai2_status = "SCHEMA_INVALID"
-                ai2_error_code = f"STAGE2_SCHEMA:{str(exc)[:48]}"
-
-        if ai2_s2_res is not None:
-            db.add(
-                AIUsage(
-                    user_id=account.user_id,
-                    broker_account_id=account.id,
-                    setup_id=f"{corr_id}:ai2_critique",
-                    provider_slug=bundle2.provider_slug,
-                    model_id=bundle2.model_id,
-                    prompt_tokens=ai2_s2_res.prompt_tokens,
-                    completion_tokens=ai2_s2_res.completion_tokens,
-                    total_tokens=ai2_s2_res.total_tokens,
-                    estimated_cost_usd=s2_cost,
-                    latency_ms=ai2_s2_res.latency_ms,
-                    status="SUCCESS" if s2_status == "OK" else s2_status,
-                    error_code=ai2_error_code if s2_status != "OK" else None,
+        if s2_budget_ok:
+            ai2_stage2_called = True
+            # Pass ONLY structured numeric/enum fields of AI 1 to Stage 2 — strip all free-text prose (SEC-016)
+            structured_ai1_proposal = {
+                "symbol": ai1_proposal.symbol,
+                "timeframe": ai1_proposal.timeframe,
+                "direction": ai1_proposal.direction.value,
+                "order_type": ai1_proposal.order_type,
+                "entry_price": ai1_proposal.entry_price,
+                "entry_zone_low": ai1_proposal.entry_zone_low,
+                "entry_zone_high": ai1_proposal.entry_zone_high,
+                "stop_loss": ai1_proposal.stop_loss,
+                "take_profit_1": ai1_proposal.take_profit_1,
+                "take_profit_2": ai1_proposal.take_profit_2,
+                "take_profit_3": ai1_proposal.take_profit_3,
+                "risk_reward": ai1_proposal.risk_reward,
+                "confidence": ai1_proposal.confidence,
+                "market_bias": ai1_proposal.market_bias.value,
+                "market_condition": ai1_proposal.market_condition.value,
+                "signal_ttl_seconds": ai1_proposal.signal_ttl_seconds,
+            }
+            critique_payload = json.dumps(
+                {
+                    "market_snapshot": blind_market_ctx,
+                    "your_prior_independent_blind_analysis": ai2_blind.model_dump(),
+                    "ai1_proposed_signal": structured_ai1_proposal,
+                },
+                separators=(",", ":"),
+                sort_keys=True,
+                default=str,
+            )
+            ai2_s2_res, ai2_s2_err = await _invoke_json_with_retry(
+                bundle2,
+                system_prompt=build_ai2_critique_prompt(account.active_symbol, primary_tf),
+                user_payload_json=critique_payload,
+                timeout_sec=timeout_sec,
+                max_retries=max_retries,
+            )
+            s2_cost = 0.0
+            if ai2_s2_res is not None:
+                s2_cost = await _estimate_model_cost(
+                    db, provider_id=bundle2.provider_id, model_id=bundle2.model_id, call_result=ai2_s2_res
                 )
-            )
+                ai2_prompt_tok += ai2_s2_res.prompt_tokens
+                ai2_comp_tok += ai2_s2_res.completion_tokens
+                ai2_total_tok += ai2_s2_res.total_tokens
+                ai2_latency_ms += ai2_s2_res.latency_ms
+                ai2_cost = round(ai2_cost + s2_cost, 6)
+
+            s2_status = "OK"
+            if ai2_s2_res is None or not ai2_s2_res.ok or ai2_s2_res.parsed_json is None:
+                s2_status = "TIMEOUT" if ai2_s2_err == "TIMEOUT" else "ERROR"
+                ai2_status = s2_status
+                ai2_error_code = ai2_s2_err or "STAGE2_ERROR"
+            else:
+                try:
+                    ai2_critique = DualAI2CritiqueVerdict.model_validate(ai2_s2_res.parsed_json)
+                except (ValidationError, ValueError) as exc:
+                    s2_status = "SCHEMA_INVALID"
+                    ai2_status = "SCHEMA_INVALID"
+                    ai2_error_code = f"STAGE2_SCHEMA:{str(exc)[:48]}"
+
+            if ai2_s2_res is not None:
+                db.add(
+                    AIUsage(
+                        user_id=account.user_id,
+                        broker_account_id=account.id,
+                        setup_id=f"{corr_id}:ai2_critique",
+                        provider_slug=bundle2.provider_slug,
+                        model_id=bundle2.model_id,
+                        prompt_tokens=ai2_s2_res.prompt_tokens,
+                        completion_tokens=ai2_s2_res.completion_tokens,
+                        total_tokens=ai2_s2_res.total_tokens,
+                        estimated_cost_usd=s2_cost,
+                        latency_ms=ai2_s2_res.latency_ms,
+                        status="SUCCESS" if s2_status == "OK" else s2_status,
+                        error_code=ai2_error_code if s2_status != "OK" else None,
+                    )
+                )
     elif ai2_status == "OK" and ai2_blind is not None:
         ai2_status = "SHORT_CIRCUITED"
 
-    # 9. Compute Deterministic Consensus
+    # 9. Compute Deterministic Consensus using POST-LLM wall clock (AI-008)
+    post_llm_now = datetime.now(UTC) if now_utc is None else now_utc
     eff_ttl = min(signal_ttl_sec, ai1_proposal.signal_ttl_seconds) if ai1_proposal else signal_ttl_sec
     valid_until_dt = now + timedelta(seconds=max(30, eff_ttl))
     consensus = evaluate_dual_ai_consensus(
@@ -1261,17 +1508,21 @@ async def run_dual_ai_pipeline(
         ai2_critique=ai2_critique,
         min_confidence=min_confidence,
         signal_valid_until=valid_until_dt,
-        now_utc=now,
+        now_utc=post_llm_now,
     )
 
-    # Determine effective AI 2 verdict for display even when short-circuited
+    # Determine effective AI 2 verdict for display even when short-circuited or errored (AI-014)
     derived_ai2_verdict = (
         ai2_critique.verdict.value
         if ai2_critique is not None
         else (
-            "CONFLICT"
-            if consensus.status == "CONFLICT"
-            else ("REJECT" if consensus.status == "REJECTED" else "WAIT")
+            "ERROR"
+            if ai2_status not in ("OK", "SHORT_CIRCUITED")
+            else (
+                "CONFLICT"
+                if consensus.status == "CONFLICT"
+                else ("REJECT" if consensus.status == "REJECTED" else "WAIT")
+            )
         )
     )
     derived_ai2_conf = (
@@ -1490,7 +1741,7 @@ async def run_dual_ai_pipeline(
         weekly_loss_pct=weekly_loss_pct,
         drawdown_pct=drawdown_pct,
         consecutive_losses=consecutive_losses,
-        now_utc=now,
+        now_utc=post_llm_now,
     )
 
     # Optional bounded Auto Re-Analysis (max 1 automatic retry) if price drifted during AI thinking

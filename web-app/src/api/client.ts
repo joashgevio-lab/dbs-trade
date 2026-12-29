@@ -36,6 +36,23 @@ const DEFAULT_API_BASE =
 const SESSION_ACCESS_KEY = 'dbs_trade_access_token';
 const SESSION_REFRESH_KEY = 'dbs_trade_refresh_token';
 const SERVER_URL_KEY = 'dbs_trade_server_url';
+const DEVICE_ID_KEY = 'dbs_trade_device_id';
+
+function getOrCreateDeviceId(isAndroid: boolean): string {
+  try {
+    const existing = localStorage.getItem(DEVICE_ID_KEY);
+    if (existing && existing.length >= 12) return existing;
+    const rand =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+    const id = `${isAndroid ? 'android' : 'web'}-${rand}`.slice(0, 64);
+    localStorage.setItem(DEVICE_ID_KEY, id);
+    return id;
+  } catch {
+    return `${isAndroid ? 'android' : 'web'}-${Date.now().toString(36)}`;
+  }
+}
 
 interface NativeAndroidBridge {
   isNativeAndroid: () => boolean;
@@ -118,11 +135,21 @@ export function getApiBaseUrl(): string {
     nativeUrl && !nativeUrl.includes('api.dbstrade.local') ? nativeUrl : null;
   const saved =
     normalizedNative || sessionStorage.getItem(SERVER_URL_KEY) || localStorage.getItem(SERVER_URL_KEY);
-  return (saved || DEFAULT_API_BASE).replace(/\/+$/, '');
+  if (saved) {
+    try {
+      return validateServerUrl(saved);
+    } catch {
+      // SEC-011: Reject tampered/non-HTTPS URL persisted in storage and fall back safely
+      sessionStorage.removeItem(SERVER_URL_KEY);
+      localStorage.removeItem(SERVER_URL_KEY);
+    }
+  }
+  return DEFAULT_API_BASE.replace(/\/+$/, '');
 }
 
-export function setApiBaseUrl(url: string): void {
+export function setApiBaseUrl(url: string): boolean {
   const clean = validateServerUrl(url);
+  const previous = getApiBaseUrl();
   const bridge = getNativeBridge();
   if (bridge?.isNativeAndroid?.()) {
     const ok = bridge.setApiBaseUrl(clean);
@@ -132,6 +159,12 @@ export function setApiBaseUrl(url: string): void {
   }
   localStorage.setItem(SERVER_URL_KEY, clean);
   sessionStorage.setItem(SERVER_URL_KEY, clean);
+  const changed = previous !== clean;
+  if (changed) {
+    // SEC-011: Never reuse tokens across different backend origins
+    clearTokens();
+  }
+  return changed;
 }
 
 export function getAccessToken(): string | null {
@@ -288,7 +321,10 @@ async function request<T>(
 
   let res = await rawHttpCall(path, method, buildHeaders(), bodyStr, timeoutMs);
 
-  if (res.status === 401 && !skipAuth && !path.startsWith('/auth/') && !getNativeBridge()?.isNativeAndroid?.()) {
+  const isUnauthAuthEndpoint =
+    path === '/auth/login' || path === '/auth/register' || path === '/auth/refresh';
+  // BUG-006: Allow silent token refresh on /auth/ws-ticket and /auth/logout too
+  if (res.status === 401 && !skipAuth && !isUnauthAuthEndpoint && !getNativeBridge()?.isNativeAndroid?.()) {
     const refreshed = await refreshSessionTokens();
     if (refreshed) {
       res = await rawHttpCall(path, method, buildHeaders(), bodyStr, timeoutMs);
@@ -320,10 +356,10 @@ export const dbsApi = {
       body: JSON.stringify({
         email: email.trim(),
         password,
-        device_identifier: `${isAndroid ? 'android' : 'web'}-${navigator.userAgent.slice(0, 44)}`,
+        device_identifier: getOrCreateDeviceId(isAndroid),
         device_name: isAndroid ? 'DBS TRADE Android PRO' : 'DBS TRADE Web PRO',
         platform: isAndroid ? 'ANDROID' : 'WEB',
-        app_version: '2.1.0',
+        app_version: '2.2.0',
       }),
     });
   },
@@ -350,6 +386,25 @@ export const dbsApi = {
   me: () => request<UserProfile>('/users/me'),
   updateMe: (payload: { full_name?: string; timezone?: string }) =>
     request<UserProfile>('/users/me', { method: 'PATCH', body: JSON.stringify(payload) }),
+
+  accounts: () => request<Array<Record<string, unknown>>>('/accounts'),
+  createAccount: (payload: {
+    label: string;
+    broker_name: string;
+    account_number: string;
+    server_name: string;
+    environment?: 'DEMO' | 'LIVE';
+    currency?: string;
+    active_symbol?: string;
+  }) => request<Record<string, unknown>>('/accounts', { method: 'POST', body: JSON.stringify(payload) }),
+  activateLiveAccount: (
+    accountId: string,
+    payload: { confirm_live_risk_acknowledgement: boolean; confirmation_phrase: string }
+  ) =>
+    request<Record<string, unknown>>(`/accounts/${encodeURIComponent(accountId)}/activate-live`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 
   dashboard: () => request<DashboardData>('/dashboard'),
 
@@ -410,7 +465,12 @@ export const dbsApi = {
   aiModels: (providerSlug?: string) =>
     request<AIModelItem[]>(providerSlug ? `/ai/models?provider_slug=${encodeURIComponent(providerSlug)}` : '/ai/models'),
   refreshAiModels: (providerSlug: string, credentialId?: string | null) =>
-    request<{ provider_slug: string; source_type: string; models_synced: number }>('/ai/models/refresh', {
+    request<{
+      provider_slug: string;
+      source_type: string;
+      models_synced: number;
+      models?: Array<{ model_id: string; display_name: string }>;
+    }>('/ai/models/refresh', {
       method: 'POST',
       body: JSON.stringify({ provider_slug: providerSlug, credential_id: credentialId }),
     }),
@@ -535,7 +595,7 @@ export const dbsApi = {
         const daily = new Map<string, { date: string; trades: number; net_profit: number }>();
 
         for (const d of closed) {
-          const pnl = Number((d.profit + d.commission + d.swap).toFixed(2));
+          const pnl = Number((d.profit + d.commission + d.swap + (d.fee ?? 0)).toFixed(2));
           if (pnl > 0) {
             wins += 1;
             grossProfit += pnl;
@@ -571,7 +631,7 @@ export const dbsApi = {
             grossLoss > 0
               ? Number((grossProfit / grossLoss).toFixed(2))
               : grossProfit > 0
-                ? Number(grossProfit.toFixed(2))
+                ? 999.99
                 : 0,
           max_drawdown_pct: Number(maxDd.toFixed(2)),
           average_win: wins > 0 ? Number((grossProfit / wins).toFixed(2)) : 0,

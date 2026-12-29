@@ -16,3 +16,7 @@ mt5-ea/
 **/.mypy_cache/
 **/.ruff_cache/
 backend/tests/
+rust-core/**/target/
+backend/app/rust_core/*.so
+backend/app/rust_core/*.dylib
+backend/app/rust_core/*.dll

@@ -2,18 +2,22 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
+import math
 from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.audit.service import record_audit
 from app.auth.dependencies import get_current_user, get_owned_account
+from app.core.rate_limit import rate_limiter
 from app.database.session import get_db
 from app.market_data.validator import Candle
 from app.models.entities import (
@@ -76,21 +80,25 @@ class ModeProfileUpdateRequest(BaseModel):
 
 
 class BacktestCandleInput(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     time_utc: datetime
     open: float
     high: float
     low: float
     close: float
     tick_volume: int = 0
-    spread_points: float = 15.0
+    spread_points: float = Field(default=15.0, ge=0.0, le=5000.0)
     is_closed: bool = True
 
 
 class BacktestRunRequest(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     mode: str = Field(default="INTRADAY", pattern="^(SCALPING|INTRADAY|SWING)$")
-    initial_balance: float = Field(default=10000.0, gt=0)
-    lot_size: float = Field(default=0.10, gt=0)
-    candles: list[BacktestCandleInput] = Field(min_length=25)
+    initial_balance: float = Field(default=10000.0, gt=0, le=100_000_000.0)
+    lot_size: float = Field(default=0.10, gt=0, le=100.0)
+    candles: list[BacktestCandleInput] = Field(min_length=25, max_length=5000)
 
 
 async def _is_strategy_in_active_cycle(db: AsyncSession, *, user_id: str, strategy_id: str) -> bool:
@@ -145,18 +153,54 @@ async def list_strategies(
         query = query.where(Strategy.is_deleted.is_(False))
     query = query.order_by(Strategy.created_at.desc())
     res = await db.execute(query)
-    items = res.scalars().all()
+    items = list(res.scalars().all())
+    if not items:
+        return []
+
+    # BUG-027: Bulk-load latest versions & active-cycle usage (eliminates 1 + 6N query explosion)
+    strat_ids = [s.id for s in items]
+    all_vers_res = await db.execute(
+        select(StrategyVersion)
+        .where(StrategyVersion.strategy_id.in_(strat_ids))
+        .order_by(StrategyVersion.strategy_id.asc(), StrategyVersion.version_number.desc())
+    )
+    latest_ver_by_strat: dict[str, StrategyVersion] = {}
+    ver_id_to_strat: dict[str, str] = {}
+    for v in all_vers_res.scalars().all():
+        ver_id_to_strat[v.id] = v.strategy_id
+        if v.strategy_id not in latest_ver_by_strat:
+            latest_ver_by_strat[v.strategy_id] = v
+
+    in_use_strategy_ids: set[str] = set()
+    acct_ids_res = await db.execute(select(BrokerAccount.id).where(BrokerAccount.user_id == current_user.id))
+    acct_ids = list(acct_ids_res.scalars().all())
+    if acct_ids:
+        active_cyc_res = await db.execute(
+            select(TradeCycle.strategy_id, TradeCycle.setup_id).where(
+                TradeCycle.broker_account_id.in_(acct_ids),
+                TradeCycle.is_active_lock.is_(True),
+            )
+        )
+        active_setup_ids: list[str] = []
+        for cyc_strat_id, cyc_setup_id in active_cyc_res.all():
+            if cyc_strat_id:
+                in_use_strategy_ids.add(cyc_strat_id)
+            if cyc_setup_id:
+                active_setup_ids.append(cyc_setup_id)
+        if active_setup_ids and ver_id_to_strat:
+            setup_vers_res = await db.execute(
+                select(DetectedSetup.strategy_version_id).where(
+                    DetectedSetup.setup_id.in_(active_setup_ids),
+                    DetectedSetup.strategy_version_id.in_(list(ver_id_to_strat.keys())),
+                )
+            )
+            for sv_id in setup_vers_res.scalars().all():
+                if sv_id and sv_id in ver_id_to_strat:
+                    in_use_strategy_ids.add(ver_id_to_strat[sv_id])
 
     out: list[dict[str, Any]] = []
     for s in items:
-        ver_res = await db.execute(
-            select(StrategyVersion)
-            .where(StrategyVersion.strategy_id == s.id)
-            .order_by(StrategyVersion.version_number.desc())
-            .limit(1)
-        )
-        latest_ver = ver_res.scalar_one_or_none()
-        in_use = await _is_strategy_in_active_cycle(db, user_id=current_user.id, strategy_id=s.id)
+        latest_ver = latest_ver_by_strat.get(s.id)
         out.append(
             {
                 "id": s.id,
@@ -171,12 +215,28 @@ async def list_strategies(
                 "config_hash": latest_ver.config_hash if latest_ver else None,
                 "modules_config": latest_ver.modules_config_json if latest_ver else {},
                 "thresholds": latest_ver.thresholds_json if latest_ver else {},
-                "in_active_cycle": in_use,
+                "in_active_cycle": s.id in in_use_strategy_ids,
                 "created_at": s.created_at.isoformat(),
                 "updated_at": s.updated_at.isoformat() if s.updated_at else s.created_at.isoformat(),
             }
         )
     return out
+
+
+def _parse_bounded_float(raw: Any, *, field_name: str, lo: float, hi: float) -> float:
+    try:
+        val = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid numeric value for {field_name}.",
+        ) from exc
+    if not math.isfinite(val) or val < lo or val > hi:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"{field_name} must be finite and between {lo} and {hi}.",
+        )
+    return val
 
 
 @router.post("/strategies", status_code=status.HTTP_201_CREATED)
@@ -201,6 +261,26 @@ async def create_strategy(
         "weights": payload.weights or defaults["INTRADAY"].module_weights,
         "thresholds": payload.thresholds or {"score_threshold": 70.0, "confluence_threshold": 3},
     }
+    raw_mods = cfg_payload["modules"].get("active_modules") if isinstance(cfg_payload["modules"], dict) else None
+    custom_mods = [str(m) for m in raw_mods] if isinstance(raw_mods, list) and raw_mods else None
+    custom_score = (
+        _parse_bounded_float(cfg_payload["thresholds"]["score_threshold"], field_name="score_threshold", lo=10.0, hi=200.0)
+        if isinstance(cfg_payload["thresholds"], dict) and cfg_payload["thresholds"].get("score_threshold") is not None
+        else None
+    )
+    custom_conf: int | None = None
+    if isinstance(cfg_payload["thresholds"], dict) and cfg_payload["thresholds"].get("confluence_threshold") is not None:
+        custom_conf = int(
+            _parse_bounded_float(
+                cfg_payload["thresholds"]["confluence_threshold"], field_name="confluence_threshold", lo=1.0, hi=10.0
+            )
+        )
+    custom_rr = (
+        _parse_bounded_float(cfg_payload["thresholds"]["min_risk_reward"], field_name="min_risk_reward", lo=0.5, hi=20.0)
+        if isinstance(cfg_payload["thresholds"], dict) and cfg_payload["thresholds"].get("min_risk_reward") is not None
+        else None
+    )
+
     cfg_hash = hashlib.sha256(json.dumps(cfg_payload, sort_keys=True).encode()).hexdigest()
     ver = StrategyVersion(
         strategy_id=strat.id,
@@ -215,7 +295,7 @@ async def create_strategy(
     await db.flush()
     strat.current_version_id = ver.id
 
-    # Seed 3 independent mode profiles (SCALPING, INTRADAY, SWING)
+    # Seed 3 independent mode profiles (SCALPING, INTRADAY, SWING), propagating user's builder selections (BUG-018)
     for mode_name, mc in defaults.items():
         db.add(
             StrategyModeProfile(
@@ -224,12 +304,12 @@ async def create_strategy(
                 entry_timeframe=mc.entry_timeframe,
                 confirmation_timeframe=mc.confirmation_timeframe,
                 higher_timeframe=mc.higher_timeframe,
-                active_modules_json=mc.active_modules,
-                score_threshold=mc.score_threshold,
-                confluence_threshold=mc.confluence_threshold,
+                active_modules_json=list(custom_mods) if custom_mods is not None else list(mc.active_modules),
+                score_threshold=custom_score if custom_score is not None else mc.score_threshold,
+                confluence_threshold=custom_conf if custom_conf is not None else mc.confluence_threshold,
                 hard_filters_json=mc.hard_filters,
                 optional_filters_json=mc.optional_filters,
-                min_risk_reward=mc.min_risk_reward,
+                min_risk_reward=custom_rr if custom_rr is not None else mc.min_risk_reward,
                 sl_method=mc.sl_method,
                 tp_method=mc.tp_method,
                 atr_period=mc.atr_period,
@@ -366,6 +446,12 @@ async def update_strategy(
     cfg_payload = {"modules": modules_cfg, "weights": weights_cfg, "thresholds": thresholds_cfg}
     cfg_hash = hashlib.sha256(json.dumps(cfg_payload, sort_keys=True).encode()).hexdigest()
 
+    validated_score_threshold: float | None = None
+    if isinstance(thresholds_cfg, dict) and thresholds_cfg.get("score_threshold") is not None:
+        validated_score_threshold = _parse_bounded_float(
+            thresholds_cfg["score_threshold"], field_name="score_threshold", lo=10.0, hi=200.0
+        )
+
     new_ver = StrategyVersion(
         strategy_id=strat.id,
         version_number=next_ver_num,
@@ -376,18 +462,28 @@ async def update_strategy(
         non_repainting_enforced=True,
         notes=payload.notes,
     )
-    db.add(new_ver)
-    await db.flush()
+    try:
+        async with db.begin_nested():
+            db.add(new_ver)
+            await db.flush()
+    except IntegrityError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Concurrent strategy update detected; please retry.",
+        ) from exc
     strat.current_version_id = new_ver.id
 
-    # Keep mode profiles synchronized when active_modules or score_threshold are edited
+    # Keep mode profiles synchronized when active_modules or score_threshold are edited (never mutate active cycle!)
     raw_mods = modules_cfg.get("active_modules") if isinstance(modules_cfg, dict) else None
-    if isinstance(raw_mods, list):
-        prof_res = await db.execute(select(StrategyModeProfile).where(StrategyModeProfile.strategy_id == strat.id))
-        for prof in prof_res.scalars().all():
-            prof.active_modules_json = [str(m) for m in raw_mods]
-            if isinstance(thresholds_cfg, dict) and thresholds_cfg.get("score_threshold") is not None:
-                prof.score_threshold = float(thresholds_cfg["score_threshold"])
+    if isinstance(raw_mods, list) or validated_score_threshold is not None:
+        in_active_cycle = await _is_strategy_in_active_cycle(db, user_id=current_user.id, strategy_id=strat.id)
+        if not in_active_cycle:
+            prof_res = await db.execute(select(StrategyModeProfile).where(StrategyModeProfile.strategy_id == strat.id))
+            for prof in prof_res.scalars().all():
+                if isinstance(raw_mods, list):
+                    prof.active_modules_json = [str(m) for m in raw_mods]
+                if validated_score_threshold is not None:
+                    prof.score_threshold = validated_score_threshold
 
     await record_audit(
         db,
@@ -692,6 +788,12 @@ async def run_strategy_backtest(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
+    allowed, _ = rate_limiter.allow(f"backtest:{current_user.id}", limit=15, window_seconds=60)
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Terlalu banyak permintaan backtest. Coba lagi dalam 1 menit.",
+        )
     res = await db.execute(
         select(Strategy).where(Strategy.id == strategy_id, Strategy.user_id == current_user.id)
     )
@@ -706,16 +808,34 @@ async def run_strategy_backtest(
         )
     )
     profile = prof_res.scalar_one_or_none()
+    ver_res = await db.execute(
+        select(StrategyVersion)
+        .where(StrategyVersion.strategy_id == strat.id)
+        .order_by(StrategyVersion.version_number.desc())
+        .limit(1)
+    )
+    latest_ver = ver_res.scalar_one_or_none()
     defaults = default_mode_configs()[payload.mode]
+    saved_weights = (
+        {str(k): float(v) for k, v in (latest_ver.weights_json or {}).items()}
+        if latest_ver and isinstance(latest_ver.weights_json, dict) and latest_ver.weights_json
+        else defaults.module_weights
+    )
     mc = ModeConfig(
         mode=payload.mode,
         entry_timeframe=profile.entry_timeframe if profile else defaults.entry_timeframe,
         confirmation_timeframe=profile.confirmation_timeframe if profile else defaults.confirmation_timeframe,
         higher_timeframe=profile.higher_timeframe if profile else defaults.higher_timeframe,
         active_modules=profile.active_modules_json if profile else defaults.active_modules,
-        module_weights=defaults.module_weights,
+        module_weights=saved_weights,
         score_threshold=profile.score_threshold if profile else defaults.score_threshold,
         confluence_threshold=profile.confluence_threshold if profile else defaults.confluence_threshold,
+        hard_filters=dict(profile.hard_filters_json) if profile and profile.hard_filters_json else defaults.hard_filters,
+        optional_filters=(
+            dict(profile.optional_filters_json)
+            if profile and profile.optional_filters_json
+            else defaults.optional_filters
+        ),
         min_risk_reward=profile.min_risk_reward if profile else defaults.min_risk_reward,
         sl_method=profile.sl_method if profile else defaults.sl_method,
         tp_method=profile.tp_method if profile else defaults.tp_method,
@@ -749,7 +869,9 @@ async def run_strategy_backtest(
         )
         for c in payload.candles
     ]
-    result = run_backtest(
+    # SEC-017: Offload CPU-bound backtest loop so FastAPI event loop stays responsive
+    result = await asyncio.to_thread(
+        run_backtest,
         candles_raw=candles,
         mode_config=mc,
         broker_spec=BacktestBrokerSpec(symbol=strat.instrument),
@@ -835,6 +957,77 @@ async def update_trading_mode(
             account.pending_next_mode = None
             applied_immediately = True
 
+    # Persist optional custom mode profile overrides onto the user's active strategy when cycle is IDLE
+    profile_updated = False
+    if active_cycle is None and any(
+        getattr(payload, fld) is not None
+        for fld in (
+            "entry_timeframe",
+            "confirmation_timeframe",
+            "higher_timeframe",
+            "score_threshold",
+            "confluence_threshold",
+            "min_risk_reward",
+            "max_spread_points",
+            "max_holding_minutes",
+            "setup_expiry_minutes",
+            "pending_order_expiry_minutes",
+            "allow_overnight",
+            "allow_weekend",
+            "allowed_sessions",
+            "active_modules",
+        )
+    ):
+        strat_res = await db.execute(
+            select(Strategy)
+            .where(
+                Strategy.user_id == current_user.id,
+                Strategy.is_deleted.is_(False),
+                Strategy.is_active.is_(True),
+            )
+            .order_by(Strategy.created_at.desc())
+            .limit(1)
+        )
+        active_strat = strat_res.scalar_one_or_none()
+        if active_strat is not None:
+            prof_res = await db.execute(
+                select(StrategyModeProfile).where(
+                    StrategyModeProfile.strategy_id == active_strat.id,
+                    StrategyModeProfile.mode == payload.mode,
+                )
+            )
+            prof = prof_res.scalar_one_or_none()
+            if prof is not None:
+                if payload.entry_timeframe:
+                    prof.entry_timeframe = payload.entry_timeframe.upper()
+                if payload.confirmation_timeframe:
+                    prof.confirmation_timeframe = payload.confirmation_timeframe.upper()
+                if payload.higher_timeframe:
+                    prof.higher_timeframe = payload.higher_timeframe.upper()
+                if payload.score_threshold is not None:
+                    prof.score_threshold = payload.score_threshold
+                if payload.confluence_threshold is not None:
+                    prof.confluence_threshold = payload.confluence_threshold
+                if payload.min_risk_reward is not None:
+                    prof.min_risk_reward = payload.min_risk_reward
+                if payload.max_spread_points is not None:
+                    prof.max_spread_points = payload.max_spread_points
+                if payload.max_holding_minutes is not None:
+                    prof.max_holding_minutes = payload.max_holding_minutes
+                if payload.setup_expiry_minutes is not None:
+                    prof.setup_expiry_minutes = payload.setup_expiry_minutes
+                if payload.pending_order_expiry_minutes is not None:
+                    prof.pending_order_expiry_minutes = payload.pending_order_expiry_minutes
+                if payload.allow_overnight is not None:
+                    prof.allow_overnight = payload.allow_overnight
+                if payload.allow_weekend is not None:
+                    prof.allow_weekend = payload.allow_weekend
+                if payload.allowed_sessions is not None:
+                    prof.session_config_json = {"allowed_sessions": [str(s) for s in payload.allowed_sessions]}
+                if payload.active_modules is not None:
+                    prof.active_modules_json = [str(m) for m in payload.active_modules]
+                profile_updated = True
+
     await record_audit(
         db,
         event_type="TRADING_MODE_UPDATED",
@@ -847,6 +1040,7 @@ async def update_trading_mode(
             "requested_mode": payload.mode,
             "applied_immediately": applied_immediately,
             "active_cycle_locked": active_cycle is not None,
+            "profile_updated": profile_updated,
         },
     )
     await db.commit()

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import math
+import re
 import time
 from typing import Any
 
@@ -16,6 +18,44 @@ from app.ai.providers.base import (
 )
 from app.core.logging import redact_string
 
+_VALID_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,128}$")
+_NON_CHAT_MODEL_MARKERS = (
+    "dall-e",
+    "whisper",
+    "tts-",
+    "text-embedding",
+    "embedding",
+    "omni-moderation",
+    "moderation",
+    "babbage",
+    "davinci",
+    "realtime",
+    "audio-preview",
+    "transcribe",
+    "image-generation",
+    "sora",
+)
+
+
+def _reject_non_finite_constant(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant rejected: {token}")
+
+
+def _is_chat_capable_model(model_id: str) -> bool:
+    low = model_id.strip().lower()
+    return bool(low) and not any(m in low for m in _NON_CHAT_MODEL_MARKERS)
+
+
+def _safe_price_per_1m(raw_val: Any) -> float | None:
+    try:
+        val = float(raw_val)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val) or val < 0.0:
+        # Reject OpenRouter variable/negative "-1" sentinels (AI-002)
+        return None
+    return round(val * 1_000_000.0, 6)
+
 
 def _extract_json_object(text: str) -> dict[str, Any] | None:
     cleaned = text.strip()
@@ -24,16 +64,16 @@ def _extract_json_object(text: str) -> dict[str, Any] | None:
         if len(lines) >= 3:
             cleaned = "\n".join(lines[1:-1]).strip()
     try:
-        parsed = json.loads(cleaned)
+        parsed = json.loads(cleaned, parse_constant=_reject_non_finite_constant)
         return parsed if isinstance(parsed, dict) else None
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, ValueError):
         start = cleaned.find("{")
         end = cleaned.rfind("}")
         if start != -1 and end > start:
             try:
-                parsed = json.loads(cleaned[start : end + 1])
+                parsed = json.loads(cleaned[start : end + 1], parse_constant=_reject_non_finite_constant)
                 return parsed if isinstance(parsed, dict) else None
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, ValueError):
                 return None
         return None
 
@@ -121,21 +161,11 @@ class OpenAICompatibleBaseAdapter(AIProviderAdapter):
                 models: list[NormalizedModelInfo] = []
                 for item in raw_items:
                     mid = item.get("id")
-                    if not mid:
+                    if not mid or not _is_chat_capable_model(str(mid)):
                         continue
                     pricing = item.get("pricing") or {}
-                    in_price = None
-                    out_price = None
-                    if "prompt" in pricing:
-                        try:
-                            in_price = float(pricing["prompt"]) * 1_000_000
-                        except (TypeError, ValueError):
-                            in_price = None
-                    if "completion" in pricing:
-                        try:
-                            out_price = float(pricing["completion"]) * 1_000_000
-                        except (TypeError, ValueError):
-                            out_price = None
+                    in_price = _safe_price_per_1m(pricing.get("prompt")) if "prompt" in pricing else None
+                    out_price = _safe_price_per_1m(pricing.get("completion")) if "completion" in pricing else None
                     models.append(
                         NormalizedModelInfo(
                             model_id=str(mid),
@@ -184,9 +214,10 @@ class OpenAICompatibleBaseAdapter(AIProviderAdapter):
         }
         if self.provider_slug in ("openai", "deepseek", "openrouter", "custom"):
             body["response_format"] = {"type": "json_object"}
-            # Disable excessive internal chain-of-thought on reasoning models (e.g. deepseek-v4.1-flash)
-            # so reasoning_content never exhausts max_tokens before emitting final JSON content.
-            body["reasoning_effort"] = "none"
+            # Only send reasoning_effort="none" for known reasoning/flash model families (AI-010)
+            low_mid = model_id.lower()
+            if any(k in low_mid for k in ("deepseek", "r1", "o1", "o3", "o4", "reason", "thinking")):
+                body["reasoning_effort"] = "none"
 
         t0 = time.monotonic()
         try:
@@ -196,8 +227,16 @@ class OpenAICompatibleBaseAdapter(AIProviderAdapter):
                     headers=self._headers(),
                     json=body,
                 )
-                # Graceful fallback for strict OpenAI-compatible gateways that reject optional fields.
-                if resp.status_code in (400, 422) and ("reasoning_effort" in body or "response_format" in body):
+                # Step 1 fallback: strip ONLY reasoning_effort while preserving response_format JSON mode (AI-010)
+                if resp.status_code in (400, 422) and "reasoning_effort" in body:
+                    body_no_re = {k: v for k, v in body.items() if k != "reasoning_effort"}
+                    resp = await client.post(
+                        f"{self.base_url}/chat/completions",
+                        headers=self._headers(),
+                        json=body_no_re,
+                    )
+                # Step 2 fallback: strip response_format only if gateway still rejects it
+                if resp.status_code in (400, 422) and "response_format" in body:
                     fallback_body = {
                         k: v for k, v in body.items() if k not in ("reasoning_effort", "response_format")
                     }
@@ -245,6 +284,10 @@ class OpenAICompatibleBaseAdapter(AIProviderAdapter):
             p_tok = int(usage.get("prompt_tokens") or 0)
             c_tok = int(usage.get("completion_tokens") or 0)
             t_tok = int(usage.get("total_tokens") or (p_tok + c_tok))
+            if t_tok == 0:
+                p_tok = max(1, int((len(system_prompt) + len(user_payload_json)) / 3.8))
+                c_tok = max(1, int(len(raw_text) / 3.8)) if raw_text else 0
+                t_tok = p_tok + c_tok
             parsed = _extract_json_object(raw_text)
             if parsed is None:
                 err_msg = (
@@ -385,7 +428,16 @@ class GeminiAdapter(AIProviderAdapter):
         timeout_seconds: int = 15,
     ) -> NormalizedAICallResult:
         t0 = time.monotonic()
-        url = f"{self.base_url}/models/{model_id}:generateContent"
+        cleaned_mid = model_id.strip()
+        if not _VALID_MODEL_ID_RE.match(cleaned_mid) or ".." in cleaned_mid:
+            return NormalizedAICallResult(
+                ok=False,
+                provider_slug="gemini",
+                model_id=model_id,
+                error_code="INVALID_MODEL_ID",
+                error_message="Gemini model_id contains forbidden characters or path traversal",
+            )
+        url = f"{self.base_url}/models/{cleaned_mid}:generateContent"
         body = {
             "systemInstruction": {"parts": [{"text": system_prompt}]},
             "contents": [{"role": "user", "parts": [{"text": user_payload_json}]}],
@@ -412,12 +464,20 @@ class GeminiAdapter(AIProviderAdapter):
 
             data = resp.json()
             candidates = data.get("candidates") or []
-            parts = candidates[0]["content"]["parts"] if candidates else []
-            raw_text = "".join(p.get("text", "") for p in parts)
+            first_cand = candidates[0] if candidates and isinstance(candidates[0], dict) else {}
+            raw_content = first_cand.get("content")
+            content_obj: dict[str, Any] = raw_content if isinstance(raw_content, dict) else {}
+            parts = content_obj.get("parts") or []
+            raw_text = "".join(p.get("text", "") for p in parts if isinstance(p, dict))
             meta = data.get("usageMetadata") or {}
             p_tok = int(meta.get("promptTokenCount") or 0)
-            c_tok = int(meta.get("candidatesTokenCount") or 0)
+            thoughts_tok = int(meta.get("thoughtsTokenCount") or 0)
+            c_tok = int(meta.get("candidatesTokenCount") or 0) + thoughts_tok
             t_tok = int(meta.get("totalTokenCount") or (p_tok + c_tok))
+            if t_tok == 0:
+                p_tok = max(1, int((len(system_prompt) + len(user_payload_json)) / 3.8))
+                c_tok = max(1, int(len(raw_text) / 3.8)) if raw_text else 0
+                t_tok = p_tok + c_tok
             parsed = _extract_json_object(raw_text)
             if parsed is None:
                 return NormalizedAICallResult(ok=False, provider_slug="gemini", model_id=model_id, raw_text=raw_text, prompt_tokens=p_tok, completion_tokens=c_tok, total_tokens=t_tok, latency_ms=latency, error_code="MALFORMED_JSON", error_message="Invalid JSON from Gemini")
@@ -517,8 +577,15 @@ class AnthropicAdapter(AIProviderAdapter):
             blocks = data.get("content") or []
             raw_text = "".join(b.get("text", "") for b in blocks if b.get("type") == "text")
             usage = data.get("usage") or {}
-            p_tok = int(usage.get("input_tokens") or 0)
+            p_tok = (
+                int(usage.get("input_tokens") or 0)
+                + int(usage.get("cache_creation_input_tokens") or 0)
+                + int(usage.get("cache_read_input_tokens") or 0)
+            )
             c_tok = int(usage.get("output_tokens") or 0)
+            if p_tok + c_tok == 0:
+                p_tok = max(1, int((len(system_prompt) + len(user_payload_json)) / 3.8))
+                c_tok = max(1, int(len(raw_text) / 3.8)) if raw_text else 0
             parsed = _extract_json_object(raw_text)
             if parsed is None:
                 return NormalizedAICallResult(ok=False, provider_slug="anthropic", model_id=model_id, raw_text=raw_text, prompt_tokens=p_tok, completion_tokens=c_tok, total_tokens=p_tok + c_tok, latency_ms=latency, error_code="MALFORMED_JSON", error_message="Invalid JSON from Anthropic")

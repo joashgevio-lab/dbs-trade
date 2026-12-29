@@ -25,6 +25,7 @@ android-app/app/build/
 
 # MT5 compiled binaries & runtime state
 mt5-ea/*.ex5
+mt5-ea/*.zip
 DBS_TRADE_state.dat
 
 # Web App (Vite / React / TypeScript)
@@ -33,3 +34,10 @@ web-app/dist/
 web-app/.vite/
 backend/build/
 backend/*.egg-info/
+
+# Rust Core build artifacts (compiled per-platform at build/Docker time)
+rust-core/**/target/
+rust-core/**/Cargo.lock
+backend/app/rust_core/*.so
+backend/app/rust_core/*.dylib
+backend/app/rust_core/*.dll

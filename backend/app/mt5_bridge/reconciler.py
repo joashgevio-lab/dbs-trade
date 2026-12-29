@@ -49,6 +49,9 @@ async def reconcile_mt5_snapshot(
             "cycle_state": active_cycle.state if active_cycle else "IDLE",
         }
 
+    if connection.connection_status != "REVOKED":
+        connection.connection_status = "ONLINE"
+
     # Safety check: broker has >1 order/position simultaneously -> anomaly -> ERROR_LOCKED
     total_mt5_items = len(mt5_pending_orders) + len(mt5_open_positions)
     if total_mt5_items > 1:
@@ -98,14 +101,18 @@ async def reconcile_mt5_snapshot(
         ticket = int(pos_data["ticket"])
         active_cycle.broker_position_ticket = ticket
         if cur_state != CycleState.POSITION_ACTIVE and cur_state != CycleState.CLOSING:
-            if cur_state in (CycleState.ORDER_PENDING, CycleState.ERROR_LOCKED):
+            if cur_state in (CycleState.APPROVED, CycleState.ORDER_PENDING, CycleState.ERROR_LOCKED):
                 await trade_cycle_manager.transition(
                     db, active_cycle, CycleState.POSITION_ACTIVE, reason="RECONCILED_OPEN_POSITION"
                 )
             else:
-                active_cycle.state = CycleState.POSITION_ACTIVE.value
-                active_cycle.is_active_lock = True
-        # Ensure Position row is synced
+                await trade_cycle_manager.fail_closed_error_lock(
+                    db,
+                    broker_account=account,
+                    reason=f"UNEXPECTED_OPEN_POSITION_IN_STATE_{cur_state.value}",
+                    cycle=active_cycle,
+                )
+        # Ensure Position row is synced (including live SL/TP updates from Auto BEP / Trailing Stop — BUG-014)
         pos_res = await db.execute(
             select(Position).where(
                 Position.broker_account_id == account.id,
@@ -133,6 +140,12 @@ async def reconcile_mt5_snapshot(
         else:
             pos_row.volume_current = float(pos_data.get("volume", pos_row.volume_current))
             pos_row.floating_profit = float(pos_data.get("floating_profit", pos_row.floating_profit))
+            if "price_open" in pos_data and float(pos_data["price_open"] or 0.0) > 0:
+                pos_row.price_open = float(pos_data["price_open"])
+            if "sl" in pos_data and pos_data["sl"] is not None:
+                pos_row.sl = float(pos_data["sl"])
+            if "tp" in pos_data and pos_data["tp"] is not None:
+                pos_row.tp = float(pos_data["tp"])
             pos_row.status = "OPEN"
 
         connection.reconciliation_status = "OK"
@@ -251,9 +264,10 @@ async def reconcile_mt5_snapshot(
             "cycle_state": CycleState.ERROR_LOCKED.value,
         }
 
-    # Active cycle in APPROVED where command already expired/cancelled/rejected and MT5 has 0 exposure -> release lock!
+    # Active cycle in APPROVED where command was NEVER dispatched (or already finalized cleanly) & MT5 has 0 exposure
     if cur_state == CycleState.APPROVED:
         should_expire = False
+        fail_closed_dispatched = False
         if active_cycle.active_command_id:
             cmd_res = await db.execute(
                 select(TradeCommand).where(TradeCommand.command_id == active_cycle.active_command_id)
@@ -263,16 +277,39 @@ async def reconcile_mt5_snapshot(
                 should_expire = True
             else:
                 exp = cmd.expires_at if cmd.expires_at.tzinfo else cmd.expires_at.replace(tzinfo=UTC)
-                if cmd.status in ("EXPIRED", "CANCELLED", "REJECTED"):
+                was_dispatched = cmd.dispatched_at is not None or cmd.status == "DISPATCHED"
+                if cmd.status in ("EXPIRED", "CANCELLED", "REJECTED") and not was_dispatched:
                     should_expire = True
+                elif cmd.status in ("EXPIRED", "CANCELLED") and was_dispatched:
+                    # Command reached EA before cancellation/expiry — fail-closed (SEC-004)
+                    fail_closed_dispatched = True
                 elif exp <= now:
                     cmd.status = "EXPIRED"
-                    should_expire = True
+                    if was_dispatched:
+                        fail_closed_dispatched = True
+                    else:
+                        should_expire = True
         else:
             # No command attached for >5 minutes while MT5 confirms zero exposure
             updated = active_cycle.updated_at if active_cycle.updated_at.tzinfo else active_cycle.updated_at.replace(tzinfo=UTC)
             if (now - updated).total_seconds() > 300:
                 should_expire = True
+
+        if fail_closed_dispatched:
+            await trade_cycle_manager.fail_closed_error_lock(
+                db,
+                broker_account=account,
+                reason="DISPATCHED_COMMAND_EXPIRED_OR_CANCELLED_IN_FLIGHT",
+                cycle=active_cycle,
+            )
+            connection.reconciliation_status = "OK"
+            connection.last_reconciliation_at = now
+            await db.commit()
+            return {
+                "reconciliation_status": "OK",
+                "action_taken": "FAIL_CLOSED_DISPATCHED_COMMAND_UNCERTAIN",
+                "cycle_state": active_cycle.state,
+            }
 
         if should_expire:
             await trade_cycle_manager.transition(

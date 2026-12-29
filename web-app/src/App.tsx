@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ShieldAlert } from 'lucide-react';
-import { clearTokens, dbsApi, DbsWebSocketManager } from './api/client';
+import { ApiError, clearTokens, dbsApi, DbsWebSocketManager } from './api/client';
 import type {
   AICostStats,
   AIUsageStats,
@@ -60,6 +60,7 @@ export const App: React.FC = () => {
   selectedTfRef.current = selectedTf;
   const chartReqSeqRef = useRef(0);
   const toastTimerRef = useRef<number | null>(null);
+  const lastWsRefreshRef = useRef<number>(0);
 
   const showToast = useCallback((msg: string, isError = false) => {
     setToast({ msg, isError });
@@ -166,6 +167,15 @@ export const App: React.FC = () => {
       setNotifications(notifs);
       await refreshChart(dash.active_symbol, selectedTfRef.current);
     } catch (err) {
+      // BUG-029: On terminal 401 after refresh fails, cleanly log out to Login screen
+      if (err instanceof ApiError && err.status === 401) {
+        wsRef.current?.disconnect();
+        clearTokens();
+        setUser(null);
+        setDashboard(null);
+        showToast('Sesi login telah berakhir. Silakan login kembali.', true);
+        return;
+      }
       showToast((err as Error).message, true);
     } finally {
       setRefreshing(false);
@@ -195,8 +205,36 @@ export const App: React.FC = () => {
     void refreshAllRef.current();
     const mgr = new DbsWebSocketManager(
       (connected) => setWsConnected(connected),
-      () => {
-        void refreshAllRef.current();
+      (evt) => {
+        // BUG-025: Patch ea_heartbeat in-place instead of triggering a 9-request refreshAll() storm every 10s!
+        if (evt.event === 'ea_heartbeat' && evt.payload && typeof evt.payload === 'object') {
+          const p = evt.payload as Record<string, unknown>;
+          setDashboard((prev) => {
+            if (!prev || !prev.has_account) return prev;
+            return {
+              ...prev,
+              vps_ea_status:
+                typeof p.connection_status === 'string' ? p.connection_status : prev.vps_ea_status,
+              last_heartbeat_utc: new Date().toISOString(),
+              account_metrics: {
+                ...prev.account_metrics,
+                balance: typeof p.balance === 'number' ? p.balance : prev.account_metrics.balance,
+                equity: typeof p.equity === 'number' ? p.equity : prev.account_metrics.equity,
+                current_spread_points:
+                  typeof p.spread_points === 'number'
+                    ? p.spread_points
+                    : prev.account_metrics.current_spread_points,
+              },
+            };
+          });
+          setLastSyncedAt(new Date());
+          return;
+        }
+        const nowMs = Date.now();
+        if (nowMs - lastWsRefreshRef.current >= 2000) {
+          lastWsRefreshRef.current = nowMs;
+          void refreshAllRef.current();
+        }
       }
     );
     wsRef.current = mgr;
@@ -409,8 +447,11 @@ export const App: React.FC = () => {
           <SettingsPage
             key={settingsTab}
             user={user}
+            dashboard={dashboard}
             initialTab={settingsTab}
             onUserUpdated={setUser}
+            onGlobalRefresh={() => void refreshAll()}
+            onServerUrlChanged={() => void handleLogout()}
             onNotify={showToast}
           />
         )}

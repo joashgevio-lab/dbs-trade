@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
+from fastapi import HTTPException
 from pydantic import ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -40,6 +42,7 @@ from app.ai.schemas import (
     PendingReanalysisResponse,
 )
 from app.core.security import SecretCipher
+from app.core.url_safety import async_validate_custom_ai_base_url
 from app.models.entities import (
     AIActiveConfig,
     AIAnalysis,
@@ -48,6 +51,83 @@ from app.models.entities import (
     AIProvider,
     AIUsage,
 )
+
+# Curated fallback pricing ($ per 1M input / output tokens) so monthly_budget_usd works
+# even when provider /models omits pricing metadata (AI-002).
+FALLBACK_MODEL_PRICING_PER_1M: list[tuple[str, tuple[float, float]]] = [
+    ("gpt-4o-mini", (0.15, 0.60)),
+    ("gpt-4.1-mini", (0.40, 1.60)),
+    ("gpt-4.1-nano", (0.10, 0.40)),
+    ("gpt-4.1", (2.00, 8.00)),
+    ("gpt-4o", (2.50, 10.00)),
+    ("o3-mini", (1.10, 4.40)),
+    ("o4-mini", (1.10, 4.40)),
+    ("claude-3-5-haiku", (0.80, 4.00)),
+    ("claude-haiku", (0.80, 4.00)),
+    ("claude-3-5-sonnet", (3.00, 15.00)),
+    ("claude-3-7-sonnet", (3.00, 15.00)),
+    ("claude-sonnet", (3.00, 15.00)),
+    ("claude-opus", (15.00, 75.00)),
+    ("gemini-2.5-flash", (0.15, 0.60)),
+    ("gemini-2.0-flash", (0.10, 0.40)),
+    ("gemini-2.5-pro", (1.25, 10.00)),
+    ("gemini-1.5-pro", (1.25, 5.00)),
+    ("gemini-1.5-flash", (0.075, 0.30)),
+    ("deepseek-reasoner", (0.55, 2.19)),
+    ("deepseek-chat", (0.27, 1.10)),
+    ("deepseek", (0.27, 1.10)),
+]
+_CONSERVATIVE_DEFAULT_PRICING_PER_1M = (0.25, 1.00)
+
+
+async def estimate_usage_cost_usd(
+    db: AsyncSession,
+    *,
+    provider_id: str | None,
+    model_id: str,
+    prompt_tokens: int,
+    completion_tokens: int,
+    reported_cost_usd: float = 0.0,
+) -> float:
+    """Compute strictly non-negative USD cost from provider metadata, DB pricing, or curated fallback (AI-002)."""
+    if math.isfinite(reported_cost_usd) and reported_cost_usd > 0.0:
+        return round(float(reported_cost_usd), 6)
+    if prompt_tokens <= 0 and completion_tokens <= 0:
+        return 0.0
+
+    in_price: float | None = None
+    out_price: float | None = None
+    if provider_id:
+        m_res = await db.execute(
+            select(AIModel).where(AIModel.provider_id == provider_id, AIModel.model_id == model_id)
+        )
+        m_row = m_res.scalar_one_or_none()
+        if (
+            m_row
+            and m_row.input_price_per_1m is not None
+            and m_row.output_price_per_1m is not None
+            and math.isfinite(m_row.input_price_per_1m)
+            and math.isfinite(m_row.output_price_per_1m)
+            and m_row.input_price_per_1m >= 0.0
+            and m_row.output_price_per_1m >= 0.0
+        ):
+            in_price = float(m_row.input_price_per_1m)
+            out_price = float(m_row.output_price_per_1m)
+
+    if in_price is None or out_price is None:
+        low_mid = (model_id or "").lower()
+        for prefix, (p_in, p_out) in FALLBACK_MODEL_PRICING_PER_1M:
+            if prefix in low_mid:
+                in_price, out_price = p_in, p_out
+                break
+
+    if in_price is None or out_price is None:
+        in_price, out_price = _CONSERVATIVE_DEFAULT_PRICING_PER_1M
+
+    cost = (max(0, prompt_tokens) / 1_000_000.0) * in_price + (
+        max(0, completion_tokens) / 1_000_000.0
+    ) * out_price
+    return round(max(0.0, cost), 6)
 
 
 def estimate_token_count(text: str) -> int:
@@ -137,6 +217,7 @@ class AITokenOptimizerService:
                 AIUsage.user_id == user_id,
                 AIUsage.created_at >= day_start,
                 AIUsage.cache_hit.is_(False),
+                AIUsage.status != "BUDGET_BLOCKED",
             )
         )
         daily_req, daily_tok = daily_res.one()
@@ -145,6 +226,7 @@ class AITokenOptimizerService:
             select(func.coalesce(func.sum(AIUsage.estimated_cost_usd), 0.0)).where(
                 AIUsage.user_id == user_id,
                 AIUsage.created_at >= month_start,
+                AIUsage.estimated_cost_usd > 0.0,
             )
         )
         monthly_cost = float(month_res.scalar_one() or 0.0)
@@ -200,8 +282,8 @@ class AITokenOptimizerService:
         system_prompt = build_system_prompt(setup_dict["mode"], setup_dict["symbol"])
         est_input_tokens = estimate_token_count(system_prompt + compact_json)
 
-        # 1. Check cache for identical setup structure (never reuse stale/expired setup across changed structures)
-        cache_key = (user_id, f"{setup_id}:{structure_fp}")
+        # 1. Check cache keyed by stable structure fingerprint (NOT random setup_id — AI-011)
+        cache_key = (user_id, f"{broker_account_id}:{structure_fp}")
         if config.cache_ttl_seconds > 0 and cache_key in self._cache:
             exp_ts, cached_resp = self._cache[cache_key]
             if time.monotonic() < exp_ts:
@@ -223,7 +305,7 @@ class AITokenOptimizerService:
                     )
                 )
                 await db.flush()
-                return cached_resp, True
+                return cached_resp.model_copy(update={"setup_id": setup_id}), True
             del self._cache[cache_key]
 
         # 2. Enforce Token Optimizer & Cost Control limits
@@ -260,16 +342,25 @@ class AITokenOptimizerService:
             )
             return decision, False
 
-        # 3. Build provider adapter using decrypted BYOK API key
+        # 3. Build provider adapter using decrypted BYOK API key with runtime SSRF & ownership checks
         adapter = adapter_override
         if adapter is None:
             cred = await db.get(AICredential, config.credential_id)
-            if cred is None:
-                return make_wait_decision(setup_id, "MISSING_CREDENTIAL", "AI credential not found"), False
-            api_key = SecretCipher().decrypt(cred.encrypted_api_key)
-            prov = await db.get(AIProvider, config.provider_id)
-            base_url = cred.custom_base_url or (prov.base_url_default if prov else "")
-            adapter = build_adapter(provider_slug, api_key=api_key, base_url=base_url)
+            if cred is None or cred.user_id != user_id or (config.provider_id and cred.provider_id != config.provider_id):
+                return make_wait_decision(setup_id, "INVALID_CREDENTIAL", "AI credential invalid or provider mismatch"), False
+            try:
+                api_key = SecretCipher().decrypt(cred.encrypted_api_key)
+                prov = await db.get(AIProvider, config.provider_id)
+                if provider_slug == "custom":
+                    validated_url = await async_validate_custom_ai_base_url(
+                        cred.custom_base_url, provider_slug="custom", resolve_dns=True
+                    )
+                    base_url = validated_url or ""
+                else:
+                    base_url = prov.base_url_default if prov else ""
+                adapter = build_adapter(provider_slug, api_key=api_key, base_url=base_url)
+            except (HTTPException, ValueError, Exception) as exc:
+                return make_wait_decision(setup_id, "PROVIDER_CONFIG_ERROR", f"Provider security/config check failed: {exc}"), False
 
         call_result = await adapter.evaluate_setup(
             model_id=model_id,
@@ -279,22 +370,14 @@ class AITokenOptimizerService:
             timeout_seconds=config.timeout_seconds,
         )
 
-        # Estimate cost from cached AIModel pricing if available
-        est_cost = call_result.estimated_cost_usd
-        if config.provider_id and call_result.total_tokens > 0 and est_cost == 0.0:
-            m_res = await db.execute(
-                select(AIModel).where(
-                    AIModel.provider_id == config.provider_id,
-                    AIModel.model_id == model_id,
-                )
-            )
-            m_row = m_res.scalar_one_or_none()
-            if m_row and m_row.input_price_per_1m is not None and m_row.output_price_per_1m is not None:
-                est_cost = round(
-                    (call_result.prompt_tokens / 1_000_000.0) * m_row.input_price_per_1m
-                    + (call_result.completion_tokens / 1_000_000.0) * m_row.output_price_per_1m,
-                    6,
-                )
+        est_cost = await estimate_usage_cost_usd(
+            db,
+            provider_id=config.provider_id,
+            model_id=model_id,
+            prompt_tokens=call_result.prompt_tokens,
+            completion_tokens=call_result.completion_tokens,
+            reported_cost_usd=call_result.estimated_cost_usd,
+        )
 
         if not call_result.ok or call_result.parsed_json is None:
             status_str = call_result.error_code if call_result.error_code in ("TIMEOUT", "RATE_LIMITED") else "ERROR"
@@ -406,6 +489,13 @@ class AITokenOptimizerService:
             latency_ms=call_result.latency_ms,
         )
         if config.cache_ttl_seconds > 0:
+            if len(self._cache) >= 500:
+                now_mono = time.monotonic()
+                expired_k = [k for k, (exp, _) in self._cache.items() if exp <= now_mono]
+                for k in expired_k:
+                    del self._cache[k]
+                while len(self._cache) >= 500:
+                    del self._cache[next(iter(self._cache))]
             self._cache[cache_key] = (time.monotonic() + config.cache_ttl_seconds, validated)
         return validated, False
 
@@ -503,7 +593,7 @@ class AITokenOptimizerService:
             if prov:
                 provider_slug = prov.slug
 
-        risk_mode_ctx = str((market_context.get("risk_summary") or {}).get("risk_mode", "PROTECTED"))
+        risk_mode_ctx = str((market_context.get("risk_constraints") or market_context.get("risk_summary") or {}).get("risk_mode", "PROTECTED"))
         system_prompt = build_full_ai_system_prompt(
             symbol,
             primary_tf,
@@ -512,40 +602,71 @@ class AITokenOptimizerService:
             min_confidence=min_confidence,
         )
         compact_json = json.dumps(market_context, separators=(",", ":"), sort_keys=True, default=str)
+        est_input_tokens = estimate_token_count(system_prompt + compact_json)
 
-        # Full AI Analysis Mode runs without Token Optimizer blocking caps (unlimited tokens/requests/budget);
-        # AIUsage is still recorded for full observability & analytics.
+        # Enforce budget & daily hard stops on Full AI Analysis Mode (AI-001)
+        budget = await self.check_budget_limits(
+            db,
+            user_id=user_id,
+            config=config,
+            estimated_input_tokens=est_input_tokens,
+            max_input_tokens_override=16000,
+        )
+        if not budget.allowed:
+            db.add(
+                AIUsage(
+                    user_id=user_id,
+                    broker_account_id=broker_account_id,
+                    setup_id=correlation_id,
+                    provider_slug=provider_slug,
+                    model_id=model_id,
+                    status="BUDGET_BLOCKED",
+                    error_code=budget.reason,
+                )
+            )
+            await db.flush()
+            return (
+                _fail_wait(f"Full AI blocked by budget guard ({budget.reason}). Fail-closed WAIT.", "BUDGET_BLOCKED"),
+                provider_slug,
+                model_id,
+                0,
+            )
 
         adapter = adapter_override
         if adapter is None:
             cred = await db.get(AICredential, config.credential_id)
-            if cred is None:
-                return _fail_wait("AI BYOK credential not found."), provider_slug, model_id, 0
-            api_key = SecretCipher().decrypt(cred.encrypted_api_key)
-            prov = await db.get(AIProvider, config.provider_id)
-            base_url = cred.custom_base_url if provider_slug == "custom" else (prov.base_url_default if prov else "")
-            adapter = build_adapter(provider_slug, api_key=api_key, base_url=base_url)
+            if cred is None or cred.user_id != user_id or (config.provider_id and cred.provider_id != config.provider_id):
+                return _fail_wait("AI BYOK credential invalid or provider mismatch."), provider_slug, model_id, 0
+            try:
+                api_key = SecretCipher().decrypt(cred.encrypted_api_key)
+                prov = await db.get(AIProvider, config.provider_id)
+                if provider_slug == "custom":
+                    validated_url = await async_validate_custom_ai_base_url(
+                        cred.custom_base_url, provider_slug="custom", resolve_dns=True
+                    )
+                    base_url = validated_url or ""
+                else:
+                    base_url = prov.base_url_default if prov else ""
+                adapter = build_adapter(provider_slug, api_key=api_key, base_url=base_url)
+            except (HTTPException, ValueError, Exception) as exc:
+                return _fail_wait(f"AI provider security/config check failed: {exc}"), provider_slug, model_id, 0
 
         call_result = await adapter.evaluate_setup(
             model_id=model_id,
             system_prompt=system_prompt,
             user_payload_json=compact_json,
-            max_output_tokens=max(config.max_output_tokens, 4096),
-            timeout_seconds=max(config.timeout_seconds, 60),
+            max_output_tokens=min(max(config.max_output_tokens, 1200), 8192),
+            timeout_seconds=min(max(config.timeout_seconds, 15), 120),
         )
 
-        est_cost = call_result.estimated_cost_usd
-        if config.provider_id and call_result.total_tokens > 0 and est_cost == 0.0:
-            m_res = await db.execute(
-                select(AIModel).where(AIModel.provider_id == config.provider_id, AIModel.model_id == model_id)
-            )
-            m_row = m_res.scalar_one_or_none()
-            if m_row and m_row.input_price_per_1m is not None and m_row.output_price_per_1m is not None:
-                est_cost = round(
-                    (call_result.prompt_tokens / 1_000_000.0) * m_row.input_price_per_1m
-                    + (call_result.completion_tokens / 1_000_000.0) * m_row.output_price_per_1m,
-                    6,
-                )
+        est_cost = await estimate_usage_cost_usd(
+            db,
+            provider_id=config.provider_id,
+            model_id=model_id,
+            prompt_tokens=call_result.prompt_tokens,
+            completion_tokens=call_result.completion_tokens,
+            reported_cost_usd=call_result.estimated_cost_usd,
+        )
 
         if not call_result.ok or call_result.parsed_json is None:
             db.add(
@@ -661,25 +782,87 @@ class AITokenOptimizerService:
 
         system_prompt = build_pending_reanalysis_system_prompt(symbol, allow_market_execution=allow_market_execution)
         compact_json = json.dumps(market_context, separators=(",", ":"), sort_keys=True, default=str)
+        est_input_tokens = estimate_token_count(system_prompt + compact_json)
+
+        budget = await self.check_budget_limits(
+            db,
+            user_id=user_id,
+            config=config,
+            estimated_input_tokens=est_input_tokens,
+            max_input_tokens_override=16000,
+        )
+        if not budget.allowed:
+            db.add(
+                AIUsage(
+                    user_id=user_id,
+                    broker_account_id=broker_account_id,
+                    setup_id=correlation_id,
+                    provider_slug=provider_slug,
+                    model_id=model_id,
+                    status="BUDGET_BLOCKED",
+                    error_code=budget.reason,
+                )
+            )
+            await db.flush()
+            return (
+                _fail_wait(f"Pending re-analysis blocked by budget guard ({budget.reason})."),
+                provider_slug,
+                model_id,
+                0,
+            )
 
         adapter = adapter_override
         if adapter is None:
             cred = await db.get(AICredential, config.credential_id)
-            if cred is None:
-                return _fail_wait("AI credential missing."), provider_slug, model_id, 0
-            api_key = SecretCipher().decrypt(cred.encrypted_api_key)
-            prov = await db.get(AIProvider, config.provider_id)
-            base_url = cred.custom_base_url if provider_slug == "custom" else (prov.base_url_default if prov else "")
-            adapter = build_adapter(provider_slug, api_key=api_key, base_url=base_url)
+            if cred is None or cred.user_id != user_id or (config.provider_id and cred.provider_id != config.provider_id):
+                return _fail_wait("AI credential invalid or provider mismatch."), provider_slug, model_id, 0
+            try:
+                api_key = SecretCipher().decrypt(cred.encrypted_api_key)
+                prov = await db.get(AIProvider, config.provider_id)
+                if provider_slug == "custom":
+                    validated_url = await async_validate_custom_ai_base_url(
+                        cred.custom_base_url, provider_slug="custom", resolve_dns=True
+                    )
+                    base_url = validated_url or ""
+                else:
+                    base_url = prov.base_url_default if prov else ""
+                adapter = build_adapter(provider_slug, api_key=api_key, base_url=base_url)
+            except (HTTPException, ValueError, Exception) as exc:
+                return _fail_wait(f"AI provider security/config check failed: {exc}"), provider_slug, model_id, 0
 
         call_result = await adapter.evaluate_setup(
             model_id=model_id,
             system_prompt=system_prompt,
             user_payload_json=compact_json,
-            max_output_tokens=max(config.max_output_tokens, 3072),
-            timeout_seconds=max(config.timeout_seconds, 60),
+            max_output_tokens=min(max(config.max_output_tokens, 1200), 8192),
+            timeout_seconds=min(max(config.timeout_seconds, 15), 120),
+        )
+        est_cost = await estimate_usage_cost_usd(
+            db,
+            provider_id=config.provider_id,
+            model_id=model_id,
+            prompt_tokens=call_result.prompt_tokens,
+            completion_tokens=call_result.completion_tokens,
+            reported_cost_usd=call_result.estimated_cost_usd,
         )
         if not call_result.ok or call_result.parsed_json is None:
+            db.add(
+                AIUsage(
+                    user_id=user_id,
+                    broker_account_id=broker_account_id,
+                    setup_id=correlation_id,
+                    provider_slug=provider_slug,
+                    model_id=model_id,
+                    prompt_tokens=call_result.prompt_tokens,
+                    completion_tokens=call_result.completion_tokens,
+                    total_tokens=call_result.total_tokens,
+                    estimated_cost_usd=est_cost,
+                    latency_ms=call_result.latency_ms,
+                    status=call_result.error_code or "ERROR",
+                    error_code=call_result.error_code,
+                )
+            )
+            await db.flush()
             return (
                 _fail_wait(f"Pending re-analysis provider error ({call_result.error_code}). Fail-closed WAIT."),
                 provider_slug,
@@ -690,6 +873,23 @@ class AITokenOptimizerService:
         try:
             validated = PendingReanalysisResponse.model_validate(call_result.parsed_json)
         except (ValidationError, ValueError) as exc:
+            db.add(
+                AIUsage(
+                    user_id=user_id,
+                    broker_account_id=broker_account_id,
+                    setup_id=correlation_id,
+                    provider_slug=provider_slug,
+                    model_id=model_id,
+                    prompt_tokens=call_result.prompt_tokens,
+                    completion_tokens=call_result.completion_tokens,
+                    total_tokens=call_result.total_tokens,
+                    estimated_cost_usd=est_cost,
+                    latency_ms=call_result.latency_ms,
+                    status="SCHEMA_INVALID",
+                    error_code="SCHEMA_VALIDATION_FAILED",
+                )
+            )
+            await db.flush()
             return (
                 _fail_wait(f"Pending re-analysis failed schema validation: {exc}"),
                 provider_slug,
@@ -707,6 +907,7 @@ class AITokenOptimizerService:
                 prompt_tokens=call_result.prompt_tokens,
                 completion_tokens=call_result.completion_tokens,
                 total_tokens=call_result.total_tokens,
+                estimated_cost_usd=est_cost,
                 latency_ms=call_result.latency_ms,
                 status="SUCCESS",
             )
