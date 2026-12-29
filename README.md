@@ -1,36 +1,41 @@
-<div align="center">DBS TRADE
 
-INSTITUTIONAL AI TRADING AUTOMATION PLATFORM
+<div align="center">
 
-INTELLIGENT ANALYSIS · CONTROLLED EXECUTION · BROKER-VERIFIED TRADING
+# DBS TRADE
 
-A modular AI-powered trading automation ecosystem integrating intelligent market analysis, advanced strategy validation, risk management, and MetaTrader 5 execution.
+### INSTITUTIONAL AI TRADING AUTOMATION PLATFORM
 
-""Platform" (https://img.shields.io/badge/PLATFORM-ANDROID%20%7C%20BACKEND%20%7C%20MT5-0B132B?style=for-the-badge)" (https://github.com/joashgevio-lab/dbs-trade)
-""Kotlin" (https://img.shields.io/badge/ANDROID-KOTLIN-7F52FF?style=for-the-badge&logo=kotlin&logoColor=white)" (https://kotlinlang.org/)
-""FastAPI" (https://img.shields.io/badge/BACKEND-FASTAPI-009688?style=for-the-badge&logo=fastapi&logoColor=white)" (https://fastapi.tiangolo.com/)
-""PostgreSQL" (https://img.shields.io/badge/DATABASE-POSTGRESQL-4169E1?style=for-the-badge&logo=postgresql&logoColor=white)" (https://www.postgresql.org/)
-""MT5" (https://img.shields.io/badge/EXECUTION-METATRADER%205-1C6E8C?style=for-the-badge)" (https://www.metatrader5.com/)
+**INTELLIGENT ANALYSIS · CONTROLLED EXECUTION · BROKER-VERIFIED TRADING**
 
-"OFFICIAL WEBSITE" (https://dbs-trade.my.id/) · "GITHUB REPOSITORY" (https://github.com/joashgevio-lab/dbs-trade) · "DOCUMENTATION" (docs/)
+A Modular AI-Powered Trading Automation Ecosystem
 
-</div>---
+[![Platform](https://img.shields.io/badge/PLATFORM-ANDROID%20%7C%20BACKEND%20%7C%20MT5-0B132B?style=for-the-badge)](https://github.com/joashgevio-lab/dbs-trade)
+[![Kotlin](https://img.shields.io/badge/ANDROID-KOTLIN-7F52FF?style=for-the-badge&logo=kotlin&logoColor=white)](https://kotlinlang.org/)
+[![FastAPI](https://img.shields.io/badge/BACKEND-FASTAPI-009688?style=for-the-badge&logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
+[![PostgreSQL](https://img.shields.io/badge/DATABASE-POSTGRESQL-4169E1?style=for-the-badge&logo=postgresql&logoColor=white)](https://www.postgresql.org/)
+[![MT5](https://img.shields.io/badge/EXECUTION-METATRADER%205-1C6E8C?style=for-the-badge)](https://www.metatrader5.com/)
 
-🚀 ABOUT DBS TRADE
+[🌐 OFFICIAL WEBSITE](https://dbs-trade.my.id/) • [💻 GITHUB REPOSITORY](https://github.com/joashgevio-lab/dbs-trade) • [📚 DOCUMENTATION](docs/)
 
-DBS TRADE is an advanced modular trading automation platform engineered to integrate AI-assisted market analysis, technical strategy validation, risk management, and automated MetaTrader 5 execution within one coordinated ecosystem.
+</div>
+
+---
+
+## 🚀 ABOUT DBS TRADE
+
+**DBS TRADE** is a modular AI-powered trading automation platform engineered to integrate intelligent market analysis, technical strategy validation, risk management, and automated MetaTrader 5 execution within one coordinated ecosystem.
 
 The platform combines three primary components:
 
-1. Android Control Center — A native Android application for trading system management and monitoring.
-2. Intelligent Backend — A centralized engine responsible for AI integration, strategy processing, risk validation, authentication, and trade-cycle orchestration.
-3. MetaTrader 5 Expert Advisor — A dedicated MQL5 execution component responsible for communicating with the broker and managing permitted pending orders.
+1. **Android Control Center** — A native Android application for trading system management and monitoring.
+2. **Intelligent Backend** — A centralized engine responsible for AI integration, strategy processing, risk validation, authentication, and trade-cycle orchestration.
+3. **MetaTrader 5 Expert Advisor** — A dedicated MQL5 execution component responsible for communicating with the broker and managing permitted pending orders.
 
-Initially designed for XAUUSD (Gold) with configurable multi-symbol support.
+Initially designed for **XAUUSD (Gold)** with configurable multi-symbol support.
 
-Our Philosophy
+### Our Philosophy
 
-«Intelligence in Analysis. Discipline in Risk. Precision in Execution.»
+> Intelligence in Analysis. Discipline in Risk. Precision in Execution.
 
 DBS TRADE follows a controlled trading architecture where AI assists the decision process, strategy rules validate market setups, risk controls govern execution, and broker information determines the actual trade state.
 
@@ -38,13 +43,13 @@ AI is not granted unrestricted authority over trading operations.
 
 ---
 
-⭐ CORE FEATURES
+## ⭐ CORE FEATURES
 
-01. AI CENTER — INTELLIGENT MARKET ANALYSIS
+### 01. AI CENTER — INTELLIGENT MARKET ANALYSIS
 
 The AI Center provides integration with supported AI providers through a Bring Your Own Key (BYOK) architecture.
 
-Features:
+**Features:**
 
 - Configurable AI provider integration.
 - AI-assisted market analysis.
@@ -60,23 +65,22 @@ AI confirmation is only requested when local setup validation succeeds and the T
 
 If AI fails, times out, or exceeds its configured budget, the system follows:
 
-"WAIT / NO TRADE"
+`WAIT / NO TRADE`
 
 AI cannot override the Risk Engine or modify Manual Lot settings.
 
-02. ADVANCED STRATEGY ENGINE
+### 02. ADVANCED STRATEGY ENGINE
 
 A technical strategy engine integrating multiple trading methodologies.
 
-Supported methodologies:
+| Strategy | Description |
+|---|---|
+| SMC | Smart Money Concepts |
+| ICT | Inner Circle Trader |
+| CISD | Change in State of Delivery |
+| FVG | Fair Value Gap |
 
-Strategy| Description
-SMC| Smart Money Concepts
-ICT| Inner Circle Trader
-CISD| Change in State of Delivery
-FVG| Fair Value Gap
-
-Additional capabilities:
+**Additional capabilities:**
 
 - Three independent strategy modes.
 - Multi-condition setup validation.
@@ -85,11 +89,11 @@ Additional capabilities:
 - Local setup validation.
 - Structured signal processing.
 
-03. INTELLIGENT RISK MANAGEMENT
+### 03. INTELLIGENT RISK MANAGEMENT
 
 DBS TRADE integrates a centralized Risk Engine to validate trading operations before execution.
 
-Features:
+**Features:**
 
 - Manual Lot configuration.
 - Automatic Lot calculation.
@@ -101,11 +105,11 @@ Features:
 
 Risk validation remains part of the mandatory execution pipeline.
 
-04. METATRADER 5 INTEGRATION
+### 04. METATRADER 5 INTEGRATION
 
 A dedicated MQL5 Expert Advisor connects the backend trading system with MetaTrader 5.
 
-Execution capabilities:
+**Execution capabilities:**
 
 - BUY_LIMIT orders only.
 - SELL_LIMIT orders only.
@@ -118,11 +122,11 @@ Execution capabilities:
 
 The system does not automatically convert rejected or unfilled pending orders into market orders.
 
-05. ANDROID CONTROL CENTER
+### 05. ANDROID CONTROL CENTER
 
 A native Android application developed with modern Android technologies.
 
-Technology stack:
+**Technology stack:**
 
 - Kotlin.
 - Jetpack Compose.
@@ -136,11 +140,11 @@ Technology stack:
 
 The project architecture specifies 13 navigation screens for managing the platform.
 
-06. SECURE BACKEND INFRASTRUCTURE
+### 06. SECURE BACKEND INFRASTRUCTURE
 
 A centralized backend responsible for managing platform operations.
 
-Features:
+**Features:**
 
 - FastAPI REST API.
 - JWT Authentication.
@@ -156,11 +160,11 @@ Features:
 
 ---
 
-🧠 AI-ASSISTED TRADING ARCHITECTURE
+## 🧠 AI-ASSISTED TRADING ARCHITECTURE
 
 DBS TRADE uses AI as a controlled analysis and confirmation layer rather than an unrestricted execution authority.
 
-AI processing principles:
+**AI processing principles:**
 
 1. Local strategy analysis identifies a potential setup.
 2. Strategy conditions must be validated.
@@ -170,25 +174,26 @@ AI processing principles:
 6. Risk Engine evaluates execution eligibility.
 7. Permitted pending orders are communicated to MT5.
 
-AI failure behavior:
+### AI Failure Handling
 
-Condition| System Behavior
-AI timeout| WAIT / NO TRADE
-API failure| WAIT / NO TRADE
-Budget exhausted| WAIT / NO TRADE
-Invalid setup| NO TRADE
-Lock unavailable| No new trading cycle
-Risk validation failure| Execution rejected
+| Condition | System Behavior |
+|---|---|
+| AI timeout | WAIT / NO TRADE |
+| API failure | WAIT / NO TRADE |
+| Budget exhausted | WAIT / NO TRADE |
+| Invalid setup | NO TRADE |
+| Lock unavailable | No new trading cycle |
+| Risk validation failure | Execution rejected |
 
 AI cannot bypass mandatory trading restrictions.
 
 ---
 
-🛡️ TRADING SAFETY & EXECUTION INTEGRITY
+## 🛡️ TRADING SAFETY & EXECUTION INTEGRITY
 
 DBS TRADE implements five fundamental safety principles.
 
-1. SINGLE ACTIVE TRADE CYCLE LOCK
+### 1. SINGLE ACTIVE TRADE CYCLE LOCK
 
 Only one active trade cycle is permitted at a time.
 
@@ -199,8 +204,9 @@ The lock is:
 - Controlled by the backend.
 - Released only after verified trade closure.
 
-Trade Cycle Lifecycle:
+**Trade Cycle Lifecycle:**
 
+```text
               IDLE
                 |
                 v
@@ -229,19 +235,20 @@ Trade Cycle Lifecycle:
                 |
                 v
               IDLE
+```
 
-A new trading analysis cycle must not start before the previous cycle has been verified as closed and the lock has been released.
+A new trading analysis cycle cannot begin before the previous cycle has been verified as closed and the lock has been released.
 
-2. PENDING LIMIT ORDERS ONLY
+### 2. PENDING LIMIT ORDERS ONLY
 
 The execution system permits:
 
-- "BUY_LIMIT"
-- "SELL_LIMIT"
+- `BUY_LIMIT`
+- `SELL_LIMIT`
 
-Market orders are permanently excluded from the defined EA execution policy.
+Market orders are excluded from the defined EA execution policy.
 
-3. AI CONFIRMATION ONLY
+### 3. AI CONFIRMATION ONLY
 
 AI cannot:
 
@@ -250,15 +257,17 @@ AI cannot:
 - Modify Manual Lot.
 - Bypass the Single Active Trade Cycle Lock.
 
-4. FAIL-CLOSED PROTECTION
+### 4. FAIL-CLOSED PROTECTION
 
 If broker execution state becomes uncertain, the system enters:
 
+```text
 ERROR_LOCKED
+```
 
 The system does not assume that trading can safely continue while the broker state remains uncertain.
 
-5. LIVE TRADING OFF BY DEFAULT
+### 5. LIVE TRADING OFF BY DEFAULT
 
 Live trading is disabled by default.
 
@@ -268,86 +277,87 @@ Explicit confirmation is required to enable live trading.
 
 ---
 
-🏗️ SYSTEM ARCHITECTURE
+## 🏗️ SYSTEM ARCHITECTURE
 
+```text
                   DBS TRADE ECOSYSTEM
                            |
+                           v
+                ANDROID CONTROL CENTER
+                  Kotlin / Compose
                            |
-               +-----------+-----------+
-               |                       |
-               v                       v
-       ANDROID CONTROL CENTER      USER INTERFACE
-         Kotlin / Compose
-               |
-               v
-         REST API / WEBSOCKET
-               |
-               v
-          BACKEND SERVER
-             FASTAPI
-               |
-       +-------+--------+
-       |       |        |
-       v       v        v
-      AI    STRATEGY   RISK
-    CENTER   ENGINE   ENGINE
-       |       |        |
-       +-------+--------+
-               |
-               v
-        TRADE CYCLE LOCK
-           POSTGRESQL
-               |
-               v
-           MT5 BRIDGE
-               |
-               v
-         MQL5 EXPERT ADVISOR
-               |
-               v
-          METATRADER 5
-               |
-               v
-          BROKER ACCOUNT
-               |
-               v
-       EXECUTION VERIFICATION
-               |
-               v
-       VERIFIED TRADE CLOSURE
-               |
-               v
-          RELEASE LOCK
+                    REST API / WS
+                           |
+                           v
+                    BACKEND SERVER
+                        FASTAPI
+                           |
+          +----------------+----------------+
+          |                |                |
+          v                v                v
+       AI CENTER      STRATEGY ENGINE    RISK ENGINE
+        BYOK           SMC / ICT          LOT CONTROL
+                       CISD / FVG         VALIDATION
+          |                |                |
+          +----------------+----------------+
+                           |
+                           v
+                SINGLE ACTIVE TRADE LOCK
+                     POSTGRESQL
+                           |
+                           v
+                      MT5 BRIDGE
+                           |
+                           v
+                  MQL5 EXPERT ADVISOR
+                           |
+                           v
+                     METATRADER 5
+                           |
+                           v
+                     BROKER ACCOUNT
+                           |
+                           v
+                EXECUTION VERIFICATION
+                           |
+                           v
+                VERIFIED TRADE CLOSURE
+                           |
+                           v
+                     RELEASE LOCK
+```
 
 ---
 
-⚙️ TECHNOLOGY STACK
+## ⚙️ TECHNOLOGY STACK
 
-Layer| Technologies
-Android Development| Kotlin
-UI Framework| Jetpack Compose
-Design System| Material 3
-Architecture| MVVM
-Networking| Retrofit / OkHttp
-Real-Time Communication| WebSocket
-Android Security| Android Keystore
-Background Processing| WorkManager
-Backend| Python / FastAPI
-Data Validation| Pydantic
-ORM| SQLAlchemy 2.0
-Database Migration| Alembic
-Database| PostgreSQL
-Cache| Redis
-AI Integration| BYOK
-Strategy Engine| SMC / ICT / CISD / FVG
-Trading Execution| MQL5
-Message Authentication| HMAC-SHA256
-Infrastructure| Docker Compose
+| Layer | Technologies |
+|---|---|
+| Android Development | Kotlin |
+| UI Framework | Jetpack Compose |
+| Design System | Material 3 |
+| Architecture | MVVM |
+| Networking | Retrofit / OkHttp |
+| Real-Time Communication | WebSocket |
+| Android Security | Android Keystore |
+| Background Processing | WorkManager |
+| Backend | Python / FastAPI |
+| Data Validation | Pydantic |
+| ORM | SQLAlchemy 2.0 |
+| Database Migration | Alembic |
+| Database | PostgreSQL |
+| Cache | Redis |
+| AI Integration | BYOK |
+| Strategy Engine | SMC / ICT / CISD / FVG |
+| Trading Execution | MQL5 |
+| Message Authentication | HMAC-SHA256 |
+| Infrastructure | Docker Compose |
 
 ---
 
-📂 PROJECT STRUCTURE
+## 📂 PROJECT STRUCTURE
 
+```text
 DBS-TRADE/
 │
 ├── android-app/
@@ -404,25 +414,28 @@ DBS-TRADE/
     ├── MT5 Guide
     ├── Validation Reports
     └── Known Limitations
+```
 
 ---
 
-🌐 DEPLOYMENT REQUIREMENTS
+## 🌐 DEPLOYMENT REQUIREMENTS
 
 DBS TRADE is designed for modular infrastructure deployment.
 
-Requirement| Purpose
-Android Device| Trading Control Center
-Backend Server| API and application processing
-Docker Compose| Infrastructure orchestration
-PostgreSQL| Persistent database
-Redis| Cache and processing support
-Windows VPS| MetaTrader 5 execution environment
-MT5 Broker Account| Demo and optional live trading
-AI API Key| AI provider integration
+| Requirement | Purpose |
+|---|---|
+| Android Device | Trading Control Center |
+| Backend Server | API and application processing |
+| Docker Compose | Infrastructure orchestration |
+| PostgreSQL | Persistent database |
+| Redis | Cache and processing support |
+| Windows VPS | MetaTrader 5 execution environment |
+| MT5 Broker Account | Demo and optional live trading |
+| AI API Key | AI provider integration |
 
-Deployment Flow
+### Deployment Flow
 
+```text
 ANDROID APPLICATION
         |
         v
@@ -447,16 +460,17 @@ METATRADER 5
         |
         v
 BROKER ACCOUNT
+```
 
-Refer to the "docs/" directory for detailed setup and deployment instructions.
+Refer to the `docs/` directory for detailed setup and deployment instructions.
 
 ---
 
-🔐 SECURITY ARCHITECTURE
+## 🔐 SECURITY ARCHITECTURE
 
 Security is integrated into the platform architecture.
 
-Implemented architectural components include:
+**Project security components:**
 
 - JWT authentication.
 - Refresh Token Rotation.
@@ -467,7 +481,7 @@ Implemented architectural components include:
 - VPS firewall hardening scripts.
 - PostgreSQL backup and restore scripts.
 
-Security recommendations:
+### Security Recommendations
 
 - Never expose API secrets.
 - Never commit broker credentials.
@@ -479,7 +493,7 @@ Security recommendations:
 
 ---
 
-🧪 TESTING & VALIDATION
+## 🧪 TESTING & VALIDATION
 
 Before enabling live trading, the following testing process is recommended:
 
@@ -503,9 +517,9 @@ Backtesting and demo results do not guarantee future live-market performance.
 
 ---
 
-📚 DOCUMENTATION
+## 📚 DOCUMENTATION
 
-Detailed implementation references are maintained inside the "docs/" directory.
+Detailed implementation references are maintained inside the `docs/` directory.
 
 Documentation includes:
 
@@ -524,30 +538,34 @@ Documentation includes:
 
 ---
 
-🙏 THANKS & ACKNOWLEDGEMENTS
+## 🙏 THANKS & ACKNOWLEDGEMENTS
 
 DBS TRADE would like to express our sincere gratitude to everyone who has contributed their time, knowledge, support, collaboration, and dedication throughout the development of this project.
 
-SPECIAL THANKS
+### SPECIAL THANKS
 
-- FRI PALUPUH
-- KRISTOFORUS FASKO
-- DBS TEAM
-- DEBUGGING TEAM
+- **FRI PALUPUH**
+- **KRISTOFORUS FASKO**
+- **DBS TEAM**
+- **DEBUGGING TEAM**
 
 Your contributions, collaboration, ideas, and commitment are an important part of the DBS TRADE journey.
 
 Every contribution, whether through development, testing, debugging, feedback, or support, helps make this project better.
 
-Together, We Build. Together, We Innovate. Together, We Move Forward.
+**Together, We Build. Together, We Innovate. Together, We Move Forward.**
 
-<div align="center">DBS TRADE DEVELOPMENT TEAM
+<div align="center">
 
-Built with Dedication. Driven by Innovation.
+### DBS TRADE DEVELOPMENT TEAM
 
-</div>---
+*Built with Dedication. Driven by Innovation.*
 
-⚠️ DISCLAIMER
+</div>
+
+---
+
+## ⚠️ DISCLAIMER
 
 DBS TRADE is software for trading automation and market analysis. It is not a broker, investment adviser, or guarantee of trading performance.
 
@@ -566,22 +584,24 @@ Users are responsible for:
 - Live trading activation.
 - All trading decisions.
 
-Always test with a demo account before enabling live trading. Never trade money you cannot afford to lose.
+**Always test with a demo account before enabling live trading. Never trade money you cannot afford to lose.**
 
 ---
 
-<div align="center">DBS TRADE
+<div align="center">
 
-BEYOND AUTOMATED TRADING.
+# DBS TRADE
 
-INTELLIGENT ANALYSIS. DISCIPLINED EXECUTION. VERIFIED CONTROL.
+### BEYOND AUTOMATED TRADING.
 
-"🌐 OFFICIAL WEBSITE" (https://dbs-trade.my.id/)
+**INTELLIGENT ANALYSIS. DISCIPLINED EXECUTION. VERIFIED CONTROL.**
 
-"💻 GITHUB REPOSITORY" (https://github.com/joashgevio-lab/dbs-trade)
+[🌐 OFFICIAL WEBSITE](https://dbs-trade.my.id/)
 
-© DBS TRADE — ALL RIGHTS RESERVED.
+[💻 GITHUB REPOSITORY](https://github.com/joashgevio-lab/dbs-trade)
 
-Built with Innovation. Engineered for Control.
+**© DBS TRADE — ALL RIGHTS RESERVED.**
+
+*Built with Innovation. Engineered for Control.*
 
 </div>
