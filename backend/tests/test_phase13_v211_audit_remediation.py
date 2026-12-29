@@ -940,12 +940,43 @@ async def test_ai001_ai002_ai006_ai007_trd001_trd002(
     assert "MONTHLY_BUDGET_EXCEEDED" in out_budget.reason
     assert ad_never.calls == 0
 
+    # Daily Token Limit ON/OFF toggle: daily_token_limit=0 disables daily token cap while monthly budget remains active
+    from app.ai.optimizer.service import ai_optimizer
+
+    cfg_existing.monthly_budget_usd = 100.0
+    cfg_existing.daily_token_limit = 500
+    cfg_existing.hard_stop_on_budget = True
+    await db_session.commit()
+    bs_blocked = await ai_optimizer.check_budget_limits(
+        db_session, user_id=acct.user_id, config=cfg_existing, estimated_input_tokens=100
+    )
+    assert bs_blocked.allowed is False
+    assert bs_blocked.reason == "DAILY_TOKEN_LIMIT_REACHED"
+
+    cfg_existing.daily_token_limit = 0  # Daily Token Limit OFF
+    await db_session.commit()
+    bs_tok_off = await ai_optimizer.check_budget_limits(
+        db_session, user_id=acct.user_id, config=cfg_existing, estimated_input_tokens=100
+    )
+    assert bs_tok_off.allowed is True
+
+    cfg_existing.daily_token_limit = 500
+    cfg_existing.monthly_budget_usd = 1.0
+    cfg_existing.hard_stop_on_budget = False  # Master Budget Hard-Stop OFF
+    await db_session.commit()
+    bs_guard_off = await ai_optimizer.check_budget_limits(
+        db_session, user_id=acct.user_id, config=cfg_existing, estimated_input_tokens=100
+    )
+    assert bs_guard_off.allowed is True
+
     # AI-006: AI 2 Blind AVOID_MARKET rejects consensus even when bias is BULLISH
     acct_dual = acct
     # Raise budget so Dual-AI can run
     cfg_res = await db_session.execute(select(AIActiveConfig).where(AIActiveConfig.user_id == acct.user_id))
     cfg = cfg_res.scalar_one()
     cfg.monthly_budget_usd = 100.0
+    cfg.daily_token_limit = 500000
+    cfg.hard_stop_on_budget = True
     await db_session.commit()
 
     ad1 = _StaticAdapter(

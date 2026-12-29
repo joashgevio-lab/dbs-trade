@@ -474,7 +474,10 @@ async def update_active_ai_config(
     cfg.max_output_tokens = payload.max_output_tokens
     cfg.timeout_seconds = payload.timeout_seconds
     cfg.daily_request_limit = payload.daily_request_limit
-    cfg.daily_token_limit = payload.daily_token_limit
+    if payload.daily_token_limit is not None:
+        cfg.daily_token_limit = payload.daily_token_limit
+    elif cfg.daily_token_limit is None:
+        cfg.daily_token_limit = 200000
     cfg.monthly_budget_usd = payload.monthly_budget_usd
     cfg.hard_stop_on_budget = payload.hard_stop_on_budget
     cfg.cache_ttl_seconds = payload.cache_ttl_seconds
@@ -485,7 +488,14 @@ async def update_active_ai_config(
         resource_type="ai_active_config",
         actor_type="USER",
         user_id=current_user.id,
-        details={"provider_slug": provider_slug, "model_id": cfg.model_id, "monthly_budget_usd": cfg.monthly_budget_usd},
+        details={
+            "provider_slug": provider_slug,
+            "model_id": cfg.model_id,
+            "monthly_budget_usd": cfg.monthly_budget_usd,
+            "daily_request_limit": cfg.daily_request_limit,
+            "daily_token_limit": cfg.daily_token_limit,
+            "hard_stop_on_budget": cfg.hard_stop_on_budget,
+        },
     )
     await db.commit()
     return AIActiveConfigOut(

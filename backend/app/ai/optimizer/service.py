@@ -234,12 +234,13 @@ class AITokenOptimizerService:
         effective_max_input = max(config.max_input_tokens, max_input_tokens_override or 0)
         if estimated_input_tokens > effective_max_input:
             return BudgetStatus(False, "INPUT_TOKEN_LIMIT_EXCEEDED", int(daily_req), int(daily_tok), monthly_cost)
-        if int(daily_req) >= config.daily_request_limit:
-            return BudgetStatus(False, "DAILY_REQUEST_LIMIT_REACHED", int(daily_req), int(daily_tok), monthly_cost)
-        if int(daily_tok) + estimated_input_tokens > config.daily_token_limit:
-            return BudgetStatus(False, "DAILY_TOKEN_LIMIT_REACHED", int(daily_req), int(daily_tok), monthly_cost)
-        if config.hard_stop_on_budget and monthly_cost >= config.monthly_budget_usd:
-            return BudgetStatus(False, "MONTHLY_BUDGET_EXCEEDED", int(daily_req), int(daily_tok), monthly_cost)
+        if config.hard_stop_on_budget:
+            if config.daily_request_limit > 0 and int(daily_req) >= config.daily_request_limit:
+                return BudgetStatus(False, "DAILY_REQUEST_LIMIT_REACHED", int(daily_req), int(daily_tok), monthly_cost)
+            if config.daily_token_limit > 0 and int(daily_tok) + estimated_input_tokens > config.daily_token_limit:
+                return BudgetStatus(False, "DAILY_TOKEN_LIMIT_REACHED", int(daily_req), int(daily_tok), monthly_cost)
+            if monthly_cost >= config.monthly_budget_usd:
+                return BudgetStatus(False, "MONTHLY_BUDGET_EXCEEDED", int(daily_req), int(daily_tok), monthly_cost)
 
         return BudgetStatus(True, None, int(daily_req), int(daily_tok), monthly_cost)
 

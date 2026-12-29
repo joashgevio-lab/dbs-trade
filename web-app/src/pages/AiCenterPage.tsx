@@ -101,6 +101,9 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
   const [manualModel, setManualModel] = useState('');
   const [monthlyBudget, setMonthlyBudget] = useState('10');
   const [dailyLimit, setDailyLimit] = useState('100');
+  const [dailyTokenLimitEnabled, setDailyTokenLimitEnabled] = useState(true);
+  const [dailyTokenLimit, setDailyTokenLimit] = useState('1000000');
+  const [hardStopOnBudget, setHardStopOnBudget] = useState(true);
   const [busy, setBusy] = useState(false);
   const [deleteCredTarget, setDeleteCredTarget] = useState<AICredentialItem | null>(null);
   const [clearHistoryTarget, setClearHistoryTarget] = useState<'full_ai' | 'dual_ai' | null>(null);
@@ -207,6 +210,10 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
       if (cfg.model_id) setManualModel(cfg.model_id);
       setMonthlyBudget(String(cfg.monthly_budget_usd));
       setDailyLimit(String(cfg.daily_request_limit));
+      const tokLim = Number(cfg.daily_token_limit ?? 0);
+      setDailyTokenLimitEnabled(tokLim > 0);
+      if (tokLim > 0) setDailyTokenLimit(String(tokLim));
+      setHardStopOnBudget(cfg.hard_stop_on_budget ?? true);
       setInitialLoaded(true);
     } catch (err) {
       setInitialLoaded(true);
@@ -497,6 +504,56 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
     }
   };
 
+  const resolveDailyTokenLimitValue = (enabled: boolean, raw: string): number => {
+    if (!enabled) return 0;
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) && parsed > 0 ? Math.min(50_000_000, Math.max(5000, Math.round(parsed))) : 1_000_000;
+  };
+
+  const handleSaveBudget = async (overrides?: {
+    daily_token_limit_enabled?: boolean;
+    hard_stop_on_budget?: boolean;
+  }) => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const nextTokEnabled = overrides?.daily_token_limit_enabled ?? dailyTokenLimitEnabled;
+      const nextHardStop = overrides?.hard_stop_on_budget ?? hardStopOnBudget;
+      const nextTokLimit = resolveDailyTokenLimitValue(nextTokEnabled, dailyTokenLimit);
+      const parsedDailyReq = Number(dailyLimit);
+      const safeDailyReq = Number.isFinite(parsedDailyReq) && parsedDailyReq >= 0 ? Math.min(100_000, Math.round(parsedDailyReq)) : 100;
+      const parsedBudget = Number(monthlyBudget);
+      const safeBudget = Number.isFinite(parsedBudget) && parsedBudget >= 0.1 ? Math.min(10_000, parsedBudget) : 10;
+
+      await dbsApi.updateAiActiveConfig({
+        provider_slug: activeCfg?.provider_slug ?? undefined,
+        credential_id: activeCfg?.credential_id ?? undefined,
+        model_id: activeCfg?.model_id ?? undefined,
+        fallback_enabled: activeCfg?.fallback_enabled ?? false,
+        monthly_budget_usd: safeBudget,
+        daily_request_limit: safeDailyReq,
+        daily_token_limit: nextTokLimit,
+        hard_stop_on_budget: nextHardStop,
+      });
+      setDailyTokenLimitEnabled(nextTokEnabled);
+      setHardStopOnBudget(nextHardStop);
+      if (nextTokLimit > 0) setDailyTokenLimit(String(nextTokLimit));
+      onNotify(
+        !nextHardStop
+          ? 'Budget Hard-Stop dimatikan (Unlimited).'
+          : nextTokLimit === 0
+            ? 'Daily Token Limit dimatikan (Unlimited). Pengaturan budget tersimpan.'
+            : `Budget tersimpan: Daily Token Limit ${nextTokLimit.toLocaleString()} / hari.`
+      );
+      await loadAll();
+      onGlobalRefresh();
+    } catch (err) {
+      onNotify((err as Error).message, true);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleActivate = async (providerSlug: string, modelId: string) => {
     // SEC-008: Strict provider match — NEVER fall back to another provider's API key (creds[0])!
     const matchingCred = creds.find((c) => c.provider_slug === providerSlug);
@@ -510,13 +567,16 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
     if (busy) return;
     setBusy(true);
     try {
+      const parsedDailyReq = Number(dailyLimit);
+      const safeDailyReq = Number.isFinite(parsedDailyReq) && parsedDailyReq >= 0 ? Math.min(100_000, Math.round(parsedDailyReq)) : 100;
       await dbsApi.updateAiActiveConfig({
         provider_slug: providerSlug,
         credential_id: matchingCred.id,
         model_id: modelId,
         monthly_budget_usd: Number(monthlyBudget) || 10,
-        daily_request_limit: Number(dailyLimit) || 100,
-        hard_stop_on_budget: true,
+        daily_request_limit: safeDailyReq,
+        daily_token_limit: resolveDailyTokenLimitValue(dailyTokenLimitEnabled, dailyTokenLimit),
+        hard_stop_on_budget: hardStopOnBudget,
         fallback_enabled: false,
       });
       onNotify(`AI Aktif: ${providerSlug.toUpperCase()} / ${modelId}`);
@@ -680,9 +740,25 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
             <MetricTile
               compact
               label="Budget Hard-Stop"
-              value={cost?.hard_stop_triggered ? 'TRIGGERED' : 'ARMED & SAFE'}
-              tone={cost?.hard_stop_triggered ? 'negative' : 'positive'}
-              sublabel={`Errors: ${usage?.error_count ?? 0}`}
+              value={
+                !hardStopOnBudget
+                  ? 'OFF (UNLIMITED)'
+                  : cost?.hard_stop_triggered
+                    ? 'TRIGGERED'
+                    : 'ARMED & SAFE'
+              }
+              tone={
+                !hardStopOnBudget
+                  ? 'gold'
+                  : cost?.hard_stop_triggered
+                    ? 'negative'
+                    : 'positive'
+              }
+              sublabel={
+                !hardStopOnBudget || !dailyTokenLimitEnabled
+                  ? `Daily Token: OFF • Errors: ${usage?.error_count ?? 0}`
+                  : `Daily Token: ${Number(dailyTokenLimit || 0).toLocaleString()} • Err: ${usage?.error_count ?? 0}`
+              }
             />
           </div>
 
@@ -1134,44 +1210,120 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
               }
             />
 
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              <div>
-                <FieldLabel>Monthly Budget ($)</FieldLabel>
-                <TextInput
-                  type="number"
-                  mono
-                  step="0.5"
-                  value={monthlyBudget}
-                  onChange={(e) => setMonthlyBudget(e.target.value)}
-                />
-              </div>
-              <div>
-                <FieldLabel>Daily Request Limit</FieldLabel>
-                <TextInput
-                  type="number"
-                  mono
-                  value={dailyLimit}
-                  onChange={(e) => setDailyLimit(e.target.value)}
-                />
-              </div>
-              <div>
-                <FieldLabel>Manual Model ID</FieldLabel>
-                <div className="flex gap-1.5">
-                  <TextInput
-                    mono
-                    value={manualModel}
-                    onChange={(e) => setManualModel(e.target.value)}
-                    placeholder="deepseek-v4.1-flash"
-                  />
-                  <Button
-                    variant="gold"
-                    size="sm"
-                    disabled={busy || !manualModel.trim()}
-                    onClick={() => void handleActivate(selectedProvider, manualModel.trim())}
-                  >
-                    Set
-                  </Button>
+            <div className="rounded-xl border border-[rgba(148,176,212,0.16)] bg-[#070D18] p-3.5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <p className="text-xs font-bold text-[#EEF3F9]">Budget Guard &amp; Daily Token Limit</p>
+                  <p className="text-[11px] text-[#92A4BC]">
+                    Matikan Daily Token Limit atau Budget Hard-Stop jika tidak ingin analisis diblokir saat saldo provider masih tersedia.
+                  </p>
                 </div>
+                <Button
+                  variant="gold"
+                  size="xs"
+                  loading={busy}
+                  onClick={() => void handleSaveBudget()}
+                >
+                  Simpan Budget
+                </Button>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div className="flex items-center justify-between gap-3 rounded-lg border border-[rgba(148,176,212,0.14)] bg-[#0B1424] px-3 py-2">
+                  <div className="min-w-0">
+                    <p className="text-xs font-semibold text-[#EEF3F9]">Daily Token Limit</p>
+                    <p className="text-[10.5px] text-[#92A4BC]">
+                      {dailyTokenLimitEnabled
+                        ? `Aktif (maks ${Number(dailyTokenLimit || 0).toLocaleString()} tok/hari)`
+                        : 'Nonaktif (Unlimited token harian)'}
+                    </p>
+                  </div>
+                  <InstitutionalSwitch
+                    checked={dailyTokenLimitEnabled}
+                    loading={busy}
+                    activeLabel="ON"
+                    inactiveLabel="OFF"
+                    onChange={(next) => void handleSaveBudget({ daily_token_limit_enabled: next })}
+                  />
+                </div>
+
+                <div className="flex items-center justify-between gap-3 rounded-lg border border-[rgba(148,176,212,0.14)] bg-[#0B1424] px-3 py-2">
+                  <div className="min-w-0">
+                    <p className="text-xs font-semibold text-[#EEF3F9]">Budget Hard-Stop</p>
+                    <p className="text-[10.5px] text-[#92A4BC]">
+                      {hardStopOnBudget
+                        ? 'Aktif (blokir otomatis saat limit tercapai)'
+                        : 'Nonaktif (semua limit budget OFF)'}
+                    </p>
+                  </div>
+                  <InstitutionalSwitch
+                    checked={hardStopOnBudget}
+                    loading={busy}
+                    activeLabel="ON"
+                    inactiveLabel="OFF"
+                    onChange={(next) => void handleSaveBudget({ hard_stop_on_budget: next })}
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <FieldLabel>Daily Token Limit (tok/hari)</FieldLabel>
+                  <TextInput
+                    type="number"
+                    mono
+                    min={5000}
+                    max={50000000}
+                    step={50000}
+                    disabled={!dailyTokenLimitEnabled || !hardStopOnBudget}
+                    value={dailyTokenLimitEnabled ? dailyTokenLimit : ''}
+                    placeholder="Unlimited (OFF)"
+                    onChange={(e) => setDailyTokenLimit(e.target.value)}
+                  />
+                </div>
+                <div>
+                  <FieldLabel>Daily Request Limit (0 = OFF)</FieldLabel>
+                  <TextInput
+                    type="number"
+                    mono
+                    min={0}
+                    max={100000}
+                    disabled={!hardStopOnBudget}
+                    value={dailyLimit}
+                    onChange={(e) => setDailyLimit(e.target.value)}
+                  />
+                </div>
+                <div>
+                  <FieldLabel>Monthly Budget ($)</FieldLabel>
+                  <TextInput
+                    type="number"
+                    mono
+                    step="0.5"
+                    disabled={!hardStopOnBudget}
+                    value={monthlyBudget}
+                    onChange={(e) => setMonthlyBudget(e.target.value)}
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div>
+              <FieldLabel>Manual Model ID</FieldLabel>
+              <div className="flex gap-1.5">
+                <TextInput
+                  mono
+                  value={manualModel}
+                  onChange={(e) => setManualModel(e.target.value)}
+                  placeholder="deepseek-v4.1-flash"
+                />
+                <Button
+                  variant="gold"
+                  size="sm"
+                  disabled={busy || !manualModel.trim()}
+                  onClick={() => void handleActivate(selectedProvider, manualModel.trim())}
+                >
+                  Set
+                </Button>
               </div>
             </div>
 
