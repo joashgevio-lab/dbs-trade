@@ -64,7 +64,8 @@ object DbsWebAssetInterceptor {
                 200,
                 "OK",
                 mapOf(
-                    "Cache-Control" to "no-cache",
+                    "Cache-Control" to "no-store, no-cache, must-revalidate",
+                    "Pragma" to "no-cache",
                     "X-Content-Type-Options" to "nosniff"
                 ),
                 stream
@@ -77,7 +78,10 @@ object DbsWebAssetInterceptor {
                         "UTF-8",
                         200,
                         "OK",
-                        mapOf("Cache-Control" to "no-cache"),
+                        mapOf(
+                            "Cache-Control" to "no-store, no-cache, must-revalidate",
+                            "Pragma" to "no-cache"
+                        ),
                         context.assets.open("web/index.html")
                     )
                 } catch (_: Exception) {

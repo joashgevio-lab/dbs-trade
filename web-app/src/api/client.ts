@@ -318,7 +318,7 @@ export const dbsApi = {
         device_identifier: `${isAndroid ? 'android' : 'web'}-${navigator.userAgent.slice(0, 44)}`,
         device_name: isAndroid ? 'DBS TRADE Android PRO' : 'DBS TRADE Web PRO',
         platform: isAndroid ? 'ANDROID' : 'WEB',
-        app_version: '2.0.3',
+        app_version: '2.0.5',
       }),
     });
   },

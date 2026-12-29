@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { ShieldAlert } from 'lucide-react';
 import { clearTokens, dbsApi, DbsWebSocketManager } from './api/client';
 import type {
   AICostStats,
@@ -9,6 +10,7 @@ import type {
   NotificationItem,
   UserProfile,
 } from './types/api';
+import { AppErrorBoundary } from './components/ui';
 import { SplashScreen, type SplashBootResult } from './components/splash/SplashScreen';
 import { AppShell } from './components/layout/AppShell';
 import { LoginPage } from './pages/LoginPage';
@@ -27,13 +29,22 @@ import {
 
 const WARM_BOOT_KEY = 'dbs_trade_warm_boot';
 
+interface HistoryNavState {
+  dbsRoute: NavRoute;
+  navKey: string;
+  settingsTab: 'general' | 'security';
+}
+
 export const App: React.FC = () => {
   const isWarmStart = sessionStorage.getItem(WARM_BOOT_KEY) === '1';
   const [booted, setBooted] = useState(false);
   const [user, setUser] = useState<UserProfile | null>(null);
   const [route, setRoute] = useState<NavRoute>('dashboard');
+  const [activeNavKey, setActiveNavKey] = useState<string>('dashboard');
+  const [settingsTab, setSettingsTab] = useState<'general' | 'security'>('general');
 
   const [dashboard, setDashboard] = useState<DashboardData | null>(null);
+  const [lastSyncedAt, setLastSyncedAt] = useState<Date | null>(null);
   const [selectedTf, setSelectedTf] = useState('M5');
   const [chartData, setChartData] = useState<MarketCandlesResponse | null>(null);
   const [aiUsage, setAiUsage] = useState<AIUsageStats | null>(null);
@@ -48,13 +59,78 @@ export const App: React.FC = () => {
   const selectedTfRef = useRef(selectedTf);
   selectedTfRef.current = selectedTf;
   const chartReqSeqRef = useRef(0);
+  const toastTimerRef = useRef<number | null>(null);
 
   const showToast = useCallback((msg: string, isError = false) => {
     setToast({ msg, isError });
-    window.setTimeout(() => {
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => {
       setToast((curr) => (curr?.msg === msg ? null : curr));
     }, 4500);
   }, []);
+
+  // Synchronize SPA navigation with browser/Android WebView history stack (prevents Back closing app directly)
+  const navigateTo = useCallback(
+    (
+      nextRoute: NavRoute,
+      opts?: { settingsTab?: 'general' | 'security'; navKey?: string; replace?: boolean }
+    ) => {
+      const nextSettingsTab = opts?.settingsTab ?? (nextRoute === 'settings' ? 'general' : settingsTab);
+      const nextKey =
+        opts?.navKey ??
+        (nextRoute === 'settings' && nextSettingsTab === 'security' ? 'security-devices' : nextRoute);
+
+      setRoute(nextRoute);
+      setActiveNavKey(nextKey);
+      if (opts?.settingsTab) setSettingsTab(opts.settingsTab);
+
+      if (typeof window !== 'undefined' && window.history) {
+        const state: HistoryNavState = {
+          dbsRoute: nextRoute,
+          navKey: nextKey,
+          settingsTab: nextSettingsTab,
+        };
+        try {
+          if (opts?.replace) {
+            window.history.replaceState(state, '', `#${nextKey}`);
+          } else {
+            window.history.pushState(state, '', `#${nextKey}`);
+          }
+        } catch {
+          // Ignore restricted history APIs
+        }
+      }
+    },
+    [settingsTab]
+  );
+
+  useEffect(() => {
+    if (!user) return;
+    const initial: HistoryNavState = {
+      dbsRoute: 'dashboard',
+      navKey: 'dashboard',
+      settingsTab: 'general',
+    };
+    try {
+      window.history.replaceState(initial, '', '#dashboard');
+    } catch {
+      // ignore
+    }
+
+    const onPopState = (ev: PopStateEvent) => {
+      const st = ev.state as HistoryNavState | null;
+      if (st?.dbsRoute) {
+        setRoute(st.dbsRoute);
+        setActiveNavKey(st.navKey || st.dbsRoute);
+        if (st.settingsTab) setSettingsTab(st.settingsTab);
+      } else {
+        setRoute('dashboard');
+        setActiveNavKey('dashboard');
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, [user]);
 
   const refreshChart = useCallback(
     async (symbol?: string, tf?: string) => {
@@ -67,7 +143,7 @@ export const App: React.FC = () => {
           setChartData(res);
         }
       } catch {
-        // Diagnostic state is rendered gracefully inside chart
+        // Diagnostic state is rendered honestly inside chart
       }
     },
     [dashboard?.active_symbol]
@@ -84,6 +160,7 @@ export const App: React.FC = () => {
         dbsApi.notifications().catch(() => []),
       ]);
       setDashboard(dash);
+      setLastSyncedAt(new Date());
       if (usage) setAiUsage(usage);
       if (cost) setAiCost(cost);
       setNotifications(notifs);
@@ -101,7 +178,10 @@ export const App: React.FC = () => {
   const handleSplashReady = useCallback((res: SplashBootResult) => {
     sessionStorage.setItem(WARM_BOOT_KEY, '1');
     setUser(res.user);
-    if (res.dashboard) setDashboard(res.dashboard);
+    if (res.dashboard) {
+      setDashboard(res.dashboard);
+      setLastSyncedAt(new Date());
+    }
     setBooted(true);
   }, []);
 
@@ -133,6 +213,7 @@ export const App: React.FC = () => {
   };
 
   const handleStartAuto = async () => {
+    if (actionBusy) return;
     setActionBusy(true);
     try {
       await dbsApi.startTrading();
@@ -146,6 +227,7 @@ export const App: React.FC = () => {
   };
 
   const handleStopAuto = async () => {
+    if (actionBusy) return;
     setActionBusy(true);
     try {
       await dbsApi.stopTrading();
@@ -169,58 +251,84 @@ export const App: React.FC = () => {
     setUser(null);
     setDashboard(null);
     setRoute('dashboard');
+    setActiveNavKey('dashboard');
+    try {
+      window.history.replaceState(null, '', '#login');
+    } catch {
+      // ignore
+    }
   };
 
   if (!booted) {
-    return <SplashScreen warmStart={isWarmStart} onReady={handleSplashReady} />;
+    return (
+      <AppErrorBoundary>
+        <SplashScreen warmStart={isWarmStart} onReady={handleSplashReady} />
+      </AppErrorBoundary>
+    );
   }
 
   if (!user) {
     return (
-      <LoginPage
-        onAuthenticated={(u) => {
-          setUser(u);
-          setRoute('dashboard');
-        }}
-      />
+      <AppErrorBoundary>
+        <LoginPage
+          onAuthenticated={(u) => {
+            setUser(u);
+            setRoute('dashboard');
+            setActiveNavKey('dashboard');
+          }}
+        />
+      </AppErrorBoundary>
     );
   }
 
   const unreadCount = notifications.filter((n) => !n.is_read).length;
 
   return (
-    <>
+    <AppErrorBoundary>
       <AppShell
         currentRoute={route}
-        onNavigate={setRoute}
+        activeNavKey={activeNavKey}
+        onNavigate={(nextRoute, opts) => navigateTo(nextRoute, opts)}
         user={user}
+        dashboard={dashboard}
+        lastBid={chartData?.current_bid}
+        lastAsk={chartData?.current_ask}
+        lastSyncedAt={lastSyncedAt}
         unreadNotifications={unreadCount}
         wsConnected={wsConnected}
         isRefreshing={refreshing}
         onRefresh={() => void refreshAll()}
         onLogout={() => void handleLogout()}
       >
+        {/* Persistent Slim High-Contrast Risk Management OFF Safety Bar */}
         {dashboard?.risk_status?.is_risk_off && (
-          <div className="mb-4 rounded-xl border-2 border-[#EA5B62] bg-[#EA5B62]/15 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-            <div className="space-y-0.5 text-xs">
-              <p className="font-display font-extrabold text-[#EA5B62] tracking-wide">
-                RISK MANAGEMENT DISABLED — HIGH RISK — TRADE AT YOUR OWN RISK
-              </p>
-              <p className="text-[#F0F4F8]">
-                RISK MANAGEMENT CHECKS DISABLED BY USER. Validasi teknis MT5, margin broker, &amp; Single Active Trade Cycle Lock tetap aktif.
+          <div
+            role="alert"
+            className="mb-3 rounded-xl border border-[#F0525A]/75 bg-gradient-to-r from-[#F0525A]/18 via-[#F0525A]/10 to-[#0A111E] px-3.5 py-2 flex flex-wrap items-center justify-between gap-2.5"
+          >
+            <div className="flex items-center gap-2 min-w-0 text-xs">
+              <ShieldAlert className="h-4 w-4 text-[#F0525A] shrink-0" />
+              <p className="truncate sm:whitespace-normal">
+                <strong className="font-display font-extrabold text-[#F0525A] tracking-wide mr-1.5">
+                  RISK MANAGEMENT OFF — HIGH RISK:
+                </strong>
+                <span className="text-[#EEF3F9]/90">
+                  Batas risiko strategi dinonaktifkan pengguna. Validasi teknis MT5 &amp; Single Cycle Lock tetap aktif.
+                </span>
               </p>
             </div>
             {route !== 'risk' && (
               <button
                 type="button"
-                onClick={() => setRoute('risk')}
-                className="rounded-lg bg-[#EA5B62] px-3 py-1.5 text-[11px] font-extrabold text-white hover:bg-[#EA5B62]/90"
+                onClick={() => navigateTo('risk')}
+                className="shrink-0 rounded-lg bg-[#F0525A] px-3 py-1 text-[11px] font-extrabold text-white hover:bg-[#E0434B] transition cursor-pointer"
               >
                 Kelola Risk Mode
               </button>
             )}
           </div>
         )}
+
         {route === 'dashboard' && (
           <DashboardPage
             dashboard={dashboard}
@@ -231,14 +339,20 @@ export const App: React.FC = () => {
             onSelectTimeframe={handleSelectTimeframe}
             onRefreshChart={() => void refreshChart()}
             wsConnected={wsConnected}
-            onNavigate={setRoute}
+            onNavigate={(r) => navigateTo(r)}
             onStartAuto={() => void handleStartAuto()}
             onStopAuto={() => void handleStopAuto()}
+            onGlobalRefresh={() => void refreshAll()}
+            onNotify={showToast}
             actionBusy={actionBusy}
           />
         )}
         {route === 'trading-mode' && (
-          <TradingModePage onGlobalRefresh={() => void refreshAll()} onNotify={showToast} />
+          <TradingModePage
+            marketExecutionActive={Boolean(dashboard?.full_ai_mode?.market_execution_active)}
+            onGlobalRefresh={() => void refreshAll()}
+            onNotify={showToast}
+          />
         )}
         {route === 'strategies' && (
           <StrategiesPage activeSymbol={dashboard?.active_symbol || 'XAUUSD'} onNotify={showToast} />
@@ -263,32 +377,50 @@ export const App: React.FC = () => {
           <RiskManagementPage onGlobalRefresh={() => void refreshAll()} onNotify={showToast} />
         )}
         {route === 'lot' && (
-          <LotManagementPage onGlobalRefresh={() => void refreshAll()} onNotify={showToast} />
+          <LotManagementPage
+            liveBid={chartData?.current_bid ?? dashboard?.account_metrics?.current_bid}
+            onGlobalRefresh={() => void refreshAll()}
+            onNotify={showToast}
+          />
         )}
-        {route === 'backtesting' && <BacktestingPage onNotify={showToast} />}
+        {route === 'backtesting' && (
+          <BacktestingPage activeSymbol={dashboard?.active_symbol || 'XAUUSD'} onNotify={showToast} />
+        )}
         {route === 'vps-monitor' && (
           <VpsMonitorPage onGlobalRefresh={() => void refreshAll()} onNotify={showToast} />
         )}
         {route === 'reports' && <ReportsPage onNotify={showToast} />}
         {route === 'notifications' && (
-          <NotificationsPage notifications={notifications} onGlobalRefresh={() => void refreshAll()} />
+          <NotificationsPage
+            notifications={notifications}
+            onGlobalRefresh={() => void refreshAll()}
+            onNotify={showToast}
+          />
         )}
         {route === 'settings' && (
-          <SettingsPage user={user} onUserUpdated={setUser} onNotify={showToast} />
+          <SettingsPage
+            key={settingsTab}
+            user={user}
+            initialTab={settingsTab}
+            onUserUpdated={setUser}
+            onNotify={showToast}
+          />
         )}
       </AppShell>
 
       {toast && (
         <div
+          role="status"
+          aria-live="polite"
           className={`fixed bottom-16 md:bottom-5 right-4 z-50 max-w-sm rounded-xl border px-4 py-3 text-xs font-semibold shadow-2xl ${
             toast.isError
-              ? 'border-[#EA5B62]/60 bg-[#0B1422] text-[#EA5B62]'
-              : 'border-[#16C784]/60 bg-[#0B1422] text-[#16C784]'
+              ? 'border-[#F0525A]/65 bg-[#0A111E] text-[#F0525A]'
+              : 'border-[#16C784]/60 bg-[#0A111E] text-[#16C784]'
           }`}
         >
           {toast.msg}
         </div>
       )}
-    </>
+    </AppErrorBoundary>
   );
 };
