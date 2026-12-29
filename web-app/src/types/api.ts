@@ -271,6 +271,12 @@ export interface AICostStats {
   monthly_estimated_cost_usd: number;
   monthly_budget_usd: number;
   remaining_budget_usd: number;
+  usd_to_idr_rate?: number;
+  usd_to_idr_source?: string;
+  daily_estimated_cost_idr?: number;
+  monthly_estimated_cost_idr?: number;
+  monthly_budget_idr?: number;
+  remaining_budget_idr?: number;
   hard_stop_triggered: boolean;
   cost_is_estimated: boolean;
 }

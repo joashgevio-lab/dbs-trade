@@ -969,6 +969,15 @@ async def test_ai001_ai002_ai006_ai007_trd001_trd002(
     )
     assert bs_guard_off.allowed is True
 
+    # Verify /api/v1/ai/cost exposes USD -> IDR conversion fields cleanly
+    r_cost = await client.get("/api/v1/ai/cost", headers=headers)
+    assert r_cost.status_code == 200
+    cost_json = r_cost.json()
+    assert cost_json["usd_to_idr_rate"] >= 10000.0
+    assert cost_json["monthly_estimated_cost_idr"] == pytest.approx(
+        round(cost_json["monthly_estimated_cost_usd"] * cost_json["usd_to_idr_rate"], 2), rel=1e-3
+    )
+
     # AI-006: AI 2 Blind AVOID_MARKET rejects consensus even when bias is BULLISH
     acct_dual = acct
     # Raise budget so Dual-AI can run

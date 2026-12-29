@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import {
   Brain,
   CheckCircle2,
+  Coins,
   Cpu,
   History,
   Lock,
@@ -16,7 +17,13 @@ import {
   User,
 } from 'lucide-react';
 import { dbsApi, getApiBaseUrl, setApiBaseUrl } from '../api/client';
-import type { DashboardData, SystemHealth, UserProfile } from '../types/api';
+import type { AICostStats, DashboardData, SystemHealth, UserProfile } from '../types/api';
+import {
+  formatIdrNumber,
+  loadAiFxPreference,
+  saveAiFxPreference,
+  type AiFxMode,
+} from '../utils/aiCurrency';
 import {
   Button,
   ConfirmModal,
@@ -47,6 +54,10 @@ export const SettingsPage: React.FC<{
   const [devices, setDevices] = useState<Array<Record<string, unknown>>>([]);
   const [auditLogs, setAuditLogs] = useState<Array<Record<string, unknown>>>([]);
   const [sysHealth, setSysHealth] = useState<SystemHealth | null>(null);
+  const [aiCost, setAiCost] = useState<AICostStats | null>(null);
+  const initFx = loadAiFxPreference();
+  const [fxMode, setFxMode] = useState<AiFxMode>(initFx.mode);
+  const [fxManualRate, setFxManualRate] = useState<string>(String(initFx.manualRate));
   const [savingProfile, setSavingProfile] = useState(false);
   const [revokeTarget, setRevokeTarget] = useState<Record<string, unknown> | null>(null);
   const [revoking, setRevoking] = useState(false);
@@ -68,14 +79,37 @@ export const SettingsPage: React.FC<{
   }, [initialTab]);
 
   useEffect(() => {
-    Promise.all([dbsApi.devices(), dbsApi.auditLogs(), dbsApi.health().catch(() => null)])
-      .then(([d, a, h]) => {
+    Promise.all([
+      dbsApi.devices(),
+      dbsApi.auditLogs(),
+      dbsApi.health().catch(() => null),
+      dbsApi.aiCost().catch(() => null),
+    ])
+      .then(([d, a, h, c]) => {
         setDevices(d);
         setAuditLogs(a);
         if (h) setSysHealth(h);
+        if (c) setAiCost(c);
       })
       .catch(() => {});
   }, []);
+
+  const handleSaveAiFx = (e: React.FormEvent) => {
+    e.preventDefault();
+    const parsed = Number(fxManualRate);
+    if (fxMode === 'MANUAL' && (!Number.isFinite(parsed) || parsed < 1000 || parsed > 100000)) {
+      onNotify('Kurs manual USD → IDR harus antara Rp 1.000 s/d Rp 100.000.', true);
+      return;
+    }
+    const saved = saveAiFxPreference(fxMode, parsed);
+    setFxMode(saved.mode);
+    setFxManualRate(String(saved.manualRate));
+    onNotify(
+      saved.mode === 'AUTO'
+        ? 'Kurs Biaya AI diset ke Otomatis Live (USD → IDR harian).'
+        : `Kurs Biaya AI diset manual: Rp ${formatIdrNumber(saved.manualRate)} / USD.`
+    );
+  };
 
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -244,7 +278,7 @@ export const SettingsPage: React.FC<{
               <p>
                 Product:{' '}
                 <strong className="text-[#EEF3F9]">
-                  DBS TRADE Institutional Control Center PRO v2.2.0
+                  DBS TRADE Institutional Control Center PRO v2.2.2
                 </strong>
               </p>
               <p>
@@ -264,6 +298,60 @@ export const SettingsPage: React.FC<{
                 <strong className="text-[#1ED3D4]">Single Active Trade Cycle Lock (Fail-Closed)</strong>
               </p>
             </div>
+          </SurfaceCard>
+
+          {/* AI Cost Currency FX Settings (USD -> IDR for AI Center) */}
+          <SurfaceCard padding="lg" className="lg:col-span-2 space-y-3.5">
+            <SectionHeader
+              icon={<Coins className="h-4 w-4 text-[#F0C985]" />}
+              title="Kurs Konversi Biaya AI Center (USD → IDR)"
+              subtitle="Khusus tampilan estimasi biaya token & budget di AI Center agar cocok dengan saldo Rupiah (tidak memengaruhi kalkulasi trading MT5)."
+              right={
+                <StatusPill tone={fxMode === 'AUTO' ? 'teal' : 'gold'}>
+                  {fxMode === 'AUTO'
+                    ? `AUTO LIVE • Rp ${formatIdrNumber(aiCost?.usd_to_idr_rate ?? 16300)}/USD`
+                    : `MANUAL • Rp ${formatIdrNumber(Number(fxManualRate) || 16300)}/USD`}
+                </StatusPill>
+              }
+            />
+            <form onSubmit={handleSaveAiFx} className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
+              <div>
+                <FieldLabel>Mode Kurs AI Center</FieldLabel>
+                <SelectInput
+                  value={fxMode}
+                  onChange={(e) => setFxMode(e.target.value as AiFxMode)}
+                >
+                  <option value="AUTO">Otomatis Live (Kurs Harian Server)</option>
+                  <option value="MANUAL">Override Manual (Tetap)</option>
+                </SelectInput>
+              </div>
+              <div>
+                <FieldLabel
+                  hint={
+                    aiCost?.usd_to_idr_rate
+                      ? `Live: Rp ${formatIdrNumber(aiCost.usd_to_idr_rate)}`
+                      : 'Default 16.300'
+                  }
+                >
+                  Kurs Manual (Rp / 1 USD)
+                </FieldLabel>
+                <TextInput
+                  type="number"
+                  mono
+                  min={1000}
+                  max={100000}
+                  step={50}
+                  disabled={fxMode === 'AUTO'}
+                  value={fxManualRate}
+                  onChange={(e) => setFxManualRate(e.target.value)}
+                />
+              </div>
+              <div>
+                <Button type="submit" variant="gold" size="sm" fullWidth>
+                  Simpan Pengaturan Kurs
+                </Button>
+              </div>
+            </form>
           </SurfaceCard>
 
           {/* BUG-010: Broker Account Onboarding & LIVE Activation */}

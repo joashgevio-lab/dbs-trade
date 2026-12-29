@@ -31,6 +31,7 @@ import type {
 } from '../types/api';
 import { DualAiComparisonTab } from '../components/ai/DualAiComparisonTab';
 import { DualAiControlPanel, type DualAiFormState } from '../components/ai/DualAiControlPanel';
+import { formatUsdAsIdr, resolveEffectiveUsdToIdrRate } from '../utils/aiCurrency';
 import {
   Button,
   ConfirmModal,
@@ -609,6 +610,10 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
           { slug: 'custom', display_name: 'Custom OpenAI-Compatible' },
         ];
 
+  const fxInfo = resolveEffectiveUsdToIdrRate(cost?.usd_to_idr_rate, cost?.usd_to_idr_source);
+  const monthlyCostUsd = cost?.monthly_estimated_cost_usd ?? 0;
+  const monthlyBudgetUsd = cost?.monthly_budget_usd ?? 10;
+
   return (
     <div className="space-y-4">
       {/* Persistent Top Hero with Master AI Switch ALWAYS Accessible */}
@@ -732,10 +737,10 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
             />
             <MetricTile
               compact
-              label="Est. Biaya Bulan Ini"
-              value={`$${(cost?.monthly_estimated_cost_usd ?? 0).toFixed(4)}`}
+              label="Est. Biaya Bulan Ini (IDR)"
+              value={formatUsdAsIdr(monthlyCostUsd, fxInfo.rate)}
               tone="gold"
-              sublabel={`Budget: $${(cost?.monthly_budget_usd ?? 10).toFixed(2)}`}
+              sublabel={`Budget: ${formatUsdAsIdr(monthlyBudgetUsd, fxInfo.rate)} • $${monthlyCostUsd.toFixed(4)} (${fxInfo.label})`}
             />
             <MetricTile
               compact
@@ -1294,7 +1299,9 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
                   />
                 </div>
                 <div>
-                  <FieldLabel>Monthly Budget ($)</FieldLabel>
+                  <FieldLabel hint={`≈ ${formatUsdAsIdr(Number(monthlyBudget) || 0, fxInfo.rate)}`}>
+                    Monthly Budget ($)
+                  </FieldLabel>
                   <TextInput
                     type="number"
                     mono
@@ -1581,6 +1588,7 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
         <DualAiComparisonTab
           scorecard={dualStatus?.scorecard ?? null}
           runs={dualHistory}
+          usdToIdrRate={fxInfo.rate}
           busy={busy}
           onRefresh={() => void loadAll()}
           onClearHistory={() => setClearHistoryTarget('dual_ai')}

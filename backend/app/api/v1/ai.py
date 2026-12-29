@@ -570,11 +570,21 @@ async def get_ai_cost(
     )
     day_cost = round(float(day_cost_res.scalar_one() or 0.0), 6)
     month_cost = round(float(month_cost_res.scalar_one() or 0.0), 6)
+    remaining_usd = round(max(0.0, budget - month_cost), 6)
+    from app.ai.fx_rate import get_usd_to_idr_rate
+
+    fx = await get_usd_to_idr_rate()
     return {
         "daily_estimated_cost_usd": day_cost,
         "monthly_estimated_cost_usd": month_cost,
         "monthly_budget_usd": budget,
-        "remaining_budget_usd": round(max(0.0, budget - month_cost), 6),
+        "remaining_budget_usd": remaining_usd,
+        "usd_to_idr_rate": fx.rate,
+        "usd_to_idr_source": fx.source,
+        "daily_estimated_cost_idr": round(day_cost * fx.rate, 2),
+        "monthly_estimated_cost_idr": round(month_cost * fx.rate, 2),
+        "monthly_budget_idr": round(budget * fx.rate, 2),
+        "remaining_budget_idr": round(remaining_usd * fx.rate, 2),
         "hard_stop_triggered": bool(cfg and cfg.hard_stop_on_budget and month_cost >= budget),
         "cost_is_estimated": True,
     }

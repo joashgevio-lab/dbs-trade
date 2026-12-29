@@ -8,6 +8,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import type { DualAIRunRecord, DualAIScorecard } from '../../types/api';
+import { DEFAULT_USD_IDR_RATE, formatUsdAsIdr } from '../../utils/aiCurrency';
 import {
   Button,
   EmptyState,
@@ -20,6 +21,7 @@ import {
 interface DualAiComparisonTabProps {
   scorecard: DualAIScorecard | null;
   runs: DualAIRunRecord[];
+  usdToIdrRate?: number;
   busy: boolean;
   onRefresh: () => void;
   onClearHistory: () => void;
@@ -38,6 +40,7 @@ const consensusTone = (status: string): 'positive' | 'negative' | 'warning' | 't
 export const DualAiComparisonTab: React.FC<DualAiComparisonTabProps> = ({
   scorecard,
   runs,
+  usdToIdrRate = DEFAULT_USD_IDR_RATE,
   busy,
   onRefresh,
   onClearHistory,
@@ -90,10 +93,10 @@ export const DualAiComparisonTab: React.FC<DualAiComparisonTabProps> = ({
         />
         <MetricTile
           compact
-          label="Avg Latency & Cost"
+          label="Avg Latency & Cost (IDR)"
           value={`${sc?.ai1_avg_latency_ms ?? 0}/${sc?.ai2_avg_latency_ms ?? 0}ms`}
           tone="gold"
-          sublabel={`${(sc?.total_tokens ?? 0).toLocaleString()} tok • $${(sc?.total_estimated_cost_usd ?? 0).toFixed(4)}`}
+          sublabel={`${(sc?.total_tokens ?? 0).toLocaleString()} tok • ${formatUsdAsIdr(sc?.total_estimated_cost_usd ?? 0, usdToIdrRate)} ($${(sc?.total_estimated_cost_usd ?? 0).toFixed(4)})`}
         />
       </div>
 
