@@ -119,6 +119,29 @@ class EmergencyStopRequest(BaseModel):
     reason: str = Field(default="User triggered emergency stop", max_length=255)
 
 
+def _as_utc(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+
+
+def _effective_deal_cutoff(
+    *,
+    window_cutoff: datetime | None,
+    analytics_reset_at: datetime | None,
+    include_before_reset: bool = False,
+) -> datetime | None:
+    win = _as_utc(window_cutoff)
+    if include_before_reset or analytics_reset_at is None:
+        return win
+    reset_utc = _as_utc(analytics_reset_at)
+    if win is None:
+        return reset_utc
+    if reset_utc is None:
+        return win
+    return max(win, reset_utc)
+
+
 def _compute_deal_analytics(
     deals: list[Deal],
     reference_balance: float | None = None,
@@ -383,14 +406,22 @@ async def get_dashboard(
     lot_res = await db.execute(select(LotSetting).where(LotSetting.broker_account_id == acct.id))
     lot_cfg = lot_res.scalar_one_or_none()
 
-    cutoff_30d = datetime.now(UTC) - timedelta(days=30)
+    cutoff_30d = _effective_deal_cutoff(
+        window_cutoff=datetime.now(UTC) - timedelta(days=30),
+        analytics_reset_at=getattr(acct, "analytics_reset_at", None),
+        include_before_reset=False,
+    )
     deals_30d_res = await db.execute(
         select(Deal)
         .where(Deal.broker_account_id == acct.id, Deal.deal_time_utc >= cutoff_30d)
         .order_by(Deal.deal_time_utc.asc())
     )
+    deals_30d_filtered = [
+        d for d in deals_30d_res.scalars().all()
+        if cutoff_30d is None or (_as_utc(d.deal_time_utc) or cutoff_30d) >= cutoff_30d
+    ]
     perf_30d_full = _compute_deal_analytics(
-        list(deals_30d_res.scalars().all()),
+        deals_30d_filtered,
         reference_balance=snap.balance if snap else None,
     )
 
@@ -622,6 +653,9 @@ async def get_dashboard(
             "profit_factor": perf_30d_full["profit_factor"],
             "max_drawdown_pct": perf_30d_full["max_drawdown_pct"],
             "equity_sparkline": perf_30d_full["equity_sparkline"],
+            "analytics_reset_at": (
+                acct.analytics_reset_at.isoformat() if getattr(acct, "analytics_reset_at", None) else None
+            ),
         },
         "alerts": alerts,
     }
@@ -1463,16 +1497,24 @@ async def list_positions(
 @router.get("/history")
 async def list_history(
     account_id: str | None = Query(default=None),
+    include_before_reset: bool = Query(default=False),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> list[dict[str, Any]]:
     acct = await get_owned_account(db, user_id=current_user.id, account_id=account_id)
-    res = await db.execute(
-        select(Deal)
-        .where(Deal.broker_account_id == acct.id)
-        .order_by(Deal.deal_time_utc.desc())
-        .limit(200)
+    eff_cutoff = _effective_deal_cutoff(
+        window_cutoff=None,
+        analytics_reset_at=getattr(acct, "analytics_reset_at", None),
+        include_before_reset=include_before_reset,
     )
+    query = select(Deal).where(Deal.broker_account_id == acct.id)
+    if eff_cutoff is not None:
+        query = query.where(Deal.deal_time_utc >= eff_cutoff)
+    res = await db.execute(query.order_by(Deal.deal_time_utc.desc()).limit(200))
+    deals = [
+        d for d in res.scalars().all()
+        if eff_cutoff is None or (_as_utc(d.deal_time_utc) or eff_cutoff) >= eff_cutoff
+    ]
     return [
         {
             "broker_deal_ticket": d.broker_deal_ticket,
@@ -1486,7 +1528,7 @@ async def list_history(
             "profit": d.profit,
             "deal_time_utc": d.deal_time_utc.isoformat(),
         }
-        for d in res.scalars().all()
+        for d in deals
     ]
 
 
@@ -1527,17 +1569,26 @@ async def list_trade_cycles(
 @router.get("/reports/analytics")
 async def get_reports_analytics(
     days: int = Query(default=30, ge=1, le=365),
+    include_before_reset: bool = Query(default=False),
     account_id: str | None = Query(default=None),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     acct = await get_owned_account(db, user_id=current_user.id, account_id=account_id)
-    cutoff = datetime.now(UTC) - timedelta(days=days)
+    eff_cutoff = _effective_deal_cutoff(
+        window_cutoff=datetime.now(UTC) - timedelta(days=days),
+        analytics_reset_at=getattr(acct, "analytics_reset_at", None),
+        include_before_reset=include_before_reset,
+    )
     deals_res = await db.execute(
         select(Deal)
-        .where(Deal.broker_account_id == acct.id, Deal.deal_time_utc >= cutoff)
+        .where(Deal.broker_account_id == acct.id, Deal.deal_time_utc >= eff_cutoff)
         .order_by(Deal.deal_time_utc.asc())
     )
+    filtered_deals = [
+        d for d in deals_res.scalars().all()
+        if eff_cutoff is None or (_as_utc(d.deal_time_utc) or eff_cutoff) >= eff_cutoff
+    ]
     snap_res = await db.execute(
         select(AccountSnapshot)
         .where(AccountSnapshot.broker_account_id == acct.id)
@@ -1546,11 +1597,15 @@ async def get_reports_analytics(
     )
     snap = snap_res.scalar_one_or_none()
     analytics = _compute_deal_analytics(
-        list(deals_res.scalars().all()),
+        filtered_deals,
         reference_balance=snap.balance if snap else None,
     )
     return {
         "window_days": days,
+        "analytics_reset_at": (
+            acct.analytics_reset_at.isoformat() if getattr(acct, "analytics_reset_at", None) else None
+        ),
+        "include_before_reset": include_before_reset,
         "total_trades": analytics["total_trades"],
         "winning_trades": analytics["winning_trades"],
         "losing_trades": analytics["losing_trades"],
@@ -1564,4 +1619,59 @@ async def get_reports_analytics(
         "average_loss": analytics["average_loss"],
         "equity_curve": analytics["equity_curve"],
         "daily_breakdown": analytics["daily_breakdown"],
+    }
+
+
+@router.post("/reports/analytics/reset")
+async def reset_reports_analytics(
+    account_id: str | None = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Set a non-destructive Analytics & Trade History baseline cutoff so MT5 EA auto-sync never re-adds old deals."""
+    acct = await get_owned_account(db, user_id=current_user.id, account_id=account_id)
+    now = datetime.now(UTC)
+    acct.analytics_reset_at = now
+    await record_audit(
+        db,
+        event_type="ANALYTICS_BASELINE_RESET",
+        resource_type="broker_account",
+        actor_type="USER",
+        user_id=current_user.id,
+        broker_account_id=acct.id,
+        resource_id=acct.id,
+        details={"analytics_reset_at": now.isoformat()},
+    )
+    await db.commit()
+    return {
+        "status": "ok",
+        "account_id": acct.id,
+        "analytics_reset_at": now.isoformat(),
+    }
+
+
+@router.post("/reports/analytics/restore")
+async def restore_reports_analytics(
+    account_id: str | None = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Clear the analytics baseline cutoff so full historical MT5 deals are visible again."""
+    acct = await get_owned_account(db, user_id=current_user.id, account_id=account_id)
+    acct.analytics_reset_at = None
+    await record_audit(
+        db,
+        event_type="ANALYTICS_BASELINE_RESTORED",
+        resource_type="broker_account",
+        actor_type="USER",
+        user_id=current_user.id,
+        broker_account_id=acct.id,
+        resource_id=acct.id,
+        details={"analytics_reset_at": None},
+    )
+    await db.commit()
+    return {
+        "status": "ok",
+        "account_id": acct.id,
+        "analytics_reset_at": None,
     }

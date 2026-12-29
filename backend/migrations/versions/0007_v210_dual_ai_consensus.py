@@ -43,6 +43,7 @@ def upgrade() -> None:
         ("dual_ai_ai2_credential_id", sa.Column("dual_ai_ai2_credential_id", sa.String(36), nullable=True)),
         ("dual_ai_ai2_provider_slug", sa.Column("dual_ai_ai2_provider_slug", sa.String(32), nullable=True)),
         ("dual_ai_ai2_model_id", sa.Column("dual_ai_ai2_model_id", sa.String(128), nullable=True)),
+        ("analytics_reset_at", sa.Column("analytics_reset_at", sa.DateTime(timezone=True), nullable=True)),
     ]
     for col_name, col_def in broker_cols:
         if not _has_column(inspector, "broker_accounts", col_name):
@@ -159,6 +160,7 @@ def downgrade() -> None:
         op.drop_table("dual_ai_consensus_runs")
 
     for col_name in (
+        "analytics_reset_at",
         "dual_ai_ai2_model_id",
         "dual_ai_ai2_provider_slug",
         "dual_ai_ai2_credential_id",

@@ -164,6 +164,7 @@ export interface DashboardData {
     profit_factor: number;
     max_drawdown_pct: number;
     equity_sparkline: number[];
+    analytics_reset_at?: string | null;
   };
   alerts: Array<{
     id: string;
@@ -335,6 +336,8 @@ export interface MT5StatusResponse {
 
 export interface ReportsAnalyticsResponse {
   window_days: number;
+  analytics_reset_at?: string | null;
+  include_before_reset?: boolean;
   total_trades: number;
   winning_trades: number;
   losing_trades: number;

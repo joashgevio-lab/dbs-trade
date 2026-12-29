@@ -153,6 +153,8 @@ class BrokerAccount(Base, TimestampMixin):
     dual_ai_ai2_credential_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     dual_ai_ai2_provider_slug: Mapped[str | None] = mapped_column(String(32), nullable=True)
     dual_ai_ai2_model_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    # v2.1.0 Non-destructive Analytics & Trade History Reset Baseline (survives MT5 EA auto-sync!)
+    analytics_reset_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     symbol_specs_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
 
     user: Mapped[User] = relationship(back_populates="broker_accounts")

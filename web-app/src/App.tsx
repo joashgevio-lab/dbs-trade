@@ -372,7 +372,13 @@ export const App: React.FC = () => {
             onNotify={showToast}
           />
         )}
-        {route === 'history' && <TradeHistoryPage onNotify={showToast} />}
+        {route === 'history' && (
+          <TradeHistoryPage
+            analyticsResetAt={dashboard?.performance_30d?.analytics_reset_at ?? null}
+            onGlobalRefresh={() => void refreshAll()}
+            onNotify={showToast}
+          />
+        )}
         {route === 'risk' && (
           <RiskManagementPage onGlobalRefresh={() => void refreshAll()} onNotify={showToast} />
         )}
@@ -389,7 +395,9 @@ export const App: React.FC = () => {
         {route === 'vps-monitor' && (
           <VpsMonitorPage onGlobalRefresh={() => void refreshAll()} onNotify={showToast} />
         )}
-        {route === 'reports' && <ReportsPage onNotify={showToast} />}
+        {route === 'reports' && (
+          <ReportsPage onGlobalRefresh={() => void refreshAll()} onNotify={showToast} />
+        )}
         {route === 'notifications' && (
           <NotificationsPage
             notifications={notifications}

@@ -4,6 +4,7 @@ import {
   GitCompareArrows,
   RefreshCw,
   ShieldAlert,
+  Trash2,
   XCircle,
 } from 'lucide-react';
 import type { DualAIRunRecord, DualAIScorecard } from '../../types/api';
@@ -21,6 +22,7 @@ interface DualAiComparisonTabProps {
   runs: DualAIRunRecord[];
   busy: boolean;
   onRefresh: () => void;
+  onClearHistory: () => void;
   onApproveRun: (runId: string) => void;
   onRejectRun: (runId: string) => void;
 }
@@ -38,6 +40,7 @@ export const DualAiComparisonTab: React.FC<DualAiComparisonTabProps> = ({
   runs,
   busy,
   onRefresh,
+  onClearHistory,
   onApproveRun,
   onRejectRun,
 }) => {
@@ -101,14 +104,27 @@ export const DualAiComparisonTab: React.FC<DualAiComparisonTabProps> = ({
           title={`Dual-AI Side-by-Side Comparison Dashboard (${runs.length})`}
           subtitle="Perbandingan lengkap AI 1 (Primary Market Analyst) vs AI 2 (Independent Blind Validator), snapshot harga, dan hasil P/L MT5 aktual."
           right={
-            <Button
-              variant="secondary"
-              size="xs"
-              icon={<RefreshCw className="h-3 w-3" />}
-              onClick={onRefresh}
-            >
-              Refresh
-            </Button>
+            <div className="flex items-center gap-2">
+              {runs.length > 0 && (
+                <Button
+                  variant="danger"
+                  size="xs"
+                  disabled={busy}
+                  icon={<Trash2 className="h-3 w-3" />}
+                  onClick={onClearHistory}
+                >
+                  Bersihkan Log Dual-AI
+                </Button>
+              )}
+              <Button
+                variant="secondary"
+                size="xs"
+                icon={<RefreshCw className="h-3 w-3" />}
+                onClick={onRefresh}
+              >
+                Refresh
+              </Button>
+            </div>
           }
         />
 
@@ -120,7 +136,11 @@ export const DualAiComparisonTab: React.FC<DualAiComparisonTabProps> = ({
         ) : (
           <div className="space-y-3">
             {runs.map((run) => {
-              const isPendingUser = run.consensus.approval_status === 'PENDING_USER';
+              const isExpired = Boolean(
+                run.consensus.signal_valid_until &&
+                  Date.now() > new Date(run.consensus.signal_valid_until).getTime()
+              );
+              const isPendingUser = run.consensus.approval_status === 'PENDING_USER' && !isExpired;
               const hasRealized = run.metrics.realized_pnl_usd != null;
               return (
                 <div

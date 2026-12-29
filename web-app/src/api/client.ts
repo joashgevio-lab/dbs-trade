@@ -432,6 +432,11 @@ export const dbsApi = {
       timeoutMs: 90000,
     }),
   fullAiHistory: (limit = 20) => request<FullAIAnalysisRecord[]>(`/ai/full-mode/history?limit=${limit}`),
+  clearFullAiHistory: (scope: 'all' | 'analyses' | 'pending_evaluations' = 'all') =>
+    request<{ status: string; deleted_analyses: number; deleted_pending_evaluations: number }>(
+      `/ai/full-mode/history?scope=${scope}`,
+      { method: 'DELETE' }
+    ),
   pendingEvaluations: (limit = 20) =>
     request<PendingEvaluationRecord[]>(`/ai/full-mode/pending-evaluations?limit=${limit}`),
 
@@ -449,6 +454,8 @@ export const dbsApi = {
       timeoutMs: 95000,
     }),
   dualAiHistory: (limit = 25) => request<DualAIRunRecord[]>(`/ai/dual-mode/history?limit=${limit}`),
+  clearDualAiHistory: () =>
+    request<{ status: string; deleted_runs: number }>('/ai/dual-mode/history', { method: 'DELETE' }),
   approveDualAiRun: (runId: string) =>
     request<DualAIActionResult>(`/ai/dual-mode/runs/${encodeURIComponent(runId)}/approve`, {
       method: 'POST',
@@ -486,7 +493,8 @@ export const dbsApi = {
   signals: () => request<Array<Record<string, unknown>>>('/signals'),
   orders: () => request<Array<Record<string, unknown>>>('/orders'),
   positions: () => request<Array<Record<string, unknown>>>('/positions'),
-  history: () => request<DealRecord[]>('/history'),
+  history: (includeBeforeReset = false) =>
+    request<DealRecord[]>(includeBeforeReset ? '/history?include_before_reset=true' : '/history'),
   tradeCycles: () => request<TradeCycleRecord[]>('/trade-cycles'),
   resolveErrorLock: (cycleId: string) =>
     request<Record<string, unknown>>(`/trade-cycles/${cycleId}/resolve-error-lock`, { method: 'POST' }),
@@ -499,9 +507,10 @@ export const dbsApi = {
     ),
   mt5Disconnect: () => request<Record<string, unknown>>('/mt5/disconnect', { method: 'POST', body: '{}' }),
 
-  reportsAnalytics: async (days = 30): Promise<ReportsAnalyticsResponse> => {
+  reportsAnalytics: async (days = 30, includeBeforeReset = false): Promise<ReportsAnalyticsResponse> => {
     try {
-      return await request<ReportsAnalyticsResponse>(`/reports/analytics?days=${days}`);
+      const qs = includeBeforeReset ? `&include_before_reset=true` : '';
+      return await request<ReportsAnalyticsResponse>(`/reports/analytics?days=${days}${qs}`);
     } catch (err) {
       if (err instanceof ApiError && err.status === 404) {
         // Backward-compatible fallback for v1.1.0 backend: compute real stats strictly from MT5 closed deals
@@ -579,6 +588,20 @@ export const dbsApi = {
     request<{ status: string }>(`/notifications/${id}/read`, { method: 'POST' }),
   markAllNotificationsRead: () =>
     request<{ status: string; marked_read: number }>('/notifications/read-all', { method: 'POST' }),
+  deleteNotification: (id: string) =>
+    request<{ status: string }>(`/notifications/${id}`, { method: 'DELETE' }),
+  clearAllNotifications: () =>
+    request<{ status: string; deleted: number }>('/notifications', { method: 'DELETE' }),
+  resetReportsAnalytics: () =>
+    request<{ status: string; account_id: string; analytics_reset_at: string }>('/reports/analytics/reset', {
+      method: 'POST',
+      body: '{}',
+    }),
+  restoreReportsAnalytics: () =>
+    request<{ status: string; account_id: string; analytics_reset_at: null }>('/reports/analytics/restore', {
+      method: 'POST',
+      body: '{}',
+    }),
   positionProtection: () => request<PositionProtectionConfig>('/trading/protection'),
   updatePositionProtection: (payload: PositionProtectionConfig) =>
     request<PositionProtectionConfig>('/trading/protection', {

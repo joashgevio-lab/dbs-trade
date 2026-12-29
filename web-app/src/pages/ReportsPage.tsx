@@ -1,5 +1,5 @@
-import React, { useEffect, useState } from 'react';
-import { BarChart3, Download, Printer } from 'lucide-react';
+import React, { useCallback, useEffect, useState } from 'react';
+import { BarChart3, Download, History, Printer, RotateCcw } from 'lucide-react';
 import { dbsApi, downloadTextFile } from '../api/client';
 import type { ReportsAnalyticsResponse } from '../types/api';
 import {
@@ -8,7 +8,9 @@ import {
   WinLossDonut,
 } from '../components/chart/AnalyticsCharts';
 import {
+  AlertBanner,
   Button,
+  ConfirmModal,
   EmptyState,
   HeroBanner,
   MetricTile,
@@ -20,22 +22,66 @@ import {
 
 type ChartView = 'equity' | 'daily' | 'distribution';
 
-export const ReportsPage: React.FC<{ onNotify: (m: string, err?: boolean) => void }> = ({
-  onNotify,
-}) => {
+export const ReportsPage: React.FC<{
+  onGlobalRefresh?: () => void;
+  onNotify: (m: string, err?: boolean) => void;
+}> = ({ onGlobalRefresh, onNotify }) => {
   const [days, setDays] = useState(30);
+  const [includeBeforeReset, setIncludeBeforeReset] = useState(false);
   const [chartView, setChartView] = useState<ChartView>('equity');
   const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [confirmReset, setConfirmReset] = useState(false);
   const [report, setReport] = useState<ReportsAnalyticsResponse | null>(null);
 
-  useEffect(() => {
+  const loadReport = useCallback(async () => {
     setLoading(true);
-    dbsApi
-      .reportsAnalytics(days)
-      .then(setReport)
-      .catch((e) => onNotify((e as Error).message, true))
-      .finally(() => setLoading(false));
-  }, [days, onNotify]);
+    try {
+      const data = await dbsApi.reportsAnalytics(days, includeBeforeReset);
+      setReport(data);
+    } catch (e) {
+      onNotify((e as Error).message, true);
+    } finally {
+      setLoading(false);
+    }
+  }, [days, includeBeforeReset, onNotify]);
+
+  useEffect(() => {
+    void loadReport();
+  }, [loadReport]);
+
+  const handleConfirmReset = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await dbsApi.resetReportsAnalytics();
+      setConfirmReset(false);
+      setIncludeBeforeReset(false);
+      onNotify('Reports & Analytics berhasil di-reset ke 0 (baseline baru aktif, anti-balik saat MT5 sync).');
+      await loadReport();
+      onGlobalRefresh?.();
+    } catch (e) {
+      onNotify((e as Error).message, true);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRestoreAll = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await dbsApi.restoreReportsAnalytics();
+      setIncludeBeforeReset(false);
+      onNotify('Baseline reset dihapus — seluruh riwayat analitik MT5 dipulihkan.');
+      await loadReport();
+      onGlobalRefresh?.();
+    } catch (e) {
+      onNotify((e as Error).message, true);
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const exportSummaryCsv = () => {
     if (!report) return;
@@ -55,6 +101,8 @@ export const ReportsPage: React.FC<{ onNotify: (m: string, err?: boolean) => voi
     label: pt.time_utc.slice(5, 16).replace('T', ' '),
     value: pt.cumulative_pl,
   }));
+
+  const resetTimestamp = report?.analytics_reset_at || null;
 
   return (
     <div className="space-y-4">
@@ -76,6 +124,15 @@ export const ReportsPage: React.FC<{ onNotify: (m: string, err?: boolean) => voi
               ]}
             />
             <Button
+              variant="danger"
+              size="sm"
+              disabled={busy}
+              icon={<RotateCcw className="h-3.5 w-3.5" />}
+              onClick={() => setConfirmReset(true)}
+            >
+              Reset Analytics
+            </Button>
+            <Button
               variant="gold"
               size="sm"
               disabled={!report || report.daily_breakdown.length === 0}
@@ -95,6 +152,37 @@ export const ReportsPage: React.FC<{ onNotify: (m: string, err?: boolean) => voi
           </div>
         }
       />
+
+      {resetTimestamp && (
+        <AlertBanner
+          tone="info"
+          title={`Baseline Reset Aktif sejak ${resetTimestamp.replace('T', ' ').slice(0, 19)} UTC`}
+          action={
+            <div className="flex items-center gap-2 flex-wrap">
+              <Button
+                variant="secondary"
+                size="xs"
+                icon={<History className="h-3 w-3" />}
+                onClick={() => setIncludeBeforeReset((v) => !v)}
+              >
+                {includeBeforeReset ? 'Kembali ke Sesudah Reset' : 'Intip Semua Riwayat'}
+              </Button>
+              <Button
+                variant="gold"
+                size="xs"
+                loading={busy}
+                onClick={() => void handleRestoreAll()}
+              >
+                Pulihkan Permanen
+              </Button>
+            </div>
+          }
+        >
+          {includeBeforeReset
+            ? 'Saat ini menampilkan seluruh deal termasuk data sebelum waktu reset.'
+            : 'Hanya transaksi MT5 yang ditutup setelah waktu reset yang dihitung di Dashboard, Reports, dan Trade History.'}
+        </AlertBanner>
+      )}
 
       {/* 8 Institutional KPIs */}
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
@@ -211,6 +299,27 @@ export const ReportsPage: React.FC<{ onNotify: (m: string, err?: boolean) => voi
           </div>
         )}
       </SurfaceCard>
+
+      <ConfirmModal
+        open={confirmReset}
+        onClose={() => setConfirmReset(false)}
+        title="Reset Reports & Analytics ke 0?"
+        icon={<RotateCcw className="h-5 w-5" />}
+        tone="warning"
+        confirmLabel="Reset Mulai Sekarang"
+        loading={busy}
+        onConfirm={handleConfirmReset}
+      >
+        <p>
+          Sistem akan menetapkan <strong className="text-[#EEF3F9]">Baseline Reset baru mulai saat ini</strong>.
+          Dashboard KPI, Equity Curve, Reports &amp; Analytics, serta tampilan default Trade History akan kembali ke{' '}
+          <strong className="text-[#F0C985]">0 trades / $0.00</strong>.
+        </p>
+        <p>
+          Aman terhadap MT5 Auto-Sync (deal lama tidak akan tertarik balik), dan Anda tetap dapat memulihkan riwayat
+          penuh kapan saja.
+        </p>
+      </ConfirmModal>
     </div>
   );
 };

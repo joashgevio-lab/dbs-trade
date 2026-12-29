@@ -1,9 +1,10 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   CheckCircle2,
   Download,
   History,
   RefreshCw,
+  RotateCcw,
   Search,
   TrendingDown,
   TrendingUp,
@@ -11,7 +12,9 @@ import {
 import { dbsApi, downloadTextFile } from '../api/client';
 import type { DealRecord } from '../types/api';
 import {
+  AlertBanner,
   Button,
+  ConfirmModal,
   EmptyState,
   HeroBanner,
   MetricTile,
@@ -28,30 +31,70 @@ function sanitizeCsvCell(v: string | number): string {
   return `"${safe.replace(/"/g, '""')}"`;
 }
 
-export const TradeHistoryPage: React.FC<{ onNotify: (m: string, err?: boolean) => void }> = ({
-  onNotify,
-}) => {
+export const TradeHistoryPage: React.FC<{
+  analyticsResetAt?: string | null;
+  onGlobalRefresh?: () => void;
+  onNotify: (m: string, err?: boolean) => void;
+}> = ({ analyticsResetAt = null, onGlobalRefresh, onNotify }) => {
   const [deals, setDeals] = useState<DealRecord[]>([]);
   const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [includeBeforeReset, setIncludeBeforeReset] = useState(false);
+  const [confirmReset, setConfirmReset] = useState(false);
   const [query, setQuery] = useState('');
   const [dirFilter, setDirFilter] = useState<'ALL' | 'BUY' | 'SELL'>('ALL');
   const [page, setPage] = useState(1);
   const pageSize = 15;
 
-  const load = async () => {
+  const load = useCallback(async () => {
     setLoading(true);
     try {
-      setDeals(await dbsApi.history());
+      setDeals(await dbsApi.history(includeBeforeReset));
     } catch (e) {
       onNotify((e as Error).message, true);
     } finally {
       setLoading(false);
     }
-  };
+  }, [includeBeforeReset, onNotify]);
 
   useEffect(() => {
     void load();
-  }, []);
+  }, [load]);
+
+  const handleConfirmReset = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await dbsApi.resetReportsAnalytics();
+      setConfirmReset(false);
+      setIncludeBeforeReset(false);
+      setPage(1);
+      onNotify('Trade History & Analytics berhasil di-reset mulai sekarang.');
+      await load();
+      onGlobalRefresh?.();
+    } catch (e) {
+      onNotify((e as Error).message, true);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRestore = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await dbsApi.restoreReportsAnalytics();
+      setIncludeBeforeReset(false);
+      setPage(1);
+      onNotify('Seluruh riwayat transaksi MT5 dipulihkan.');
+      await load();
+      onGlobalRefresh?.();
+    } catch (e) {
+      onNotify((e as Error).message, true);
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const filtered = useMemo(() => {
     return deals.filter((d) => {
@@ -143,7 +186,16 @@ export const TradeHistoryPage: React.FC<{ onNotify: (m: string, err?: boolean) =
           </StatusPill>
         }
         actions={
-          <>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              variant="danger"
+              size="sm"
+              disabled={busy}
+              icon={<RotateCcw className="h-3.5 w-3.5" />}
+              onClick={() => setConfirmReset(true)}
+            >
+              Reset Riwayat
+            </Button>
             <Button
               variant="secondary"
               size="sm"
@@ -162,9 +214,35 @@ export const TradeHistoryPage: React.FC<{ onNotify: (m: string, err?: boolean) =
             >
               Export CSV
             </Button>
-          </>
+          </div>
         }
       />
+
+      {analyticsResetAt && (
+        <AlertBanner
+          tone="info"
+          title={`Filter Reset Aktif sejak ${analyticsResetAt.replace('T', ' ').slice(0, 19)} UTC`}
+          action={
+            <div className="flex items-center gap-2 flex-wrap">
+              <Button
+                variant="secondary"
+                size="xs"
+                onClick={() => {
+                  setIncludeBeforeReset((v) => !v);
+                  setPage(1);
+                }}
+              >
+                {includeBeforeReset ? 'Sembunyikan Sebelum Reset' : 'Tampilkan Sebelum Reset'}
+              </Button>
+              <Button variant="gold" size="xs" loading={busy} onClick={() => void handleRestore()}>
+                Pulihkan Semua
+              </Button>
+            </div>
+          }
+        >
+          Deal lama sebelum reset tetap tersimpan aman di database tanpa bentrok dengan MT5 Auto-Sync.
+        </AlertBanner>
+      )}
 
       {/* Filtered Summary KPIs */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
@@ -342,6 +420,26 @@ export const TradeHistoryPage: React.FC<{ onNotify: (m: string, err?: boolean) =
           </div>
         </div>
       </SurfaceCard>
+
+      <ConfirmModal
+        open={confirmReset}
+        onClose={() => setConfirmReset(false)}
+        title="Reset Tampilan Trade History & Analytics?"
+        icon={<RotateCcw className="h-5 w-5" />}
+        tone="warning"
+        confirmLabel="Reset Mulai Sekarang"
+        loading={busy}
+        onConfirm={handleConfirmReset}
+      >
+        <p>
+          Baseline baru akan ditetapkan mulai saat ini sehingga Trade History, Reports &amp; Analytics, dan KPI Dashboard
+          dimulai bersih dari <strong className="text-[#F0C985]">0 deal / $0.00</strong>.
+        </p>
+        <p>
+          Deal lama tidak akan kembali saat MT5 EA auto-sync, dan Anda selalu bisa klik{' '}
+          <strong className="text-[#EEF3F9]">Pulihkan Semua</strong> kapan saja.
+        </p>
+      </ConfirmModal>
     </div>
   );
 };

@@ -102,6 +102,7 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
   const [dailyLimit, setDailyLimit] = useState('100');
   const [busy, setBusy] = useState(false);
   const [deleteCredTarget, setDeleteCredTarget] = useState<AICredentialItem | null>(null);
+  const [clearHistoryTarget, setClearHistoryTarget] = useState<'full_ai' | 'dual_ai' | null>(null);
 
   // v2.0.4/v2.1.0 Master Switch, 4-Mode Selector, Full AI & Dual-AI Consensus state
   const [initialLoaded, setInitialLoaded] = useState(false);
@@ -224,6 +225,7 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
       const nextEnabled = overrides?.ai_enabled ?? aiEnabled;
       const nextMode = overrides?.ai_operating_mode ?? aiMode;
       const nextFullOn = nextMode === 'FULL_AI' || nextMode === 'HYBRID';
+      const effectiveMktExec = nextMode === 'DUAL_AI' ? dualForm.marketExecEnabled : marketExecEnabled;
       const parsedMinConf = Number(minConfidence);
       const safeMinConf = Number.isFinite(parsedMinConf)
         ? Math.max(0, Math.min(100, parsedMinConf))
@@ -232,7 +234,7 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
         ai_enabled: nextEnabled,
         ai_operating_mode: nextMode,
         full_ai_mode_enabled: nextFullOn,
-        market_execution_enabled: marketExecEnabled,
+        market_execution_enabled: effectiveMktExec,
         confirm_live_market_execution: liveMktConfirm,
         confirmation_phrase: liveMktPhrase,
         max_pending_modifications: Math.max(0, Math.min(10, Number(maxMods) || 0)),
@@ -343,6 +345,29 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
     try {
       const res = await dbsApi.rejectDualAiRun(runId);
       onNotify(`[DUAL-AI] ${res.reason}`);
+      await loadAll();
+      onGlobalRefresh();
+    } catch (err) {
+      onNotify((err as Error).message, true);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleConfirmClearAiHistory = async () => {
+    if (!clearHistoryTarget || busy) return;
+    setBusy(true);
+    try {
+      if (clearHistoryTarget === 'full_ai') {
+        const res = await dbsApi.clearFullAiHistory('all');
+        onNotify(
+          `Riwayat AI dibersihkan (${res.deleted_analyses} analisis + ${res.deleted_pending_evaluations} evaluasi pending).`
+        );
+      } else {
+        const res = await dbsApi.clearDualAiHistory();
+        onNotify(`Riwayat Dual-AI dibersihkan (${res.deleted_runs} rekaman konsensus).`);
+      }
+      setClearHistoryTarget(null);
       await loadAll();
       onGlobalRefresh();
     } catch (err) {
@@ -1250,14 +1275,27 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
             <SectionHeader
               title={`Riwayat Keputusan FULL AI ANALYSIS (${fullAiHistory.length})`}
               right={
-                <Button
-                  variant="secondary"
-                  size="xs"
-                  icon={<RefreshCw className="h-3 w-3" />}
-                  onClick={() => void loadAll()}
-                >
-                  Refresh
-                </Button>
+                <div className="flex items-center gap-2">
+                  {(fullAiHistory.length > 0 || pendingEvals.length > 0) && (
+                    <Button
+                      variant="danger"
+                      size="xs"
+                      disabled={busy}
+                      icon={<Trash2 className="h-3 w-3" />}
+                      onClick={() => setClearHistoryTarget('full_ai')}
+                    >
+                      Bersihkan Riwayat AI
+                    </Button>
+                  )}
+                  <Button
+                    variant="secondary"
+                    size="xs"
+                    icon={<RefreshCw className="h-3 w-3" />}
+                    onClick={() => void loadAll()}
+                  >
+                    Refresh
+                  </Button>
+                </div>
               }
             />
 
@@ -1357,10 +1395,36 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
           runs={dualHistory}
           busy={busy}
           onRefresh={() => void loadAll()}
+          onClearHistory={() => setClearHistoryTarget('dual_ai')}
           onApproveRun={(runId) => void handleApproveDualAiRun(runId)}
           onRejectRun={(runId) => void handleRejectDualAiRun(runId)}
         />
       )}
+
+      {/* Confirmation Modal for Clearing AI Decision / Dual-AI History */}
+      <ConfirmModal
+        open={Boolean(clearHistoryTarget)}
+        onClose={() => setClearHistoryTarget(null)}
+        title={
+          clearHistoryTarget === 'dual_ai'
+            ? 'Bersihkan Log Dual-AI Comparison?'
+            : 'Bersihkan Riwayat Keputusan AI?'
+        }
+        icon={<Trash2 className="h-5 w-5" />}
+        tone="danger"
+        confirmLabel="Bersihkan Log"
+        loading={busy}
+        onConfirm={handleConfirmClearAiHistory}
+      >
+        <p>
+          {clearHistoryTarget === 'dual_ai'
+            ? `Seluruh ${dualHistory.length} rekaman perbandingan AI 1 vs AI 2 akan dihapus dari daftar riwayat Dual-AI.`
+            : `Seluruh ${fullAiHistory.length} riwayat keputusan Full AI dan ${pendingEvals.length} log evaluasi pending akan dihapus dari daftar.`}
+        </p>
+        <p>
+          API key BYOK, konfigurasi mode AI, posisi/order MT5 aktif, dan audit keamanan sistem tidak terpengaruh.
+        </p>
+      </ConfirmModal>
 
       {/* Confirmation Modal for Deleting BYOK Credential */}
       <ConfirmModal

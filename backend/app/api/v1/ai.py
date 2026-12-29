@@ -1639,3 +1639,96 @@ async def reject_dual_ai_run(
         "reason": "Sinyal Dual-AI dibatalkan secara manual oleh pengguna.",
         "run": _serialize_dual_ai_run(run),
     }
+
+
+@router.delete("/full-mode/history")
+async def clear_full_ai_history(
+    scope: str = Query(default="all", pattern="^(all|analyses|pending_evaluations)$"),
+    account_id: str | None = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Clear user-visible Full AI decision history & pending re-analysis logs without touching active cycles or keys."""
+    acct = await get_owned_account(db, user_id=current_user.id, account_id=account_id)
+    deleted_analyses = 0
+    deleted_evals = 0
+
+    if scope in ("all", "analyses"):
+        res_a = await db.execute(
+            delete(AIAnalysis).where(
+                AIAnalysis.broker_account_id == acct.id,
+                AIAnalysis.analysis_mode == "FULL_AI_ANALYSIS",
+            )
+        )
+        deleted_analyses = int(res_a.rowcount or 0)
+
+    if scope in ("all", "pending_evaluations"):
+        res_e = await db.execute(
+            delete(PendingOrderEvaluation).where(
+                PendingOrderEvaluation.broker_account_id == acct.id,
+            )
+        )
+        deleted_evals = int(res_e.rowcount or 0)
+
+    await record_audit(
+        db,
+        event_type="AI_HISTORY_CLEARED",
+        resource_type="broker_account",
+        actor_type="USER",
+        user_id=current_user.id,
+        broker_account_id=acct.id,
+        resource_id=acct.id,
+        details={
+            "scope": scope,
+            "deleted_analyses": deleted_analyses,
+            "deleted_pending_evaluations": deleted_evals,
+        },
+    )
+    await db.commit()
+    return {
+        "status": "ok",
+        "scope": scope,
+        "deleted_analyses": deleted_analyses,
+        "deleted_pending_evaluations": deleted_evals,
+    }
+
+
+@router.delete("/dual-mode/history")
+async def clear_dual_ai_history(
+    account_id: str | None = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Clear Dual-AI consensus comparison history logs without affecting active MT5 cycles or BYOK keys."""
+    acct = await get_owned_account(db, user_id=current_user.id, account_id=account_id)
+    res_runs = await db.execute(
+        delete(DualAIConsensusRun).where(
+            DualAIConsensusRun.broker_account_id == acct.id,
+            DualAIConsensusRun.user_id == current_user.id,
+        )
+    )
+    res_summary = await db.execute(
+        delete(AIAnalysis).where(
+            AIAnalysis.broker_account_id == acct.id,
+            AIAnalysis.analysis_mode == "DUAL_AI_CONSENSUS",
+        )
+    )
+    deleted_runs = int(res_runs.rowcount or 0)
+    await record_audit(
+        db,
+        event_type="DUAL_AI_HISTORY_CLEARED",
+        resource_type="broker_account",
+        actor_type="USER",
+        user_id=current_user.id,
+        broker_account_id=acct.id,
+        resource_id=acct.id,
+        details={
+            "deleted_runs": deleted_runs,
+            "deleted_summaries": int(res_summary.rowcount or 0),
+        },
+    )
+    await db.commit()
+    return {
+        "status": "ok",
+        "deleted_runs": deleted_runs,
+    }
