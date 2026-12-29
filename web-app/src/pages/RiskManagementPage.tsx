@@ -221,13 +221,18 @@ export const RiskManagementPage: React.FC<RiskLotProps> = ({ onGlobalRefresh, on
     try {
       const nextBe = overrides?.auto_breakeven_enabled ?? autoBeEnabled;
       const nextTr = overrides?.trailing_stop_enabled ?? trailingEnabled;
+      const parsedTrigger = Number(beTriggerPct);
+      const parsedOffset = Number(beOffsetPts);
+      const parsedTrailDist = Number(trailingDistPts);
+      const parsedTrailStep = Number(trailingStepPts);
       const saved = await dbsApi.updatePositionProtection({
         auto_breakeven_enabled: nextBe,
-        breakeven_trigger_pct: Math.max(10, Math.min(95, Number(beTriggerPct) || 50)),
-        breakeven_offset_points: Math.max(0, Math.min(200, Number(beOffsetPts) || 5)),
+        breakeven_trigger_pct: Number.isFinite(parsedTrigger) ? Math.max(10, Math.min(95, parsedTrigger)) : 50,
+        // BUG-013: Preserve explicit 0 offset (do not coerce 0 -> 5 via ||)
+        breakeven_offset_points: Number.isFinite(parsedOffset) ? Math.max(0, Math.min(200, parsedOffset)) : 5,
         trailing_stop_enabled: nextTr,
-        trailing_distance_points: Math.max(20, Math.min(5000, Number(trailingDistPts) || 250)),
-        trailing_step_points: Math.max(5, Math.min(1000, Number(trailingStepPts) || 50)),
+        trailing_distance_points: Number.isFinite(parsedTrailDist) ? Math.max(20, Math.min(5000, parsedTrailDist)) : 250,
+        trailing_step_points: Number.isFinite(parsedTrailStep) ? Math.max(5, Math.min(1000, parsedTrailStep)) : 50,
       });
       setAutoBeEnabled(saved.auto_breakeven_enabled);
       setTrailingEnabled(saved.trailing_stop_enabled);
@@ -727,7 +732,7 @@ export const RiskManagementPage: React.FC<RiskLotProps> = ({ onGlobalRefresh, on
 
           <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[rgba(148,176,212,0.1)]">
             <p className="text-[11px] text-[#92A4BC]">
-              Pastikan MT5 EA v2.0.4 aktif di VPS agar perubahan Auto BE &amp; Trailing Stop diterima via heartbeat.
+              Pastikan MT5 EA v2.0.5 aktif di VPS agar perubahan Auto BE &amp; Trailing Stop diterima via heartbeat.
             </p>
             <Button
               variant="gold"

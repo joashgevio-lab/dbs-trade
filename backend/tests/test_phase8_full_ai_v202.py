@@ -840,7 +840,7 @@ def test_mql5_ea_v202_static_audit() -> None:
     ea_dir = repo_root / "mt5-ea"
     combined = "\n".join(p.read_text(encoding="utf-8") for p in ea_dir.rglob("*.mq*"))
 
-    assert 'DBS_EA_VERSION                 "2.0.4"' in combined
+    assert 'DBS_EA_VERSION                 "2.0.5"' in combined
     assert "InpAllowMarketExecution = false" in combined
     assert "ValidatePendingLimitCommand(" in combined
     assert "ValidateModifyPendingCommand(" in combined

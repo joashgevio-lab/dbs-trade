@@ -21,12 +21,16 @@ class BrokerSymbolSpec:
     leverage: int = 100
     stops_level_points: int = 0
     currency_conversion_rate: float = 1.0
+    margin_per_1_lot: float | None = None
+    account_currency: str = "USD"
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> BrokerSymbolSpec | None:
         if not data:
             return None
         try:
+            raw_mpl = data.get("margin_per_1_lot")
+            mpl = float(raw_mpl) if raw_mpl is not None and float(raw_mpl) > 0 else None
             return cls(
                 symbol=str(data["symbol"]),
                 digits=int(data["digits"]),
@@ -40,19 +44,28 @@ class BrokerSymbolSpec:
                 leverage=int(data.get("leverage", 100)),
                 stops_level_points=int(data.get("stops_level_points", 0)),
                 currency_conversion_rate=float(data.get("currency_conversion_rate", 1.0)),
+                margin_per_1_lot=mpl,
+                account_currency=str(data.get("account_currency") or "USD").upper(),
             )
         except (KeyError, TypeError, ValueError):
             return None
 
     def validate(self) -> list[str]:
         errs: list[str] = []
-        if self.point <= 0:
+        if not math.isfinite(self.point) or self.point <= 0:
             errs.append("BROKER_SPEC_INVALID_POINT")
-        if self.tick_size <= 0 or self.tick_value <= 0:
+        if not math.isfinite(self.tick_size) or not math.isfinite(self.tick_value) or self.tick_size <= 0 or self.tick_value <= 0:
             errs.append("BROKER_SPEC_MISSING_TICK_SPEC")
-        if self.contract_size <= 0:
+        if not math.isfinite(self.contract_size) or self.contract_size <= 0:
             errs.append("BROKER_SPEC_INVALID_CONTRACT_SIZE")
-        if self.volume_min <= 0 or self.volume_max < self.volume_min or self.volume_step <= 0:
+        if (
+            not math.isfinite(self.volume_min)
+            or not math.isfinite(self.volume_max)
+            or not math.isfinite(self.volume_step)
+            or self.volume_min <= 0
+            or self.volume_max < self.volume_min
+            or self.volume_step <= 0
+        ):
             errs.append("BROKER_SPEC_INVALID_VOLUME_LIMITS")
         if self.leverage <= 0:
             errs.append("BROKER_SPEC_INVALID_LEVERAGE")
@@ -76,7 +89,12 @@ def _is_valid_volume_step(volume: float, volume_min: float, volume_step: float) 
 
 
 def estimate_required_margin(entry_price: float, volume: float, spec: BrokerSymbolSpec) -> float:
-    notional = entry_price * spec.contract_size * volume * spec.currency_conversion_rate
+    # Prefer exact MT5 OrderCalcMargin(1.0 lot) in deposit currency (handles USDcent/USC & non-USD accurately — TRD-001)
+    if spec.margin_per_1_lot is not None and math.isfinite(spec.margin_per_1_lot) and spec.margin_per_1_lot > 0:
+        return round(spec.margin_per_1_lot * volume, 2)
+    # Fallback heuristic: scale USDcent (USC / CENT) accounts by 100 when EA has not yet synced margin_per_1_lot
+    cent_scale = 100.0 if spec.account_currency in ("USC", "CENT", "USCENT") and spec.currency_conversion_rate == 1.0 else 1.0
+    notional = entry_price * spec.contract_size * volume * spec.currency_conversion_rate * cent_scale
     return round(notional / max(spec.leverage, 1), 2)
 
 

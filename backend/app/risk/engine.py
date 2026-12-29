@@ -12,6 +12,7 @@ Supports five backend-enforced Risk Operating Modes:
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -442,9 +443,14 @@ class RiskEngine:
         _policy_enabled("allow_overnight")
         _policy_enabled("max_holding_minutes")
 
-        # 8. Mandatory Stop Loss, Take Profit, Pending Price Side & Broker Stops Level
+        # 8. Mandatory Stop Loss, Take Profit, Finite Sanity, Pending Price Side & Broker Stops Level
         sl_valid = True
-        if ctx.require_stop_loss and (ctx.stop_loss is None or ctx.stop_loss <= 0):
+        if not all(
+            math.isfinite(v) for v in (ctx.entry_price, ctx.stop_loss, ctx.take_profit)
+        ) or ctx.entry_price <= 0 or ctx.take_profit <= 0:
+            rejected.append("NON_FINITE_OR_NON_POSITIVE_PRICES")
+            sl_valid = False
+        elif ctx.require_stop_loss and (ctx.stop_loss is None or ctx.stop_loss <= 0):
             rejected.append("STOP_LOSS_MANDATORY")
             sl_valid = False
         elif ctx.direction == "BUY" and not (ctx.stop_loss < ctx.entry_price < ctx.take_profit):
@@ -454,17 +460,44 @@ class RiskEngine:
             rejected.append("INVALID_SELL_LIMIT_PRICE_GEOMETRY")
             sl_valid = False
 
-        # Ensure pending limit is strictly on valid limit side of current market quote
+        # Mandatory anti-hallucination sanity ceiling against live market quote (ALWAYS ACTIVE — AI-007)
+        if sl_valid:
+            live_ref = (
+                ctx.current_ask
+                if (ctx.direction == "BUY" and ctx.current_ask and ctx.current_ask > 0)
+                else (ctx.current_bid if (ctx.current_bid and ctx.current_bid > 0) else None)
+            )
+            if live_ref is not None and math.isfinite(live_ref) and live_ref > 0:
+                if abs(ctx.entry_price - live_ref) / live_ref > 0.15:
+                    rejected.append("ENTRY_PRICE_OUTSIDE_MARKET_SANITY_BOUNDS")
+                    sl_valid = False
+                if abs(ctx.take_profit - ctx.entry_price) / ctx.entry_price > 0.25:
+                    rejected.append("TAKE_PROFIT_OUTSIDE_MARKET_SANITY_BOUNDS")
+                    sl_valid = False
+                if abs(ctx.entry_price - ctx.stop_loss) / ctx.entry_price > 0.20:
+                    rejected.append("STOP_LOSS_OUTSIDE_MARKET_SANITY_BOUNDS")
+                    sl_valid = False
+
+        # Ensure pending limit is strictly on valid limit side + stops_level of current market quote (TRD-015)
+        min_stop_dist = (
+            ctx.broker_spec.stops_level_points * ctx.broker_spec.point
+            if (ctx.broker_spec and ctx.broker_spec.stops_level_points > 0)
+            else 0.0
+        )
         if sl_valid and ctx.order_type == "BUY_LIMIT" and ctx.current_ask is not None:
             if ctx.entry_price >= ctx.current_ask:
                 rejected.append(
                     f"BUY_LIMIT_PRICE_NOT_BELOW_ASK (entry={ctx.entry_price}, ask={ctx.current_ask})"
                 )
+            elif min_stop_dist > 0 and (ctx.current_ask - ctx.entry_price) < min_stop_dist:
+                rejected.append("BUY_LIMIT_CLOSER_THAN_BROKER_STOPS_LEVEL")
         if sl_valid and ctx.order_type == "SELL_LIMIT" and ctx.current_bid is not None:
             if ctx.entry_price <= ctx.current_bid:
                 rejected.append(
                     f"SELL_LIMIT_PRICE_NOT_ABOVE_BID (entry={ctx.entry_price}, bid={ctx.current_bid})"
                 )
+            elif min_stop_dist > 0 and (ctx.entry_price - ctx.current_bid) < min_stop_dist:
+                rejected.append("SELL_LIMIT_CLOSER_THAN_BROKER_STOPS_LEVEL")
 
         # Market execution requires live verified broker Bid/Ask (MANDATORY) + configurable slippage policy
         if sl_valid and is_market_order:

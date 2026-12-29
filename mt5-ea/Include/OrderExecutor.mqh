@@ -231,10 +231,18 @@ public:
       order_ticket_out = res.order;
       pos_ticket_out = (res.order > 0) ? res.order : res.deal;
 
-      if(sent && (retcode_out == TRADE_RETCODE_DONE || retcode_out == TRADE_RETCODE_PLACED))
+      // TRD-014 + SEC-005: Treat TRADE_RETCODE_DONE_PARTIAL (10010) as executed & resolve real DEAL_POSITION_ID
+      if(sent && (retcode_out == TRADE_RETCODE_DONE || retcode_out == TRADE_RETCODE_PLACED || retcode_out == TRADE_RETCODE_DONE_PARTIAL))
       {
+         if(res.deal > 0 && HistoryDealSelect(res.deal))
+         {
+            long real_pos_id = HistoryDealGetInteger(res.deal, DEAL_POSITION_ID);
+            if(real_pos_id > 0)
+               pos_ticket_out = (ulong)real_pos_id;
+         }
          store.MarkExecuted(cmd.command_id);
-         if(StringLen(message_out) == 0) message_out = "MARKET_ORDER_EXECUTED";
+         if(StringLen(message_out) == 0)
+            message_out = (retcode_out == TRADE_RETCODE_DONE_PARTIAL) ? "MARKET_ORDER_PARTIAL_EXECUTED" : "MARKET_ORDER_EXECUTED";
          return true;
       }
       if(StringLen(message_out) == 0) message_out = "MARKET_ORDER_REJECTED";
@@ -244,6 +252,7 @@ public:
    bool CancelPendingOrdersForSymbol(const string symbol, uint &retcode_out, string &message_out)
    {
       bool ok = true;
+      int cancelled_count = 0;
       retcode_out = TRADE_RETCODE_DONE;
       message_out = "CANCELLED";
       for(int i = OrdersTotal() - 1; i >= 0; i--)
@@ -252,13 +261,25 @@ public:
          if(ticket == 0) continue;
          if(OrderGetString(ORDER_SYMBOL) == symbol && OrderGetInteger(ORDER_MAGIC) == InpMagicNumber)
          {
-            if(!m_trade.OrderDelete(ticket))
+            bool del_ok = m_trade.OrderDelete(ticket);
+            uint rc = m_trade.ResultRetcode();
+            if(!del_ok || (rc != TRADE_RETCODE_DONE && rc != TRADE_RETCODE_PLACED))
             {
                ok = false;
-               retcode_out = m_trade.ResultRetcode();
+               retcode_out = rc;
                message_out = m_trade.ResultRetcodeDescription();
             }
+            else
+            {
+               cancelled_count++;
+            }
          }
+      }
+      if(ok && cancelled_count == 0)
+      {
+         retcode_out = TRADE_RETCODE_REJECT;
+         message_out = "NO_MATCHING_PENDING_ORDER";
+         return false;
       }
       return ok;
    }
@@ -266,7 +287,11 @@ public:
    bool CloseOpenPositionsForSymbol(const string symbol, uint &retcode_out, string &message_out)
    {
       // Only invoked on explicit user-confirmed Emergency Stop close command from backend!
+      // TRD-005: Always set broker-compatible filling mode & slippage deviation before PositionClose()
+      m_trade.SetTypeFilling(ResolveFillingMode(symbol));
+      m_trade.SetDeviationInPoints(50);
       bool ok = true;
+      int closed_count = 0;
       retcode_out = TRADE_RETCODE_DONE;
       message_out = "CLOSED";
       for(int i = PositionsTotal() - 1; i >= 0; i--)
@@ -275,13 +300,23 @@ public:
          if(ticket == 0) continue;
          if(PositionGetString(POSITION_SYMBOL) == symbol && PositionGetInteger(POSITION_MAGIC) == InpMagicNumber)
          {
-            if(!m_trade.PositionClose(ticket))
+            bool close_ok = m_trade.PositionClose(ticket);
+            uint rc = m_trade.ResultRetcode();
+            if(!close_ok || (rc != TRADE_RETCODE_DONE && rc != TRADE_RETCODE_DONE_PARTIAL && rc != TRADE_RETCODE_PLACED))
             {
                ok = false;
-               retcode_out = m_trade.ResultRetcode();
+               retcode_out = rc;
                message_out = m_trade.ResultRetcodeDescription();
             }
+            else
+            {
+               closed_count++;
+            }
          }
+      }
+      if(ok && closed_count == 0)
+      {
+         message_out = "NO_OPEN_POSITION_FOUND";
       }
       return ok;
    }
@@ -307,6 +342,7 @@ public:
       long stops_pts = SymbolInfoInteger(symbol, SYMBOL_TRADE_STOPS_LEVEL);
       long freeze_pts = SymbolInfoInteger(symbol, SYMBOL_TRADE_FREEZE_LEVEL);
       double min_dist = (double)MathMax(stops_pts, freeze_pts) * point;
+      double freeze_dist = (double)freeze_pts * point;
       double bid = SymbolInfoDouble(symbol, SYMBOL_BID);
       double ask = SymbolInfoDouble(symbol, SYMBOL_ASK);
       if(bid <= 0 || ask <= 0) return;
@@ -323,6 +359,14 @@ public:
          double open_px = PositionGetDouble(POSITION_PRICE_OPEN);
          double cur_sl  = PositionGetDouble(POSITION_SL);
          double cur_tp  = PositionGetDouble(POSITION_TP);
+         double ref_px  = (pos_type == POSITION_TYPE_BUY) ? bid : ask;
+         // TRD-008: Respect broker FREEZE_LEVEL on existing SL/TP before modifying position
+         if(freeze_dist > 0.0)
+         {
+            if((cur_sl > 0.0 && MathAbs(ref_px - cur_sl) < freeze_dist)
+               || (cur_tp > 0.0 && MathAbs(ref_px - cur_tp) < freeze_dist))
+               continue;
+         }
          double best_sl = cur_sl;
          string reason  = "";
 
@@ -387,7 +431,7 @@ public:
 
          if(StringLen(reason) > 0 && MathAbs(best_sl - cur_sl) >= (point * 0.5))
          {
-            if(m_trade.PositionModify(ticket, best_sl, cur_tp))
+            if(m_trade.PositionModify(ticket, best_sl, cur_tp) && m_trade.ResultRetcode() == TRADE_RETCODE_DONE)
             {
                PrintFormat(
                   "[DBS TRADE] %s updated SL on position #%I64u: %.2f -> %.2f (TP=%.2f)",

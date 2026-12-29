@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
-import { Lock, Server, Settings as SettingsIcon, ShieldCheck, Trash2, User } from 'lucide-react';
+import { Lock, PlusCircle, Server, Settings as SettingsIcon, ShieldAlert, ShieldCheck, Trash2, User } from 'lucide-react';
 import { dbsApi, getApiBaseUrl, setApiBaseUrl } from '../api/client';
-import type { UserProfile } from '../types/api';
+import type { DashboardData, UserProfile } from '../types/api';
 import {
   Button,
   ConfirmModal,
@@ -10,6 +10,7 @@ import {
   HeroBanner,
   SectionHeader,
   SegmentedTabs,
+  SelectInput,
   StatusPill,
   SurfaceCard,
   TextInput,
@@ -17,10 +18,13 @@ import {
 
 export const SettingsPage: React.FC<{
   user: UserProfile;
+  dashboard?: DashboardData | null;
   initialTab?: 'general' | 'security';
   onUserUpdated: (u: UserProfile) => void;
+  onGlobalRefresh?: () => void;
+  onServerUrlChanged?: () => void;
   onNotify: (m: string, err?: boolean) => void;
-}> = ({ user, initialTab = 'general', onUserUpdated, onNotify }) => {
+}> = ({ user, dashboard = null, initialTab = 'general', onUserUpdated, onGlobalRefresh, onServerUrlChanged, onNotify }) => {
   const [tab, setTab] = useState<'general' | 'security'>(initialTab);
   const [fullName, setFullName] = useState(user.full_name);
   const [timezone, setTimezone] = useState(user.timezone);
@@ -30,6 +34,18 @@ export const SettingsPage: React.FC<{
   const [savingProfile, setSavingProfile] = useState(false);
   const [revokeTarget, setRevokeTarget] = useState<Record<string, unknown> | null>(null);
   const [revoking, setRevoking] = useState(false);
+
+  // BUG-010: Broker Account onboarding & LIVE activation controls
+  const [acctLabel, setAcctLabel] = useState('MT5 Primary Account');
+  const [brokerName, setBrokerName] = useState('');
+  const [acctNumber, setAcctNumber] = useState('');
+  const [serverName, setServerName] = useState('');
+  const [acctEnv, setAcctEnv] = useState<'DEMO' | 'LIVE'>('DEMO');
+  const [acctSymbol, setAcctSymbol] = useState('XAUUSD');
+  const [creatingAcct, setCreatingAcct] = useState(false);
+  const [liveAck, setLiveAck] = useState(false);
+  const [livePhrase, setLivePhrase] = useState('');
+  const [activatingLive, setActivatingLive] = useState(false);
 
   useEffect(() => {
     setTab(initialTab);
@@ -61,10 +77,60 @@ export const SettingsPage: React.FC<{
 
   const handleSaveServerUrl = () => {
     try {
-      setApiBaseUrl(serverUrl);
-      onNotify('Endpoint API HTTPS diperbarui.');
+      const changed = setApiBaseUrl(serverUrl);
+      if (changed) {
+        onNotify('Endpoint API HTTPS diubah. Sesi dibersihkan — silakan login kembali ke server baru.');
+        onServerUrlChanged?.();
+      } else {
+        onNotify('Endpoint API HTTPS sudah sesuai.');
+      }
     } catch (err) {
       onNotify((err as Error).message || 'URL backend tidak valid.', true);
+    }
+  };
+
+  const handleCreateAccount = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (creatingAcct) return;
+    setCreatingAcct(true);
+    try {
+      await dbsApi.createAccount({
+        label: acctLabel.trim(),
+        broker_name: brokerName.trim(),
+        account_number: acctNumber.trim(),
+        server_name: serverName.trim(),
+        environment: acctEnv,
+        active_symbol: acctSymbol.trim().toUpperCase() || 'XAUUSD',
+      });
+      onNotify('Akun broker MT5 berhasil ditambahkan. Buka VPS/MT5 Monitor untuk membuat kredensial EA.');
+      setBrokerName('');
+      setAcctNumber('');
+      setServerName('');
+      onGlobalRefresh?.();
+    } catch (err) {
+      onNotify((err as Error).message, true);
+    } finally {
+      setCreatingAcct(false);
+    }
+  };
+
+  const handleActivateLive = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!dashboard?.account_id || activatingLive) return;
+    setActivatingLive(true);
+    try {
+      await dbsApi.activateLiveAccount(dashboard.account_id, {
+        confirm_live_risk_acknowledgement: liveAck,
+        confirmation_phrase: livePhrase.trim(),
+      });
+      setLivePhrase('');
+      setLiveAck(false);
+      onNotify('LIVE Trading telah diaktifkan secara eksplisit di backend.');
+      onGlobalRefresh?.();
+    } catch (err) {
+      onNotify((err as Error).message, true);
+    } finally {
+      setActivatingLive(false);
     }
   };
 
@@ -156,7 +222,7 @@ export const SettingsPage: React.FC<{
               <p>
                 Product:{' '}
                 <strong className="text-[#EEF3F9]">
-                  DBS TRADE Institutional Control Center PRO v2.1.0
+                  DBS TRADE Institutional Control Center PRO v2.1.1
                 </strong>
               </p>
               <p>
@@ -170,6 +236,98 @@ export const SettingsPage: React.FC<{
                 <strong className="text-[#1ED3D4]">Single Active Trade Cycle Lock</strong>
               </p>
             </div>
+          </SurfaceCard>
+
+          {/* BUG-010: Broker Account Onboarding & LIVE Activation */}
+          <SurfaceCard padding="lg" className="lg:col-span-2 space-y-4">
+            <SectionHeader
+              icon={<PlusCircle className="h-4 w-4" />}
+              title="Akun Broker MT5 & Aktivasi LIVE Trading"
+              subtitle="Tambahkan akun MT5 baru atau aktifkan mode LIVE secara eksplisit dengan frasa konfirmasi risiko."
+              right={
+                dashboard?.has_account && (
+                  <StatusPill tone={dashboard.live_trading_enabled ? 'negative' : 'teal'}>
+                    {dashboard.environment} {dashboard.live_trading_enabled ? '• LIVE AKTIF' : '• SAFE DEMO'}
+                  </StatusPill>
+                )
+              }
+            />
+
+            {!dashboard?.has_account ? (
+              <form onSubmit={handleCreateAccount} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                <div>
+                  <FieldLabel>Label Akun</FieldLabel>
+                  <TextInput value={acctLabel} onChange={(e) => setAcctLabel(e.target.value)} required minLength={2} />
+                </div>
+                <div>
+                  <FieldLabel>Nama Broker</FieldLabel>
+                  <TextInput value={brokerName} onChange={(e) => setBrokerName(e.target.value)} placeholder="Contoh: Exness / Valetax" required minLength={2} />
+                </div>
+                <div>
+                  <FieldLabel>Nomor Akun MT5</FieldLabel>
+                  <TextInput mono value={acctNumber} onChange={(e) => setAcctNumber(e.target.value)} placeholder="12345678" required minLength={2} />
+                </div>
+                <div>
+                  <FieldLabel>Nama Server MT5</FieldLabel>
+                  <TextInput mono value={serverName} onChange={(e) => setServerName(e.target.value)} placeholder="Broker-Demo01" required minLength={2} />
+                </div>
+                <div>
+                  <FieldLabel>Environment</FieldLabel>
+                  <SelectInput value={acctEnv} onChange={(e) => setAcctEnv(e.target.value as 'DEMO' | 'LIVE')}>
+                    <option value="DEMO">DEMO (Recommended)</option>
+                    <option value="LIVE">LIVE</option>
+                  </SelectInput>
+                </div>
+                <div>
+                  <FieldLabel>Simbol Utama</FieldLabel>
+                  <TextInput mono value={acctSymbol} onChange={(e) => setAcctSymbol(e.target.value)} placeholder="XAUUSD" required />
+                </div>
+                <div className="sm:col-span-2 lg:col-span-3">
+                  <Button type="submit" variant="gold" size="sm" loading={creatingAcct}>
+                    Simpan &amp; Buat Akun Broker MT5
+                  </Button>
+                </div>
+              </form>
+            ) : !dashboard.live_trading_enabled ? (
+              <form onSubmit={handleActivateLive} className="space-y-3 rounded-xl border border-[#F0525A]/45 bg-[#F0525A]/8 p-3.5">
+                <div className="flex items-center gap-2 text-xs font-bold text-[#F0525A]">
+                  <ShieldAlert className="h-4 w-4 shrink-0" />
+                  <span>Aktivasi Akun LIVE Trading (Memerlukan Konfirmasi Risiko Eksplisit)</span>
+                </div>
+                <label className="flex items-start gap-2 text-xs text-[#EEF3F9] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={liveAck}
+                    onChange={(e) => setLiveAck(e.target.checked)}
+                    className="mt-0.5 accent-[#F0525A]"
+                  />
+                  <span>Saya memahami seluruh risiko trading pada akun LIVE menggunakan dana riil di MT5.</span>
+                </label>
+                <div className="flex flex-wrap gap-2 items-center">
+                  <div className="flex-1 min-w-[220px]">
+                    <TextInput
+                      mono
+                      value={livePhrase}
+                      onChange={(e) => setLivePhrase(e.target.value)}
+                      placeholder="Ketik persis: ENABLE LIVE DBS TRADE"
+                    />
+                  </div>
+                  <Button
+                    type="submit"
+                    variant="danger"
+                    size="sm"
+                    loading={activatingLive}
+                    disabled={!liveAck || livePhrase.trim().toUpperCase() !== 'ENABLE LIVE DBS TRADE'}
+                  >
+                    Aktifkan LIVE Trading
+                  </Button>
+                </div>
+              </form>
+            ) : (
+              <p className="text-xs text-[#16C784]">
+                Akun broker aktif ({dashboard.active_symbol}) telah terkonfirmasi untuk LIVE Trading.
+              </p>
+            )}
           </SurfaceCard>
         </div>
       )}

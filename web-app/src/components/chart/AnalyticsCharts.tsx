@@ -28,23 +28,31 @@ export const EquityCurveChart: React.FC<{
   const plotH = height - padY * 2;
 
   const vals = points.map((p) => p.value);
-  const minVal = Math.min(0, ...vals);
-  const maxVal = Math.max(0, ...vals);
+  const rawMin = Math.min(...vals);
+  const rawMax = Math.max(...vals);
+  // BUG-024: Auto-scale Y-axis around actual equity range (e.g. $10,000 backtest balance) instead of squashing to 0
+  const crossesZero = rawMin <= 0 && rawMax >= 0;
+  const rawSpan = Math.max(1, rawMax - rawMin);
+  const padVal = rawSpan * 0.08;
+  const minVal = crossesZero ? Math.min(0, rawMin - padVal) : rawMin - padVal;
+  const maxVal = crossesZero ? Math.max(0, rawMax + padVal) : rawMax + padVal;
   const span = Math.max(1, maxVal - minVal);
 
   const toX = (idx: number) =>
     points.length === 1 ? padX + plotW / 2 : padX + (idx / (points.length - 1)) * plotW;
   const toY = (v: number) => padY + plotH - ((v - minVal) / span) * plotH;
 
+  const firstVal = vals[0];
   const lastVal = vals[vals.length - 1];
-  const isPos = lastVal >= 0;
+  const isPos = crossesZero ? lastVal >= 0 : lastVal >= firstVal;
   const strokeColor = isPos ? '#16C784' : '#F0525A';
   const gradId = isPos ? 'dbsEqPos' : 'dbsEqNeg';
 
   const lineCoords = points.map((p, i) => `${toX(i).toFixed(1)},${toY(p.value).toFixed(1)}`);
   const linePath = `M ${lineCoords.join(' L ')}`;
   const areaPath = `${linePath} L ${toX(points.length - 1).toFixed(1)},${toY(minVal).toFixed(1)} L ${toX(0).toFixed(1)},${toY(minVal).toFixed(1)} Z`;
-  const zeroY = toY(0);
+  const baselineVal = crossesZero ? 0 : firstVal;
+  const zeroY = toY(baselineVal);
 
   const yTicks = [maxVal, (maxVal + minVal) / 2, minVal];
 

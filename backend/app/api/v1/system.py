@@ -1,28 +1,39 @@
-"""System health, audit logs, notifications, and WebSocket router."""
+"""System health, audit logs, notifications, and hardened WebSocket router."""
 
 from __future__ import annotations
 
+import logging
 from datetime import UTC, datetime
 from typing import Any
 
 import jwt
 from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect, status
-from sqlalchemy import delete, select, text
+from fastapi.responses import JSONResponse
+from sqlalchemy import delete, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.dependencies import get_current_user
 from app.core.config import get_settings
 from app.core.rate_limit import ws_ticket_store
 from app.core.security import decode_access_token
-from app.database.session import get_db
+from app.database.session import AsyncSessionLocal, get_db
 from app.models.entities import AuditLog, Notification, SessionRecord, User
 from app.monitoring.ws_hub import ws_hub
 
+logger = logging.getLogger(__name__)
 router = APIRouter(tags=["System & Monitoring"])
+
+_MAX_WS_MESSAGE_BYTES = 4096
+
+
+def _ensure_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
 
 
 @router.get("/system/health")
-async def system_health(db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+async def system_health(db: AsyncSession = Depends(get_db)) -> JSONResponse:
     settings = get_settings()
     db_ok = False
     try:
@@ -31,7 +42,7 @@ async def system_health(db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
     except Exception:
         db_ok = False
 
-    return {
+    payload: dict[str, Any] = {
         "app_name": settings.app_name,
         "version": settings.app_version,
         "environment": settings.env,
@@ -44,6 +55,10 @@ async def system_health(db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
             "market_order_enabled": False,
         },
     }
+    return JSONResponse(
+        content=payload,
+        status_code=status.HTTP_200_OK if db_ok else status.HTTP_503_SERVICE_UNAVAILABLE,
+    )
 
 
 @router.get("/audit-logs")
@@ -113,17 +128,15 @@ async def mark_all_notifications_read(
 ) -> dict[str, Any]:
     now = datetime.now(UTC)
     res = await db.execute(
-        select(Notification).where(
+        update(Notification)
+        .where(
             Notification.user_id == current_user.id,
             Notification.is_read.is_(False),
         )
+        .values(is_read=True, read_at=now)
     )
-    rows = res.scalars().all()
-    for n in rows:
-        n.is_read = True
-        n.read_at = now
     await db.commit()
-    return {"status": "ok", "marked_read": len(rows)}
+    return {"status": "ok", "marked_read": int(getattr(res, "rowcount", 0) or 0)}
 
 
 @router.post("/notifications/{notification_id}/read")
@@ -176,29 +189,42 @@ async def clear_all_notifications(
         delete(Notification).where(Notification.user_id == current_user.id)
     )
     await db.commit()
-    return {"status": "ok", "deleted": int(res.rowcount or 0)}
+    return {"status": "ok", "deleted": int(getattr(res, "rowcount", 0) or 0)}
 
 
 @router.websocket("/ws")
 async def websocket_endpoint(
     websocket: WebSocket,
     ticket: str = Query(default=""),
-    db: AsyncSession = Depends(get_db),
 ) -> None:
     """Authenticated WebSocket stream.
 
-    DBS-SEC-014 hardening:
+    Hardening (DBS-SEC-014 + SEC-001 + SEC-013):
+    - Validates HTTP Origin header against DBS_ALLOWED_ORIGINS when present.
     - Rejects raw JWTs in URL query string (?token=...).
     - Accepts single-use ?ticket=... (from POST /auth/ws-ticket) OR Authorization: Bearer header.
-    - Verifies SessionRecord.revoked_at IS NULL and User.is_active IS True against DB.
+    - Authenticates inside a short-lived DB session that closes BEFORE entering the WS loop
+      (eliminates IDLE IN TRANSACTION SQLAlchemy connection pool exhaustion).
+    - Verifies SessionRecord.revoked_at IS NULL, expires_at > now, and User.is_active IS True.
+    - Guarantees ws_hub.disconnect() inside finally: and enforces inbound frame size limits.
     """
-    user_id: str | None = None
-    session_id: str | None = None
+    settings = get_settings()
+
+    # Validate Origin header if sent by browser (CORSMiddleware does not guard WebSockets)
+    origin = (websocket.headers.get("origin") or "").strip().rstrip("/")
+    if origin:
+        allowed_origins = {o.rstrip("/") for o in settings.cors_origins_list}
+        if "*" not in allowed_origins and origin not in allowed_origins:
+            await websocket.close(code=4403)
+            return
 
     # Reject legacy raw JWT query parameter to prevent token leakage in proxy/browser logs
     if websocket.query_params.get("token"):
         await websocket.close(code=4401)
         return
+
+    user_id: str | None = None
+    session_id: str | None = None
 
     if ticket:
         consumed = ws_ticket_store.consume(ticket.strip())
@@ -224,20 +250,31 @@ async def websocket_endpoint(
         await websocket.close(code=4401)
         return
 
-    # Verify session has not been revoked and user is active
-    sess_res = await db.execute(
-        select(SessionRecord).where(
-            SessionRecord.id == session_id,
-            SessionRecord.user_id == user_id,
+    # Short-lived DB verification — connection is returned to pool BEFORE accepting WS stream (SEC-001)
+    now = datetime.now(UTC)
+    async with AsyncSessionLocal() as db:
+        sess_res = await db.execute(
+            select(SessionRecord).where(
+                SessionRecord.id == session_id,
+                SessionRecord.user_id == user_id,
+            )
         )
-    )
-    sess = sess_res.scalar_one_or_none()
-    user_obj = await db.get(User, user_id)
-    if sess is None or sess.revoked_at is not None or user_obj is None or not user_obj.is_active:
-        await websocket.close(code=4401)
+        sess = sess_res.scalar_one_or_none()
+        user_obj = await db.get(User, user_id)
+        if (
+            sess is None
+            or sess.revoked_at is not None
+            or _ensure_utc(sess.expires_at) <= now
+            or user_obj is None
+            or not user_obj.is_active
+        ):
+            await websocket.close(code=4401)
+            return
+
+    connected = await ws_hub.connect(user_id, websocket, session_id=session_id)
+    if not connected:
         return
 
-    await ws_hub.connect(user_id, websocket)
     try:
         await websocket.send_json(
             {
@@ -249,7 +286,14 @@ async def websocket_endpoint(
         )
         while True:
             msg = await websocket.receive_text()
+            if len(msg.encode("utf-8")) > _MAX_WS_MESSAGE_BYTES:
+                await websocket.close(code=1009)
+                return
             if msg == "ping":
                 await websocket.send_text("pong")
     except WebSocketDisconnect:
+        pass
+    except Exception:
+        logger.debug("WebSocket connection closed abnormally for user=%s", user_id)
+    finally:
         ws_hub.disconnect(user_id, websocket)

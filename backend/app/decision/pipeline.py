@@ -21,6 +21,7 @@ from app.ai.schemas import (
     PendingReanalysisResponse,
 )
 from app.audit.service import record_audit
+from app.core.rate_limit import ai_analysis_lock
 from app.decision.market_context import build_full_ai_market_context
 from app.lot.calculator import BrokerSymbolSpec
 from app.market_data.validator import Candle, filter_closed_candles
@@ -47,6 +48,7 @@ from app.risk.engine import (
     resolve_effective_risk_config,
     risk_engine,
 )
+from app.risk.metrics import compute_account_risk_metrics, is_ea_online_and_fresh
 from app.strategies.builder.engine import CandidateSetup, evaluate_strategy_setup
 from app.strategies.modes import ModeConfig
 from app.trade_cycle.manager import CycleState, trade_cycle_manager
@@ -211,6 +213,15 @@ async def run_decision_pipeline(
         )
 
     # Step 11: Run Independent Risk Engine (Final Authority; Manual Lot strictly from LotSetting, NEVER from AI!)
+    eval_now = now_utc or datetime.now(UTC)
+    if daily_loss_pct == 0.0 and weekly_loss_pct == 0.0 and drawdown_pct == 0.0 and consecutive_losses == 0:
+        rm = await compute_account_risk_metrics(
+            db, broker_account_id=account.id, latest_snapshot=latest_snapshot, now_utc=eval_now
+        )
+        daily_loss_pct = rm.daily_loss_pct
+        weekly_loss_pct = rm.weekly_loss_pct
+        drawdown_pct = rm.drawdown_pct
+        consecutive_losses = rm.consecutive_losses
     broker_spec = BrokerSymbolSpec.from_dict(account.symbol_specs_json)
     risk_ctx = RiskInputContext(
         environment=account.environment,
@@ -218,7 +229,7 @@ async def run_decision_pipeline(
         live_trading_enabled=account.live_trading_enabled,
         live_risk_confirmed=account.live_risk_confirmed_at is not None,
         emergency_stop_active=account.emergency_stop_active,
-        ea_online=bool(mt5_conn and mt5_conn.connection_status == "ONLINE"),
+        ea_online=is_ea_online_and_fresh(mt5_conn, now_utc=eval_now),
         reconciliation_ok=bool(mt5_conn and mt5_conn.reconciliation_status == "OK"),
         order_type=setup.order_type,
         direction=setup.direction,
@@ -480,6 +491,64 @@ async def run_full_ai_decision_pipeline(
             reason="AI Center dinonaktifkan oleh pengguna (AI Aktif: OFF). 0 token terpakai.",
         )
 
+    # Prevent duplicate concurrent LLM calls for the same account (AI-009)
+    lock_token = ai_analysis_lock.acquire(account.id)
+    if lock_token is None:
+        return FullAIPipelineOutcome(
+            status="ANALYSIS_IN_PROGRESS",
+            correlation_id=corr_id,
+            ai_called=False,
+            reason="Analisis AI untuk akun ini sedang berjalan. Menunggu selesai (0 token).",
+        )
+    try:
+        return await _run_full_ai_decision_pipeline_locked(
+            db,
+            corr_id=corr_id,
+            now=now,
+            account=account,
+            mt5_conn=mt5_conn,
+            latest_snapshot=latest_snapshot,
+            risk_setting=risk_setting,
+            lot_setting=lot_setting,
+            mode_config=mode_config,
+            candles_by_tf=candles_by_tf,
+            min_ai_confidence=min_ai_confidence,
+            daily_loss_pct=daily_loss_pct,
+            weekly_loss_pct=weekly_loss_pct,
+            drawdown_pct=drawdown_pct,
+            consecutive_losses=consecutive_losses,
+            trigger_reason=trigger_reason,
+            require_scanner_prefilter=require_scanner_prefilter,
+            adapter_override=adapter_override,
+            now_utc=now_utc,
+        )
+    finally:
+        ai_analysis_lock.release(account.id, lock_token)
+
+
+async def _run_full_ai_decision_pipeline_locked(
+    db: AsyncSession,
+    *,
+    corr_id: str,
+    now: datetime,
+    account: BrokerAccount,
+    mt5_conn: MT5Connection | None,
+    latest_snapshot: AccountSnapshot | None,
+    risk_setting: RiskSetting | None,
+    lot_setting: LotSetting | None,
+    mode_config: ModeConfig,
+    candles_by_tf: dict[str, list[Candle]],
+    min_ai_confidence: float | None = None,
+    daily_loss_pct: float = 0.0,
+    weekly_loss_pct: float = 0.0,
+    drawdown_pct: float = 0.0,
+    consecutive_losses: int = 0,
+    trigger_reason: str = "M5_CLOSED_CANDLE",
+    require_scanner_prefilter: bool = False,
+    adapter_override: AIProviderAdapter | None = None,
+    now_utc: datetime | None = None,
+) -> FullAIPipelineOutcome:
+
     # 1. Single Active Trade Cycle Lock + Active Open Position check FIRST
     #    Guarantees AI NEVER analyzes or opens another trade until any open position is fully closed.
     existing_lock = await trade_cycle_manager.get_active_cycle(db, account.id)
@@ -658,27 +727,34 @@ async def run_full_ai_decision_pipeline(
             reason=f"AI confidence {ai_resp.confidence:.1f} below threshold {effective_min_confidence:.1f}",
         )
 
-    # 5. Acquire persistent Single Active Trade Cycle Lock
-    # If Direct Market Execution is ON in live mode and the LLM still emitted BUY_LIMIT/SELL_LIMIT,
-    # automatically convert it to BUY_NOW/SELL_NOW at live Ask/Bid when SL/TP geometry is valid.
-    if (
-        adapter_override is None
-        and allow_mkt
-        and ai_resp.decision in (FullAIDecisionEnum.BUY_LIMIT, FullAIDecisionEnum.SELL_LIMIT)
-        and latest_snapshot is not None
-    ):
-        is_buy_lim = ai_resp.decision == FullAIDecisionEnum.BUY_LIMIT
-        live_q = latest_snapshot.current_ask if is_buy_lim else latest_snapshot.current_bid
-        if live_q and live_q > 0:
-            if is_buy_lim and (ai_resp.stop_loss or 0) < live_q < (ai_resp.take_profit or 0):
-                ai_resp.decision = FullAIDecisionEnum.BUY_NOW
-                ai_resp.entry_price = live_q
-            elif (not is_buy_lim) and (ai_resp.take_profit or 0) < live_q < (ai_resp.stop_loss or 0):
-                ai_resp.decision = FullAIDecisionEnum.SELL_NOW
-                ai_resp.entry_price = live_q
-
+    # 5. Acquire persistent Single Active Trade Cycle Lock (NO silent Limit->Market mutation — AI-004)
     direction = "BUY" if ai_resp.decision in (FullAIDecisionEnum.BUY_LIMIT, FullAIDecisionEnum.BUY_NOW) else "SELL"
     order_type = ai_resp.decision.value
+    # Recompute post-LLM clock & fetch freshest MT5 snapshot BEFORE Risk Engine evaluation (AI-003, AI-008)
+    eval_now = now_utc or datetime.now(UTC)
+    fresh_snap_res = await db.execute(
+        select(AccountSnapshot)
+        .where(AccountSnapshot.broker_account_id == account.id)
+        .order_by(AccountSnapshot.created_at.desc())
+        .limit(1)
+    )
+    db_fresh_snap = fresh_snap_res.scalar_one_or_none()
+    if db_fresh_snap is not None and (
+        latest_snapshot is None
+        or (db_fresh_snap.id != latest_snapshot.id and db_fresh_snap.created_at >= latest_snapshot.created_at)
+    ):
+        latest_snapshot = db_fresh_snap
+        if latest_snapshot.current_spread_points is not None:
+            spread = latest_snapshot.current_spread_points
+
+    if daily_loss_pct == 0.0 and weekly_loss_pct == 0.0 and drawdown_pct == 0.0 and consecutive_losses == 0:
+        rm = await compute_account_risk_metrics(
+            db, broker_account_id=account.id, latest_snapshot=latest_snapshot, now_utc=eval_now
+        )
+        daily_loss_pct = rm.daily_loss_pct
+        weekly_loss_pct = rm.weekly_loss_pct
+        drawdown_pct = rm.drawdown_pct
+        consecutive_losses = rm.consecutive_losses
     entry_thesis = {
         "correlation_id": corr_id,
         "decision": ai_resp.decision.value,
@@ -724,7 +800,7 @@ async def run_full_ai_decision_pipeline(
         live_trading_enabled=account.live_trading_enabled,
         live_risk_confirmed=account.live_risk_confirmed_at is not None,
         emergency_stop_active=account.emergency_stop_active,
-        ea_online=bool(mt5_conn and mt5_conn.connection_status == "ONLINE"),
+        ea_online=is_ea_online_and_fresh(mt5_conn, now_utc=eval_now),
         reconciliation_ok=bool(mt5_conn and mt5_conn.reconciliation_status == "OK"),
         order_type=order_type,
         direction=direction,
@@ -771,7 +847,7 @@ async def run_full_ai_decision_pipeline(
         risk_mode=risk_setting.risk_mode if risk_setting else RiskOperatingMode.PROTECTED.value,
         parameter_states=dict(risk_setting.parameter_states_json or {}) if risk_setting else {},
         off_acknowledged=bool(risk_setting and risk_setting.off_acknowledged),
-        now_utc=now,
+        now_utc=eval_now,
     )
 
     risk_dec = risk_engine.evaluate(risk_ctx)
@@ -876,29 +952,13 @@ async def run_full_ai_decision_pipeline(
             expiry_minutes=mode_config.pending_order_expiry_minutes,
         )
     else:
-        # Refresh reference market price from latest MT5 snapshot so AI thinking latency
-        # does not cause false slippage rejection in MT5 EA BrokerValidator.
-        mkt_ref_price = ai_resp.entry_price or 0.0
-        fresh_snap_res = await db.execute(
-            select(AccountSnapshot)
-            .where(AccountSnapshot.broker_account_id == account.id)
-            .order_by(AccountSnapshot.created_at.desc())
-            .limit(1)
-        )
-        fresh_snap = fresh_snap_res.scalar_one_or_none()
-        if fresh_snap is not None:
-            fresh_quote = fresh_snap.current_ask if order_type == "BUY_NOW" else fresh_snap.current_bid
-            if fresh_quote and fresh_quote > 0:
-                if order_type == "BUY_NOW" and (ai_resp.stop_loss or 0) < fresh_quote < (ai_resp.take_profit or 0):
-                    mkt_ref_price = fresh_quote
-                elif order_type == "SELL_NOW" and (ai_resp.take_profit or 0) < fresh_quote < (ai_resp.stop_loss or 0):
-                    mkt_ref_price = fresh_quote
+        # Never mutate entry_price after Risk Engine approval (AI-003): keep validated ai_resp.entry_price
         cmd = await trade_cycle_manager.create_idempotent_market_command(
             db,
             cycle=cycle,
             order_type=order_type,
             volume=risk_dec.lot_result.calculated_lot,
-            entry_price=mkt_ref_price,
+            entry_price=ai_resp.entry_price or 0.0,
             stop_loss=ai_resp.stop_loss or 0.0,
             take_profit=ai_resp.take_profit or 0.0,
             deviation_points=int(account.max_market_slippage_points),
@@ -958,6 +1018,14 @@ async def run_pending_order_reanalysis(
     """
     corr_id = f"pre_{uuid.uuid4().hex[:16]}"
     now = now_utc or datetime.now(UTC)
+
+    if not getattr(account, "ai_enabled", True):
+        return PendingReanalysisOutcome(
+            status="AI_PAUSED",
+            correlation_id=corr_id,
+            ai_called=False,
+            reason="AI Center sedang dinonaktifkan (AI Aktif: OFF). 0 token terpakai.",
+        )
 
     cycle = await trade_cycle_manager.get_active_cycle(db, account.id)
     if cycle is None or cycle.state != CycleState.ORDER_PENDING.value:
@@ -1113,7 +1181,12 @@ async def run_pending_order_reanalysis(
                 candles_by_tf.get("M5") or candles_by_tf.get("M15") or [],
                 allow_intrabar_risky=False,
             )
-            latest_bar_ts = m5_bars[-1].time_utc if m5_bars else now
+            # Fail-closed (None) if candles are missing — NEVER fabricate current timestamp (AI-008)
+            latest_bar_ts = m5_bars[-1].time_utc if m5_bars else None
+            eval_now = now_utc or datetime.now(UTC)
+            rm = await compute_account_risk_metrics(
+                db, broker_account_id=account.id, latest_snapshot=latest_snapshot, now_utc=eval_now
+            )
             prop_ot = re_resp.proposed_order_type
             prop_dir = "BUY" if prop_ot in ("BUY_LIMIT", "BUY_NOW") else "SELL"
             risk_ctx = RiskInputContext(
@@ -1122,8 +1195,8 @@ async def run_pending_order_reanalysis(
                 live_trading_enabled=account.live_trading_enabled,
                 live_risk_confirmed=account.live_risk_confirmed_at is not None,
                 emergency_stop_active=account.emergency_stop_active,
-                ea_online=True,
-                reconciliation_ok=True,
+                ea_online=is_ea_online_and_fresh(mt5_conn, now_utc=eval_now),
+                reconciliation_ok=bool(mt5_conn and mt5_conn.reconciliation_status == "OK"),
                 order_type=prop_ot,
                 direction=prop_dir,
                 entry_price=re_resp.proposed_entry_price or 0.0,
@@ -1140,10 +1213,10 @@ async def run_pending_order_reanalysis(
                 free_margin=latest_snapshot.free_margin if latest_snapshot else 0.0,
                 open_positions_count=latest_snapshot.open_positions_count if latest_snapshot else 0,
                 pending_orders_count=latest_snapshot.pending_orders_count if latest_snapshot else 1,
-                daily_loss_pct=0.0,
-                weekly_loss_pct=0.0,
-                drawdown_pct=0.0,
-                consecutive_losses=0,
+                daily_loss_pct=rm.daily_loss_pct,
+                weekly_loss_pct=rm.weekly_loss_pct,
+                drawdown_pct=rm.drawdown_pct,
+                consecutive_losses=rm.consecutive_losses,
                 broker_spec=BrokerSymbolSpec.from_dict(account.symbol_specs_json),
                 risk_configured_by_user=bool(risk_setting and risk_setting.configured_by_user),
                 require_stop_loss=risk_setting.require_stop_loss if risk_setting else True,

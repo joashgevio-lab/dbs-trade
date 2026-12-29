@@ -27,7 +27,8 @@ import {
 
 function sanitizeCsvCell(v: string | number): string {
   const s = String(v);
-  const safe = /^[=+\-@]/.test(s) ? `'${s}` : s;
+  // SEC-031: Neutralize Excel/Sheets formula injection even with leading whitespace, tab, or CR
+  const safe = /^[\s]*[=+\-@\t\r]/.test(s) ? `'${s}` : s;
   return `"${safe.replace(/"/g, '""')}"`;
 }
 
@@ -46,16 +47,20 @@ export const TradeHistoryPage: React.FC<{
   const [page, setPage] = useState(1);
   const pageSize = 15;
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    try {
-      setDeals(await dbsApi.history(includeBeforeReset));
-    } catch (e) {
-      onNotify((e as Error).message, true);
-    } finally {
-      setLoading(false);
-    }
-  }, [includeBeforeReset, onNotify]);
+  const load = useCallback(
+    async (overrideIncludeBeforeReset?: boolean) => {
+      const effectiveInclude = overrideIncludeBeforeReset ?? includeBeforeReset;
+      setLoading(true);
+      try {
+        setDeals(await dbsApi.history(effectiveInclude));
+      } catch (e) {
+        onNotify((e as Error).message, true);
+      } finally {
+        setLoading(false);
+      }
+    },
+    [includeBeforeReset, onNotify]
+  );
 
   useEffect(() => {
     void load();
@@ -70,7 +75,8 @@ export const TradeHistoryPage: React.FC<{
       setIncludeBeforeReset(false);
       setPage(1);
       onNotify('Trade History & Analytics berhasil di-reset mulai sekarang.');
-      await load();
+      // BUG-023: Pass explicit false to avoid stale closure when includeBeforeReset was true
+      await load(false);
       onGlobalRefresh?.();
     } catch (e) {
       onNotify((e as Error).message, true);
@@ -87,7 +93,7 @@ export const TradeHistoryPage: React.FC<{
       setIncludeBeforeReset(false);
       setPage(1);
       onNotify('Seluruh riwayat transaksi MT5 dipulihkan.');
-      await load();
+      await load(false);
       onGlobalRefresh?.();
     } catch (e) {
       onNotify((e as Error).message, true);
@@ -113,16 +119,21 @@ export const TradeHistoryPage: React.FC<{
   }, [deals, query, dirFilter]);
 
   const summary = useMemo(() => {
+    // BUG-022: Count Win/Loss & closed lot volume strictly on closing (OUT/INOUT) deals and include fee
     let wins = 0;
     let losses = 0;
     let net = 0;
     let vol = 0;
     for (const d of filtered) {
-      const pnl = d.profit + d.commission + d.swap;
+      const entryType = (d.entry_type || 'OUT').toUpperCase();
+      const isClosing = entryType === 'OUT' || entryType === 'INOUT';
+      const pnl = d.profit + d.commission + d.swap + (d.fee ?? 0);
       net += pnl;
-      vol += d.volume;
-      if (pnl > 0) wins += 1;
-      else if (pnl < 0) losses += 1;
+      if (isClosing) {
+        vol += d.volume;
+        if (pnl > 0) wins += 1;
+        else if (pnl < 0) losses += 1;
+      }
     }
     return { wins, losses, net, vol };
   }, [filtered]);
@@ -314,7 +325,7 @@ export const TradeHistoryPage: React.FC<{
         {slice.length === 0 ? (
           <EmptyState
             title="Belum ada riwayat deal sesuai filter"
-            description="Pastikan MT5 EA v2.0.4 aktif di VPS agar deal tertutup otomatis tersinkronisasi."
+            description="Pastikan MT5 EA v2.0.5 aktif di VPS agar deal tertutup otomatis tersinkronisasi."
           />
         ) : (
           <>

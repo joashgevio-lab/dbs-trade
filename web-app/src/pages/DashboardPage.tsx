@@ -111,7 +111,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
 
   useEffect(() => {
     let active = true;
-    if (!dashboard) return;
+    if (!dashboard || !dashboard.has_account) return;
     Promise.all([
       dbsApi.positions().catch(() => []),
       dbsApi.orders().catch(() => []),
@@ -128,7 +128,12 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
     return () => {
       active = false;
     };
-  }, [dashboard?.trade_cycle.state, dashboard?.performance_30d?.total_trades, dashboard?.last_heartbeat_utc]);
+  }, [
+    dashboard?.has_account,
+    dashboard?.trade_cycle?.state,
+    dashboard?.performance_30d?.total_trades,
+    dashboard?.last_heartbeat_utc,
+  ]);
 
   const todayUtcDate = new Date().toISOString().slice(0, 10);
   const todayStats = useMemo(() => {
@@ -137,12 +142,12 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
         (d.entry_type === 'OUT' || d.entry_type === 'INOUT') &&
         d.deal_time_utc.slice(0, 10) === todayUtcDate
     );
-    const net = todays.reduce((acc, d) => acc + d.profit + d.commission + d.swap, 0);
+    const net = todays.reduce((acc, d) => acc + d.profit + d.commission + d.swap + (d.fee ?? 0), 0);
     return { count: todays.length, net };
   }, [deals, todayUtcDate]);
 
   const openPositions = useMemo(
-    () => positions.filter((p) => String(p.status).toUpperCase() === 'OPEN'),
+    () => positions.filter((p) => ['OPEN', 'PARTIAL', 'CLOSING'].includes(String(p.status).toUpperCase())),
     [positions]
   );
   const activeOrders = useMemo(
@@ -154,13 +159,18 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
     if (emgBusy) return;
     setEmgBusy(true);
     try {
-      await dbsApi.emergencyStop({
+      const res = await dbsApi.emergencyStop({
         cancel_pending_orders: emgCancelPending,
         confirm_close_open_positions: emgClosePositions,
         reason: 'Operator triggered Emergency Stop from DBS TRADE PRO Dashboard',
       });
       setEmgModal(false);
-      onNotify('Emergency Stop dikirim ke backend & antrean EA. Penutupan final menunggu konfirmasi MT5.');
+      const queued = Array.isArray(res.queued_commands) ? res.queued_commands.length : 0;
+      const closeWarning =
+        (emgCancelPending || emgClosePositions) && queued === 0
+          ? ' (Entry baru diblokir; tidak ada perintah close/cancel yang diantrekan karena tidak ada siklus/eksposur terbuka di DB).'
+          : ` (${queued} perintah MT5 diantrekan; penutupan final menunggu konfirmasi MT5).`;
+      onNotify(`Emergency Stop aktif di backend${closeWarning}`);
       onGlobalRefresh();
     } catch (err) {
       onNotify((err as Error).message, true);
@@ -171,6 +181,31 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
 
   if (!dashboard) {
     return <PageSkeleton cards={6} />;
+  }
+
+  // BUG-009: Render clean onboarding state when user has not connected/created a broker account yet
+  if (!dashboard.has_account) {
+    return (
+      <SurfaceCard padding="lg" className="space-y-4">
+        <EmptyState
+          title="Belum Ada Akun Broker MT5 Terhubung"
+          description={
+            dashboard.message ||
+            'Tambahkan akun broker MT5 terlebih dahulu di halaman Settings atau VPS/MT5 Monitor untuk mulai memantau akun & menjalankan strategi.'
+          }
+          action={
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              <Button variant="gold" size="sm" onClick={() => onNavigate('settings')}>
+                Buat Akun Broker (Settings)
+              </Button>
+              <Button variant="secondary" size="sm" onClick={() => onNavigate('vps-monitor')}>
+                Buka VPS / MT5 Monitor
+              </Button>
+            </div>
+          }
+        />
+      </SurfaceCard>
+    );
   }
 
   const m = dashboard.account_metrics;
@@ -192,15 +227,21 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
           ? 'Full AI Mode'
           : 'Standard Mode';
 
+  const isDualMode = dashboard.ai.operating_mode === 'DUAL_AI';
   const latestDecision =
-    dashboard.ai.operating_mode === 'DUAL_AI' && dual?.latest_consensus_status
+    isDualMode && dual?.latest_consensus_status
       ? dual.latest_consensus_status
       : fai?.latest_decision || (aiOff ? 'PAUSED' : 'WAIT');
   const isBull =
-    latestDecision.includes('BUY') || String(fai?.latest_bias || '').toUpperCase() === 'BULLISH';
+    latestDecision.includes('BUY') ||
+    (!isDualMode && String(fai?.latest_bias || '').toUpperCase() === 'BULLISH');
   const isBear =
-    latestDecision.includes('SELL') || String(fai?.latest_bias || '').toUpperCase() === 'BEARISH';
-  const latestConfidence = fai?.latest_confidence ?? null;
+    latestDecision.includes('SELL') ||
+    (!isDualMode && String(fai?.latest_bias || '').toUpperCase() === 'BEARISH');
+  const latestConfidence = isDualMode ? null : (fai?.latest_confidence ?? null);
+  const aiModelSubtitle = isDualMode
+    ? `${dual?.ai1_label || 'AI 1'} ⇄ ${dual?.ai2_label || 'AI 2'}`
+    : `Bias: ${fai?.latest_bias || 'NEUTRAL'} • ${dashboard.ai.model || 'Model belum dipilih'}`;
 
   return (
     <div className="space-y-4">
@@ -452,8 +493,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                         {latestDecision}
                       </p>
                       <p className="text-[10px] text-[#92A4BC]">
-                        Bias: <strong className="text-[#EEF3F9]">{fai?.latest_bias || 'NEUTRAL'}</strong> •{' '}
-                        {dashboard.ai.model || 'Model belum dipilih'}
+                        {aiModelSubtitle}
                       </p>
                     </div>
                   </div>
@@ -715,7 +755,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
               <EmptyState
                 compact
                 title="Belum ada deal tertutup dari MT5"
-                description="Riwayat deal otomatis tersinkronisasi dari MT5 EA v2.0.4 setiap rekonsiliasi."
+                description="Riwayat deal otomatis tersinkronisasi dari MT5 EA v2.0.5 setiap rekonsiliasi."
               />
             ) : (
               <div className="overflow-x-auto">

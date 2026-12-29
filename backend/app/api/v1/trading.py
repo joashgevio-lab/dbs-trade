@@ -54,7 +54,7 @@ class BrokerAccountCreate(BaseModel):
     server_name: str = Field(min_length=2, max_length=120)
     environment: str = Field(default="DEMO", pattern="^(DEMO|LIVE)$")
     currency: str = Field(default="USD", max_length=16)
-    active_symbol: str = Field(default="XAUUSD", max_length=32)
+    active_symbol: str = Field(default="XAUUSD", max_length=24, pattern=r"^[A-Za-z0-9._-]{2,24}$")
 
 
 class LiveActivationRequest(BaseModel):
@@ -212,7 +212,7 @@ def _compute_deal_analytics(
     gross_loss = round(abs(sum(losses)), 2)
     net_profit = round(gross_profit - gross_loss, 2)
     win_rate_pct = round((len(wins) / total_trades) * 100.0, 2)
-    profit_factor = round(gross_profit / gross_loss, 2) if gross_loss > 0 else (round(gross_profit, 2) if gross_profit > 0 else 0.0)
+    profit_factor = round(gross_profit / gross_loss, 2) if gross_loss > 0 else (999.99 if gross_profit > 0 else 0.0)
     average_win = round(gross_profit / len(wins), 2) if wins else 0.0
     average_loss = round(-gross_loss / len(losses), 2) if losses else 0.0
 
@@ -654,7 +654,7 @@ async def get_dashboard(
             "max_drawdown_pct": perf_30d_full["max_drawdown_pct"],
             "equity_sparkline": perf_30d_full["equity_sparkline"],
             "analytics_reset_at": (
-                acct.analytics_reset_at.isoformat() if getattr(acct, "analytics_reset_at", None) else None
+                acct.analytics_reset_at.isoformat() if acct.analytics_reset_at is not None else None
             ),
         },
         "alerts": alerts,
@@ -868,30 +868,34 @@ async def select_risk_mode(
     if target_mode == RiskOperatingMode.AGGRESSIVE.value:
         cfg.aggressive_acknowledged = True
         cfg.aggressive_acknowledged_at = now
+        cfg.off_acknowledged = False
     elif target_mode == RiskOperatingMode.OFF.value:
         cfg.off_acknowledged = True
         cfg.off_acknowledged_at = now
         cfg.off_activated_by_user_id = current_user.id
         cfg.configured_by_user = True
-
-    if payload.parameter_states is not None:
-        cfg.parameter_states_json = _sanitize_parameter_states(payload.parameter_states)
-
-    if target_mode == RiskOperatingMode.BALANCED.value and payload.apply_preset:
-        for k, v in BALANCED_PRESET_VALUES.items():
-            setattr(cfg, k, v)
-        if cfg.max_spread_points is None:
-            cfg.max_spread_points = 35.0
-        if cfg.max_slippage_points is None:
-            cfg.max_slippage_points = 20.0
-        cfg.configured_by_user = True
+        cfg.aggressive_acknowledged = False
+    else:
+        # SEC-025: Reset prior high-risk acknowledgments when moving back to safer modes
+        cfg.off_acknowledged = False
+        cfg.aggressive_acknowledged = False
 
     applied_immediately = False
     if active_cycle is not None:
-        # Section 15: NEVER silently mutate submitted orders or active positions! Queue for next cycle boundary.
+        # Section 15 + TRD-007: NEVER mutate submitted orders, active positions, or active parameter states mid-cycle!
         cfg.pending_risk_mode = target_mode
         event_name = "RISK_MODE_CHANGE_QUEUED"
     else:
+        if payload.parameter_states is not None:
+            cfg.parameter_states_json = _sanitize_parameter_states(payload.parameter_states)
+        if target_mode == RiskOperatingMode.BALANCED.value and payload.apply_preset:
+            for k, v in BALANCED_PRESET_VALUES.items():
+                setattr(cfg, k, v)
+            if cfg.max_spread_points is None:
+                cfg.max_spread_points = 35.0
+            if cfg.max_slippage_points is None:
+                cfg.max_slippage_points = 20.0
+            cfg.configured_by_user = True
         cfg.risk_mode = target_mode
         cfg.pending_risk_mode = None
         cfg.mode_updated_at = now
@@ -967,31 +971,45 @@ async def update_risk_settings(
     cfg.emergency_close_positions_policy = payload.emergency_close_positions_policy
     cfg.configured_by_user = payload.confirm_risk_parameters
 
-    if payload.parameter_states is not None:
+    active_cycle = await trade_cycle_manager.get_active_cycle(db, acct.id)
+    if payload.parameter_states is not None and active_cycle is None:
         cfg.parameter_states_json = _sanitize_parameter_states(payload.parameter_states)
 
-    active_cycle = await trade_cycle_manager.get_active_cycle(db, acct.id)
     if payload.risk_mode is not None:
         req_mode = payload.risk_mode.upper()
-        if req_mode == RiskOperatingMode.AGGRESSIVE.value and not (
-            payload.acknowledge_aggressive or cfg.aggressive_acknowledged
+        # SEC-025: Require fresh explicit acknowledgment when entering AGGRESSIVE or OFF from another mode
+        entering_aggressive = req_mode == RiskOperatingMode.AGGRESSIVE.value and prev_mode != RiskOperatingMode.AGGRESSIVE.value
+        entering_off = req_mode == RiskOperatingMode.OFF.value and prev_mode != RiskOperatingMode.OFF.value
+        if req_mode == RiskOperatingMode.AGGRESSIVE.value and (
+            (entering_aggressive and not payload.acknowledge_aggressive)
+            or (not payload.acknowledge_aggressive and not cfg.aggressive_acknowledged)
         ):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Aktivasi Aggressive Mode mewajibkan konfirmasi eksplisit.",
             )
-        if req_mode == RiskOperatingMode.OFF.value and not (payload.acknowledge_off or cfg.off_acknowledged):
+        if req_mode == RiskOperatingMode.OFF.value and (
+            (entering_off and not payload.acknowledge_off)
+            or (not payload.acknowledge_off and not cfg.off_acknowledged)
+        ):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Menonaktifkan Risk Management (OFF) mewajibkan konfirmasi eksplisit.",
             )
-        if req_mode == RiskOperatingMode.AGGRESSIVE.value and payload.acknowledge_aggressive:
-            cfg.aggressive_acknowledged = True
-            cfg.aggressive_acknowledged_at = now
-        if req_mode == RiskOperatingMode.OFF.value and payload.acknowledge_off:
-            cfg.off_acknowledged = True
-            cfg.off_acknowledged_at = now
-            cfg.off_activated_by_user_id = current_user.id
+        if req_mode == RiskOperatingMode.AGGRESSIVE.value:
+            if payload.acknowledge_aggressive:
+                cfg.aggressive_acknowledged = True
+                cfg.aggressive_acknowledged_at = now
+            cfg.off_acknowledged = False
+        elif req_mode == RiskOperatingMode.OFF.value:
+            if payload.acknowledge_off:
+                cfg.off_acknowledged = True
+                cfg.off_acknowledged_at = now
+                cfg.off_activated_by_user_id = current_user.id
+            cfg.aggressive_acknowledged = False
+        else:
+            cfg.off_acknowledged = False
+            cfg.aggressive_acknowledged = False
         if active_cycle is not None and req_mode != cfg.risk_mode:
             cfg.pending_risk_mode = req_mode
         else:
@@ -1210,7 +1228,7 @@ async def get_trading_status(
     acct = await get_owned_account(db, user_id=current_user.id, account_id=account_id)
     active_cycle = await trade_cycle_manager.get_active_cycle(db, acct.id)
     market_exec_active = bool(
-        acct.full_ai_mode_enabled
+        (acct.full_ai_mode_enabled or str(getattr(acct, "ai_operating_mode", "")).upper() == "DUAL_AI")
         and acct.market_execution_enabled
         and (acct.environment.upper() != "LIVE" or acct.live_market_execution_confirmed_at is not None)
     )
@@ -1221,6 +1239,7 @@ async def get_trading_status(
         "active_symbol": acct.active_symbol,
         "active_mode": acct.active_mode,
         "pending_next_mode": acct.pending_next_mode,
+        "ai_operating_mode": str(getattr(acct, "ai_operating_mode", "STANDARD")).upper(),
         "auto_trading_enabled": acct.auto_trading_enabled,
         "live_trading_enabled": acct.live_trading_enabled,
         "emergency_stop_active": acct.emergency_stop_active,
@@ -1254,6 +1273,13 @@ async def start_trading(
         raise HTTPException(status_code=400, detail="Konfigurasi Manual/Auto Lot wajib diisi dan dikonfirmasi sebelum Start.")
     if acct.environment == "LIVE" and (not acct.live_trading_enabled or acct.live_risk_confirmed_at is None):
         raise HTTPException(status_code=400, detail="Live trading belum diaktifkan secara eksplisit.")
+
+    active_cycle = await trade_cycle_manager.get_active_cycle(db, acct.id)
+    if active_cycle is not None and active_cycle.state == CycleState.ERROR_LOCKED.value:
+        raise HTTPException(
+            status_code=400,
+            detail="Siklus trading dalam status ERROR_LOCKED. Selesaikan rekonsiliasi MT5 & resolve lock terlebih dahulu sebelum Start.",
+        )
 
     acct.emergency_stop_active = False
     acct.auto_trading_enabled = True
@@ -1312,7 +1338,10 @@ async def emergency_stop(
         )
     )
     cancelled_inflight_ids: list[str] = []
+    cancelled_dispatched = False
     for inflight_cmd in inflight_res.scalars().all():
+        if inflight_cmd.status == "DISPATCHED" or inflight_cmd.dispatched_at is not None:
+            cancelled_dispatched = True
         inflight_cmd.status = "CANCELLED"
         inflight_cmd.ea_message = "CANCELLED_BY_EMERGENCY_STOP"
         cancelled_inflight_ids.append(inflight_cmd.command_id)
@@ -1322,41 +1351,72 @@ async def emergency_stop(
         cleaned_locked = dict(active_cycle.locked_params_json)
         cleaned_locked.pop("pending_replacement", None)
         active_cycle.locked_params_json = cleaned_locked
+
+    # SEC-004: If an already-DISPATCHED entry command was cancelled during Emergency Stop, fail-closed until MT5 reconciles!
+    if cancelled_dispatched and (active_cycle is None or active_cycle.state != CycleState.ERROR_LOCKED.value):
+        active_cycle = await trade_cycle_manager.fail_closed_error_lock(
+            db,
+            broker_account=acct,
+            reason="EMERGENCY_STOP_CANCELLED_DISPATCHED_COMMAND_AWAIT_RECONCILE",
+            cycle=active_cycle,
+        )
+
     queued_commands: list[str] = []
 
     if active_cycle is not None:
-        if payload.cancel_pending_orders and active_cycle.state == CycleState.ORDER_PENDING.value:
-            cmd = TradeCommand(
-                command_id=f"cmd_{uuid.uuid4().hex[:16]}",
-                idempotency_key=f"emg_cancel:{active_cycle.id}:{uuid.uuid4().hex[:8]}",
-                trade_cycle_id=active_cycle.id,
-                broker_account_id=acct.id,
-                setup_id=active_cycle.setup_id,
-                action="CANCEL_PENDING",
-                symbol=active_cycle.symbol,
-                expires_at=datetime.now(UTC) + timedelta(minutes=10),
-                status="CREATED",
-                comment="DBS EMERGENCY CANCEL",
-            )
-            db.add(cmd)
-            queued_commands.append(cmd.command_id)
+        if payload.cancel_pending_orders:
+            has_db_pending = (
+                await db.execute(
+                    select(PendingOrder.id).where(
+                        PendingOrder.broker_account_id == acct.id,
+                        PendingOrder.status == "PLACED",
+                    )
+                )
+            ).first() is not None
+            if active_cycle.state == CycleState.ORDER_PENDING.value or has_db_pending:
+                cmd = TradeCommand(
+                    command_id=f"cmd_{uuid.uuid4().hex[:16]}",
+                    idempotency_key=f"emg_cancel:{active_cycle.id}:{uuid.uuid4().hex[:8]}",
+                    trade_cycle_id=active_cycle.id,
+                    broker_account_id=acct.id,
+                    setup_id=active_cycle.setup_id,
+                    action="CANCEL_PENDING",
+                    symbol=active_cycle.symbol,
+                    expires_at=datetime.now(UTC) + timedelta(minutes=10),
+                    status="CREATED",
+                    comment="DBS EMERGENCY CANCEL",
+                )
+                db.add(cmd)
+                queued_commands.append(cmd.command_id)
 
-        if payload.confirm_close_open_positions and active_cycle.state == CycleState.POSITION_ACTIVE.value:
-            await trade_cycle_manager.transition(db, active_cycle, CycleState.CLOSING, reason="EMERGENCY_STOP_CLOSE_REQUESTED")
-            cmd = TradeCommand(
-                command_id=f"cmd_{uuid.uuid4().hex[:16]}",
-                idempotency_key=f"emg_close:{active_cycle.id}:{uuid.uuid4().hex[:8]}",
-                trade_cycle_id=active_cycle.id,
-                broker_account_id=acct.id,
-                setup_id=active_cycle.setup_id,
-                action="CLOSE_POSITION",
-                symbol=active_cycle.symbol,
-                expires_at=datetime.now(UTC) + timedelta(minutes=10),
-                status="CREATED",
-                comment="DBS EMERGENCY CLOSE",
-            )
-            db.add(cmd)
-            queued_commands.append(cmd.command_id)
+        if payload.confirm_close_open_positions:
+            has_db_open_pos = (
+                await db.execute(
+                    select(Position.id).where(
+                        Position.broker_account_id == acct.id,
+                        Position.status.in_(["OPEN", "PARTIAL", "CLOSING"]),
+                    )
+                )
+            ).first() is not None
+            if active_cycle.state == CycleState.POSITION_ACTIVE.value:
+                await trade_cycle_manager.transition(db, active_cycle, CycleState.CLOSING, reason="EMERGENCY_STOP_CLOSE_REQUESTED")
+            if active_cycle.state in (CycleState.POSITION_ACTIVE.value, CycleState.CLOSING.value) or (
+                active_cycle.state == CycleState.ERROR_LOCKED.value and has_db_open_pos
+            ):
+                cmd = TradeCommand(
+                    command_id=f"cmd_{uuid.uuid4().hex[:16]}",
+                    idempotency_key=f"emg_close:{active_cycle.id}:{uuid.uuid4().hex[:8]}",
+                    trade_cycle_id=active_cycle.id,
+                    broker_account_id=acct.id,
+                    setup_id=active_cycle.setup_id,
+                    action="CLOSE_POSITION",
+                    symbol=active_cycle.symbol,
+                    expires_at=datetime.now(UTC) + timedelta(minutes=10),
+                    status="CREATED",
+                    comment="DBS EMERGENCY CLOSE",
+                )
+                db.add(cmd)
+                queued_commands.append(cmd.command_id)
 
     await create_notification(
         db,
@@ -1525,6 +1585,7 @@ async def list_history(
             "price": d.price,
             "commission": d.commission,
             "swap": d.swap,
+            "fee": d.fee,
             "profit": d.profit,
             "deal_time_utc": d.deal_time_utc.isoformat(),
         }
@@ -1603,7 +1664,7 @@ async def get_reports_analytics(
     return {
         "window_days": days,
         "analytics_reset_at": (
-            acct.analytics_reset_at.isoformat() if getattr(acct, "analytics_reset_at", None) else None
+            acct.analytics_reset_at.isoformat() if acct.analytics_reset_at is not None else None
         ),
         "include_before_reset": include_before_reset,
         "total_trades": analytics["total_trades"],

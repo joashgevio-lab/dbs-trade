@@ -89,6 +89,7 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
   const [providers, setProviders] = useState<AIProviderItem[]>([]);
   const [creds, setCreds] = useState<AICredentialItem[]>([]);
   const [models, setModels] = useState<AIModelItem[]>([]);
+  const [customModels, setCustomModels] = useState<AIModelItem[]>([]);
   const [activeCfg, setActiveCfg] = useState<AIActiveConfig | null>(null);
   const [usage, setUsage] = useState<AIUsageStats | null>(null);
   const [cost, setCost] = useState<AICostStats | null>(null);
@@ -130,6 +131,7 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
   });
   const [aiEnabled, setAiEnabled] = useState(true);
   const [aiMode, setAiMode] = useState<AIOperatingMode>('STANDARD');
+  const [savedAiMode, setSavedAiMode] = useState<AIOperatingMode>('STANDARD');
   const [marketExecEnabled, setMarketExecEnabled] = useState(false);
   const [liveMktConfirm, setLiveMktConfirm] = useState(false);
   const [liveMktPhrase, setLiveMktPhrase] = useState('');
@@ -171,6 +173,7 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
           (fai.config.full_ai_mode_enabled ? 'FULL_AI' : 'STANDARD');
         setAiEnabled(fai.config.ai_enabled ?? true);
         setAiMode(resolvedMode);
+        setSavedAiMode(resolvedMode);
         setMarketExecEnabled(fai.config.market_execution_enabled);
         setMaxMods(String(fai.config.max_pending_modifications));
         setCooldownSec(String(fai.config.pending_reanalysis_cooldown_sec));
@@ -244,6 +247,7 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
       });
       setAiEnabled(nextEnabled);
       setAiMode(nextMode);
+      setSavedAiMode(nextMode);
       setLiveMktPhrase('');
       const modeDesc = !nextEnabled
         ? 'AI Center DINONAKTIFKAN (PAUSED — 0 token, API key tetap tersimpan).'
@@ -268,11 +272,19 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
     if (busy) return;
     setBusy(true);
     try {
-      const safeMinConf = Math.max(0, Math.min(100, Number(dualForm.minConfidence) || 65));
-      const safeTimeout = Math.max(10, Math.min(120, Number(dualForm.timeoutSec) || 45));
-      const safeRetries = Math.max(0, Math.min(3, Number(dualForm.maxRetries) || 0));
-      const safeTtl = Math.max(60, Math.min(1800, Number(dualForm.signalTtlSec) || 300));
-      const safeDrift = Math.max(10, Math.min(2000, Number(dualForm.maxPriceDriftPoints) || 150));
+      // BUG-013: Preserve explicit 0 for minConfidence & maxRetries (avoid || fallback coercing 0!)
+      const parsedMinConf = Number(dualForm.minConfidence);
+      const safeMinConf = Number.isFinite(parsedMinConf)
+        ? Math.max(0, Math.min(100, parsedMinConf))
+        : 65;
+      const parsedTimeout = Number(dualForm.timeoutSec);
+      const safeTimeout = Number.isFinite(parsedTimeout) ? Math.max(10, Math.min(120, parsedTimeout)) : 45;
+      const parsedRetries = Number(dualForm.maxRetries);
+      const safeRetries = Number.isFinite(parsedRetries) ? Math.max(0, Math.min(3, parsedRetries)) : 1;
+      const parsedTtl = Number(dualForm.signalTtlSec);
+      const safeTtl = Number.isFinite(parsedTtl) ? Math.max(60, Math.min(1800, parsedTtl)) : 300;
+      const parsedDrift = Number(dualForm.maxPriceDriftPoints);
+      const safeDrift = Number.isFinite(parsedDrift) ? Math.max(10, Math.min(2000, parsedDrift)) : 150;
 
       await dbsApi.updateDualAiConfig({
         ai_enabled: aiEnabled,
@@ -294,6 +306,7 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
         ai2_model_id: dualForm.ai2ModelId.trim() || null,
       });
       setAiMode('DUAL_AI');
+      setSavedAiMode('DUAL_AI');
       setDualForm((prev) => ({ ...prev, liveMktPhrase: '' }));
       onNotify(
         `Dual-AI Consensus aktif — Mode Eksekusi: ${dualForm.executionMode}, Min Conf ${safeMinConf}%.`
@@ -378,7 +391,8 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
   };
 
   const handleRunFullAiNow = async () => {
-    if (aiMode === 'DUAL_AI') {
+    // BUG-021: Dispatch based on SAVED backend operating mode (not unsaved draft card click!)
+    if (savedAiMode === 'DUAL_AI') {
       await handleRunDualAiNow();
       return;
     }
@@ -459,6 +473,21 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
     try {
       const res = await dbsApi.refreshAiModels(providerSlug, credId);
       setSelectedProvider(providerSlug);
+      // BUG-011: Merge ephemeral custom-provider models returned by backend refresh endpoint
+      if (providerSlug === 'custom' && Array.isArray(res.models) && res.models.length > 0) {
+        const nowIso = new Date().toISOString();
+        setCustomModels(
+          res.models.map((item) => ({
+            id: `custom:${item.model_id}`,
+            provider_slug: 'custom',
+            model_id: item.model_id,
+            display_name: item.display_name || item.model_id,
+            source_type: res.source_type || 'LIVE_API',
+            supports_structured_output: true,
+            last_synced_at: nowIso,
+          }))
+        );
+      }
       onNotify(`Katalog ${providerSlug.toUpperCase()} diperbarui: ${res.models_synced} model (${res.source_type}).`);
       await loadAll();
     } catch (err) {
@@ -469,9 +498,13 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
   };
 
   const handleActivate = async (providerSlug: string, modelId: string) => {
-    const matchingCred = creds.find((c) => c.provider_slug === providerSlug) || creds[0];
+    // SEC-008: Strict provider match — NEVER fall back to another provider's API key (creds[0])!
+    const matchingCred = creds.find((c) => c.provider_slug === providerSlug);
     if (!matchingCred) {
-      onNotify('Tambahkan kredensial BYOK terlebih dahulu.', true);
+      onNotify(
+        `Tambahkan kredensial BYOK untuk provider ${providerSlug.toUpperCase()} terlebih dahulu sebelum memilih model ini.`,
+        true
+      );
       return;
     }
     if (busy) return;
@@ -500,7 +533,10 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
     return <PageSkeleton cards={4} />;
   }
 
-  const providerModels = models.filter((m) => m.provider_slug === selectedProvider);
+  const providerModels =
+    selectedProvider === 'custom' && customModels.length > 0
+      ? customModels
+      : models.filter((m) => m.provider_slug === selectedProvider);
   const providerList =
     providers.length > 0
       ? providers
@@ -521,14 +557,14 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
         title="AI Center — Master Control & BYOK"
         subtitle="Kontrol penuh AI Aktif ON/OFF (0 token saat OFF), 4-Mode AI (Standard, Full AI, Hybrid, Dual-AI Consensus), dan manajemen provider BYOK."
         badge={
-          <StatusPill tone={!aiEnabled ? 'negative' : aiMode === 'DUAL_AI' ? 'gold' : aiMode === 'HYBRID' ? 'teal' : 'gold'}>
+          <StatusPill tone={!aiEnabled ? 'negative' : savedAiMode === 'DUAL_AI' ? 'gold' : savedAiMode === 'HYBRID' ? 'teal' : 'gold'}>
             {!aiEnabled
               ? 'PAUSED'
-              : aiMode === 'DUAL_AI'
+              : savedAiMode === 'DUAL_AI'
                 ? 'DUAL-AI PRO'
-                : aiMode === 'HYBRID'
+                : savedAiMode === 'HYBRID'
                   ? 'HYBRID AI'
-                  : aiMode === 'FULL_AI'
+                  : savedAiMode === 'FULL_AI'
                     ? 'FULL AI'
                     : 'STANDARD'}
           </StatusPill>
@@ -746,7 +782,7 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
                     />
                   </div>
 
-                  {marketExecEnabled && fullAiStatus.environment === 'LIVE' && (
+                  {marketExecEnabled && fullAiStatus.environment === 'LIVE' && !fullAiStatus.config.live_market_execution_confirmed && (
                     <div className="space-y-2 rounded-xl border border-[#F0525A]/50 bg-[#F0525A]/10 p-3">
                       <label className="flex items-start gap-2 text-[11px] text-[#EEF3F9] cursor-pointer">
                         <input

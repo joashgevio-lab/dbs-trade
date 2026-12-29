@@ -282,6 +282,7 @@ export interface DealRecord {
   price: number;
   commission: number;
   swap: number;
+  fee?: number;
   profit: number;
   deal_time_utc: string;
 }

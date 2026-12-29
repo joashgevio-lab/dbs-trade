@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
@@ -19,6 +20,12 @@ class Candle:
 
     def validate(self) -> list[str]:
         errors: list[str] = []
+        if not all(
+            math.isfinite(v)
+            for v in (self.open, self.high, self.low, self.close, self.spread_points)
+        ):
+            errors.append("OHLC and spread values must be finite numbers")
+            return errors
         if self.open <= 0 or self.high <= 0 or self.low <= 0 or self.close <= 0:
             errors.append("OHLC prices must be positive")
         if self.high < max(self.open, self.close):
@@ -57,9 +64,14 @@ def is_market_data_stale(
     *,
     max_age_seconds: int = 120,
     now_utc: datetime | None = None,
+    max_future_skew_seconds: int = 120,
 ) -> bool:
     if latest_candle_utc is None:
         return True
     now = now_utc or datetime.now(UTC)
     ts = latest_candle_utc if latest_candle_utc.tzinfo else latest_candle_utc.replace(tzinfo=UTC)
-    return (now - ts) > timedelta(seconds=max_age_seconds)
+    delta = now - ts
+    # Reject both stale candles and invalid future broker timestamps (TRD-002)
+    if delta < timedelta(seconds=-max_future_skew_seconds):
+        return True
+    return delta > timedelta(seconds=max_age_seconds)

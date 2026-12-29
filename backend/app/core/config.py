@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import os
+import re
 from functools import lru_cache
 
 from pydantic import Field, field_validator, model_validator
@@ -20,7 +21,7 @@ class Settings(BaseSettings):
     )
 
     app_name: str = "DBS TRADE"
-    app_version: str = "2.1.0"
+    app_version: str = "2.1.1"
     env: str = "development"
     debug: bool = False
     api_prefix: str = "/api/v1"
@@ -75,18 +76,32 @@ class Settings(BaseSettings):
         elif self.database_url.startswith("postgresql://"):
             self.database_url = self.database_url.replace("postgresql://", "postgresql+psycopg://", 1)
 
-        # Fail-closed secret validation in staging/production (DBS-SEC-011)
+        # Fail-closed secret validation in staging/production (DBS-SEC-011 + SEC-009)
         if self.env in {"production", "staging"}:
-            insecure_markers = ("dev-only", "change-me", "insecure", "example", "placeholder")
-            jwt_lower = self.jwt_secret_key.strip().lower()
-            enc_lower = self.secret_encryption_key.strip().lower()
-            if len(self.jwt_secret_key.strip()) < 32 or any(m in jwt_lower for m in insecure_markers):
+            insecure_markers = (
+                "devonly",
+                "changeme",
+                "insecure",
+                "example",
+                "placeholder",
+                "replacewith",
+                "yourkey",
+            )
+            jwt_clean = self.jwt_secret_key.strip()
+            enc_clean = self.secret_encryption_key.strip()
+            jwt_norm = re.sub(r"[-_\s]+", "", jwt_clean.lower())
+            enc_norm = re.sub(r"[-_\s]+", "", enc_clean.lower())
+            if len(jwt_clean) < 32 or any(m in jwt_norm for m in insecure_markers):
                 raise ValueError(
                     "DBS_JWT_SECRET_KEY must be a non-default cryptographically strong secret (>=32 chars) in production/staging"
                 )
-            if len(self.secret_encryption_key.strip()) < 32 or any(m in enc_lower for m in insecure_markers):
+            if len(enc_clean) < 32 or any(m in enc_norm for m in insecure_markers):
                 raise ValueError(
                     "DBS_SECRET_ENCRYPTION_KEY must be a non-default cryptographically strong secret (>=32 chars) in production/staging"
+                )
+            if jwt_clean == enc_clean:
+                raise ValueError(
+                    "DBS_JWT_SECRET_KEY and DBS_SECRET_ENCRYPTION_KEY must be distinct secrets in production/staging"
                 )
         return self
 
@@ -96,13 +111,12 @@ class Settings(BaseSettings):
 
     @property
     def fernet_key_bytes(self) -> bytes:
-        raw = self.secret_encryption_key.encode("utf-8")
+        raw = self.secret_encryption_key.strip().encode("utf-8")
         try:
             decoded = base64.urlsafe_b64decode(raw)
-            if len(decoded) == 32:
+            if len(decoded) == 32 and base64.urlsafe_b64encode(decoded) == raw:
                 return raw
         except ValueError:
-            # Non-Fernet seed string: derive a deterministic 32-byte key via SHA-256
             decoded = b""
         digest = hashlib.sha256(raw).digest()
         return base64.urlsafe_b64encode(digest)
