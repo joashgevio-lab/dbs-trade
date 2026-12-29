@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dbs-trade-backend"
-version = "2.1.1"
+version = "2.2.0"
 description = "DBS TRADE — Automated Trading Control Center Backend"
 requires-python = ">=3.11"
 dependencies = [

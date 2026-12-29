@@ -2,6 +2,53 @@
 
 Semua perubahan penting pada proyek **DBS TRADE** didokumentasikan secara inkremental di file ini.
 
+## [2.2.0] — 2026-12-29 (Hybrid Native Rust Quant Core, Full Security Audit Remediation & MT5 EA v2.0.5)
+
+### Ditambahkan & Ditingkatkan (Major Performance + Full P0/P1/P2/P3 Remediation)
+- **Hybrid Native Rust Quant Core (`rust-core/dbs_core_rs`, C ABI v1) + P3 FFI Hardening (`RST-001`–`RST-003`)**:
+  - Implementasi native zero-dependency dalam bahasa Rust (`libdbs_core_rs.so`, 302 KB LTO stripped) untuk Indikator (`ATR`, `EMA`, `RSI`, `ADX/DI`), SMC Market Structure (`Swings`, `BOS`, `CHoCH`, `MSS`), Strategy Evaluator, dan Walk-Forward Backtest Engine dengan **paritas matematis 100%** terhadap engine Pure Python.
+  - Benchmark terverifikasi pada 600 bar walk-forward backtest: **6.21 ms (Rust) vs 223.43 ms (Python) — 36.0x lebih cepat** dengan fallback Pure-Python otomatis bila binary native tidak tersedia atau `DBS_DISABLE_RUST_CORE=1`.
+  - **Hardening FFI (`RST-001`, `RST-002`, `RST-003`)**: Staging library menggunakan direktori privat `tempfile.mkdtemp(prefix="dbs_core_")` (`0o700`) + atomic `os.replace()` + cleanup `atexit`; batas `MAX_CANDLES = 200_000` + `Vec::try_reserve_exact` + validasi finite `NaN/Inf` + harga positif; seluruh 11 entrypoint `extern "C"` dibungkus `std::panic::catch_unwind`; `dbs_analyze_structure` melaporkan jumlah swing tersalin (`<= swings_cap`); pointer kosong mengembalikan `NULL` (tidak pernah dangling); seluruh `assert` di bridge Python diganti guard eksplisit `_require_lib()`.
+  - **2-Stage Production Dockerfile**: `rust:1.88-slim-bookworm` → `python:3.12.8-slim-bookworm` (Debian 12 ABI identik) + eksposur `compute_engine` & `rust_core_abi` pada `GET /api/v1/system/health`.
+- **Remediasi Keamanan Backend, Auth, WebSocket, SSRF & Redis (`SEC-001`–`SEC-028`)**:
+  - Menghilangkan kebocoran koneksi DB di `/api/v1/ws` (sesi singkat khusus handshake tiket WS), menambahkan validasi `Origin` (`4403`), batas koneksi pool DB, SQLite WAL, dan status HTTP `503` saat DB down.
+  - Redis singleton pooled dengan atomic Lua sliding-window rate-limit, backoff 30 detik, batas memori, dan `ai_analysis_lock` anti-race concurrent AI call.
+  - Validasi SSRF ketat (termasuk verifikasi runtime DNS/IP pada setiap panggilan Custom AI Base URL), validasi regex anti path-traversal `model_id` di Single-AI & Dual-AI (`SEC-015`), penolakan secret placeholder `.env.example` & duplikasi kunci JWT/Fernet di produksi, penonaktifan Swagger/ReDoc di `production`/`staging`, dan header HSTS.
+  - Hashing Argon2 & simulasi backtest dijalankan di thread pool (`asyncio.to_thread`), rotasi refresh token atomik, dan `POST /api/v1/auth/logout` selalu mencabut sesi aktif pemanggil + memutus WebSocket (`SEC-022`).
+- **Dual-AI Intelligence, Budget Guard & Real Risk Engine Metrics (`AI-001`–`AI-016`, `BUG-001`–`BUG-019`)**:
+  - **Real Risk Metrics (`backend/app/risk/metrics.py`)**: `daily_loss_pct`, `weekly_loss_pct`, `drawdown_pct`, dan `consecutive_losses` kini dihitung secara riil (UTC) dari tabel `Deal` & `AccountSnapshot`, disertai pemeriksaan kesegaran heartbeat EA inline dan batas anti-halusinasi harga (`AI-007`).
+  - **Dual-AI Isolation & Dispatch**: Menghapus `scanner_hint` dari AI 2 Blind, menyaring teks bebas AI 1 di Stage 2 anti prompt-injection (`SEC-016`), menegakkan stance `AVOID_MARKET`/`WAIT` (`AI-006`), memperbaiki dispatch `BUY_NOW`/`SELL_NOW` Dual-AI & `MANUAL_APPROVAL` saat `auto_trading_enabled=False` (`BUG-001`, `BUG-002`), serta klaim CAS atomik pada endpoint Approve (`AI-009`).
+  - **Budget Guard & Pricing Safety**: Pemblokiran hard-stop anggaran berjalan sebelum pemanggilan LLM pada Full-AI maupun Dual-AI (`AI-001`), penolakan harga negatif OpenRouter (`"-1"`) + tabel harga fallback (`AI-002`), pembersihan slot Dual-AI saat kredensial dihapus (`BUG-019`), dan izin mematikan AI Master pada akun LIVE tanpa mengetik ulang frasa (`BUG-004`).
+- **MT5 Bridge Fail-Closed, Background Worker & MT5 EA `v2.0.5` (`TRD-001`–`TRD-019`)**:
+  - **Manual Close MT5 Auto-Sync**: Fungsi `IsDbsOpenedPosition()` di `DBS_TRADE.mq5` & `Reconciler.mqh` mendeteksi penutupan manual oleh trader pada posisi yang dibuka EA (meskipun deal `OUT` memiliki `DEAL_MAGIC == 0`), langsung mengirim `POSITION_CLOSED`, melepas Single Active Cycle Lock, dan menyinkronkan ke Trade History & Reports.
+  - Auto Break-Even & Trailing Stop dieksekusi pada `OnTick()` sebelum HTTP backoff dan menghormati `SYMBOL_TRADE_FREEZE_LEVEL` broker.
+  - Pengiriman `margin_per_1_lot` (`OrderCalcMargin`) & `account_currency` untuk akurasi margin akun cent (`USC`), penanganan `DONE_PARTIAL`, konversi timestamp candle ke UTC akurat, penghapusan bug clamp expiry `+60` detik, dan arah deal `OUT` terbalik yang akurat saat rekonsiliasi.
+  - Backend fail-closed `ERROR_LOCKED` saat perintah `DISPATCHED` kedaluwarsa (`SEC-004`) atau retcode broker ambigu seperti `10031` (`SEC-005`), validasi `error_locked_at` saat resolve lock (`SEC-006`), blokir `/trading/start` saat terkunci (`TRD-007`), perbaikan `NameError` & pruning nonce kedaluwarsa di `worker.py` (`BUG-005`), dan penghapusan biner `mt5-ea/mt5-ea.zip` dari tracking Git.
+- **Database, Web Dashboard PRO (`v2.2.0`), Android Hybrid (`versionCode = 12`) & CI/Infra**:
+  - Migrasi Alembic aditif & idempoten **`0008_v211_security_indexes_and_constraints.py`** (9 composite index baru) dan eliminasi query N+1 di `GET /api/v1/strategies`.
+  - **Web Dashboard**: Tab baru **About Update `v2.2.0`** dengan telemetri runtime live (`Rust Native ABI v1`), UUID perangkat unik persisten, proteksi nilai `0` (`Min Confidence` & `BE Offset`), KPI closing-deals akurat di Trade History & Reports, penghapusan storm polling `ea_heartbeat`, form akun broker & aktivasi LIVE di Settings, dan pembaruan CSP `public/_headers`.
+  - **Android Hybrid**: Origin verification di `DbsNativeBridge.kt`, blokir akses `/auth/refresh` dari JS, redaksi token rekursif, validasi ekstensi & batas 10 MB untuk `saveFile`, pemisahan `network_security_config.xml` rilis tanpa cleartext, dan pembatalan worker lawas.
+  - **Supply Chain & CI**: Pembaruan floor dependensi aman (`cryptography>=50.0.1`, `pyjwt>=2.15.1`, `python-multipart>=0.0.31`, `starlette>=1.11.2`), hardening `docker-compose` (Redis `--requirepass`, `--maxmemory 256mb`, `cap_drop: ALL`), perbaikan `restore_postgres.sh` & `harden_firewall.ps1`, serta GitHub Actions CI gate (`infrastructure/ci/github-actions-ci.yml`).
+  - **Verifikasi Lengkap**: `cargo check/build`, `ruff`, `mypy` (75 files), `alembic upgrade/downgrade`, `tsc`/`vite build`, dan **54 tes `pytest` (Phases 1–13) lulus 100%**.
+
+---
+
+## [2.1.0] — 2026-12-29 (Dual-AI Institutional Trading Intelligence)
+- Menambahkan arsitektur **Mode 4: Dual-AI Consensus** (AI 1 Primary Analyst + AI 2 Independent Blind Analysis & Adversarial Critique) dengan provider & model terpisah, 3 mode eksekusi (`ANALYSIS_ONLY`, `MANUAL_APPROVAL`, `AUTOMATIC`), proteksi drift harga & TTL sinyal, serta panel **Dual-AI Comparison** di AI Center.
+- Menambahkan fitur hapus riwayat log (AI Decision History, Dual-AI Runs, Notifications) dan fitur reset analitik di Reports & Trade History.
+
+---
+
+## [2.0.5] — 2026-12-28 (Institutional Premium UI/UX Redesign)
+- Redesain antarmuka penuh bertema Institutional Dark-Gold pada seluruh 13 halaman Web Dashboard PRO, SplashScreen, navigasi responsif, dan integrasi Hybrid Android WebView.
+
+---
+
+## [2.0.4] — 2026-12-28 (3-Mode AI Control, Auto BE/Trailing & Deal Auto-Sync)
+- Menambahkan Master Toggle **AI Aktif ON/OFF** (0 token saat OFF), 3 mode AI (**Standard AI**, **Full AI**, **Hybrid Opsi A**), pengaturan **Auto Break-Even** & **Trailing Stop** tersinkron ke MT5 EA via heartbeat, serta auto-sync riwayat deal MT5.
+
+---
+
 ## [2.0.3] — 2026-12-27 (Advanced Strategy Management & Five-Mode Risk Control)
 
 ### Ditambahkan (Additive)

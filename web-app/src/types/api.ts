@@ -44,6 +44,8 @@ export interface SystemHealth {
     websocket_connections: number;
     single_active_trade_cycle_enforced: boolean;
     market_order_enabled: boolean;
+    compute_engine?: string;
+    rust_core_abi?: number | null;
   };
 }
 

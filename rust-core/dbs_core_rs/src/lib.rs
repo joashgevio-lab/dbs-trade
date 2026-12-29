@@ -21,7 +21,9 @@ use strategy::{evaluate_strategy_setup_core, CModeParams, CStrategyEval};
 use types::Candle;
 
 pub const DBS_CORE_ABI_VERSION: u32 = 1;
+pub const MAX_CANDLES: usize = 200_000;
 
+#[derive(Clone, Copy)]
 #[repr(C)]
 pub struct CSwingPoint {
     pub index: u32,
@@ -55,9 +57,12 @@ unsafe fn build_candles_from_ptrs(
     low: *const f64,
     close: *const f64,
     spread: *const f64,
-) -> Vec<Candle> {
-    if n == 0 || open.is_null() || high.is_null() || low.is_null() || close.is_null() {
-        return Vec::new();
+) -> Option<Vec<Candle>> {
+    if n == 0 {
+        return Some(Vec::new());
+    }
+    if n > MAX_CANDLES || open.is_null() || high.is_null() || low.is_null() || close.is_null() {
+        return None;
     }
     let o_s = slice::from_raw_parts(open, n);
     let h_s = slice::from_raw_parts(high, n);
@@ -74,18 +79,29 @@ unsafe fn build_candles_from_ptrs(
         Some(slice::from_raw_parts(spread, n))
     };
 
-    let mut out = Vec::with_capacity(n);
+    let mut out = Vec::new();
+    if out.try_reserve_exact(n).is_err() {
+        return None;
+    }
     for i in 0..n {
+        let o = o_s[i];
+        let h = h_s[i];
+        let l = l_s[i];
+        let c = c_s[i];
+        let sp = sp_s.map_or(0.0, |s| s[i]);
+        if !(o.is_finite() && h.is_finite() && l.is_finite() && c.is_finite() && sp.is_finite()) {
+            return None;
+        }
         out.push(Candle {
             ts_sec: ts_s.map_or(0, |s| s[i]),
-            open: o_s[i],
-            high: h_s[i],
-            low: l_s[i],
-            close: c_s[i],
-            spread: sp_s.map_or(0.0, |s| s[i]),
+            open: o,
+            high: h,
+            low: l,
+            close: c,
+            spread: sp,
         });
     }
-    out
+    Some(out)
 }
 
 #[no_mangle]
@@ -102,10 +118,12 @@ pub unsafe extern "C" fn dbs_compute_atr(
     period: u32,
 ) -> f64 {
     catch_unwind(AssertUnwindSafe(|| {
-        if n < 2 || high.is_null() || low.is_null() || close.is_null() {
+        if n < 2 || period == 0 || high.is_null() || low.is_null() || close.is_null() {
             return 0.0;
         }
-        let candles = build_candles_from_ptrs(n, std::ptr::null(), close, high, low, close, std::ptr::null());
+        let Some(candles) = build_candles_from_ptrs(n, std::ptr::null(), close, high, low, close, std::ptr::null()) else {
+            return 0.0;
+        };
         compute_atr(&candles, period as usize)
     }))
     .unwrap_or(0.0)
@@ -119,10 +137,13 @@ pub unsafe extern "C" fn dbs_compute_ema(
     out_buf: *mut f64,
 ) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
-        if n == 0 || values.is_null() || out_buf.is_null() || period == 0 {
+        if n == 0 || n > MAX_CANDLES || values.is_null() || out_buf.is_null() || period == 0 {
             return -1;
         }
         let vals = slice::from_raw_parts(values, n);
+        if vals.iter().any(|v| !v.is_finite()) {
+            return -1;
+        }
         let ema = compute_ema(vals, period as usize);
         let dst = slice::from_raw_parts_mut(out_buf, n);
         dst.copy_from_slice(&ema);
@@ -134,10 +155,13 @@ pub unsafe extern "C" fn dbs_compute_ema(
 #[no_mangle]
 pub unsafe extern "C" fn dbs_compute_rsi(n: usize, closes: *const f64, period: u32) -> f64 {
     catch_unwind(AssertUnwindSafe(|| {
-        if n == 0 || closes.is_null() || period == 0 {
+        if n == 0 || n > MAX_CANDLES || closes.is_null() || period == 0 {
             return f64::NAN;
         }
         let vals = slice::from_raw_parts(closes, n);
+        if vals.iter().any(|v| !v.is_finite()) {
+            return f64::NAN;
+        }
         compute_rsi_closes(vals, period as usize).unwrap_or(f64::NAN)
     }))
     .unwrap_or(f64::NAN)
@@ -156,6 +180,7 @@ pub unsafe extern "C" fn dbs_compute_adx(
 ) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
         if n == 0
+            || period == 0
             || high.is_null()
             || low.is_null()
             || close.is_null()
@@ -165,7 +190,9 @@ pub unsafe extern "C" fn dbs_compute_adx(
         {
             return 0;
         }
-        let candles = build_candles_from_ptrs(n, std::ptr::null(), close, high, low, close, std::ptr::null());
+        let Some(candles) = build_candles_from_ptrs(n, std::ptr::null(), close, high, low, close, std::ptr::null()) else {
+            return 0;
+        };
         if let Some((adx, pdi, mdi)) = compute_adx(&candles, period as usize) {
             *out_adx = adx;
             *out_plus_di = pdi;
@@ -194,14 +221,21 @@ pub unsafe extern "C" fn dbs_analyze_structure(
         if out_struct.is_null() {
             return -1;
         }
-        let candles = if n > 0 && !high.is_null() && !low.is_null() && !close.is_null() {
-            build_candles_from_ptrs(n, std::ptr::null(), close, high, low, close, std::ptr::null())
+        let candles = if n > 0 {
+            let Some(c) = build_candles_from_ptrs(n, std::ptr::null(), close, high, low, close, std::ptr::null()) else {
+                return -1;
+            };
+            c
         } else {
             Vec::new()
         };
         let st = analyze_market_structure(&candles, left as usize, right as usize);
-        let copy_n = st.swings.len().min(swings_cap);
-        if !swings_buf.is_null() && copy_n > 0 {
+        let copy_n = if swings_buf.is_null() {
+            0
+        } else {
+            st.swings.len().min(swings_cap)
+        };
+        if copy_n > 0 {
             let dst = slice::from_raw_parts_mut(swings_buf, copy_n);
             for (idx, sp) in st.swings.iter().take(copy_n).enumerate() {
                 dst[idx] = CSwingPoint {
@@ -245,7 +279,8 @@ pub unsafe extern "C" fn dbs_analyze_structure(
                     confirmed_at: s.confirmed_at as u32,
                 },
             ),
-            swings_count: st.swings.len() as u32,
+            // RST-003: Always report exact copied count (<= swings_cap) to prevent FFI buffer over-read
+            swings_count: copy_n as u32,
         };
         0
     }))
@@ -278,14 +313,25 @@ pub unsafe extern "C" fn dbs_evaluate_strategy(
         if params.is_null() || out_eval.is_null() {
             return -1;
         }
-        let entry = build_candles_from_ptrs(n_entry, e_ts, e_o, e_h, e_l, e_c, e_sp);
+        if has_spread_override != 0 && !spread_override.is_finite() {
+            return -1;
+        }
+        let Some(entry) = build_candles_from_ptrs(n_entry, e_ts, e_o, e_h, e_l, e_c, e_sp) else {
+            return -1;
+        };
         let conf = if n_conf > 0 {
-            build_candles_from_ptrs(n_conf, std::ptr::null(), c_c, c_h, c_l, c_c, std::ptr::null())
+            let Some(c) = build_candles_from_ptrs(n_conf, std::ptr::null(), c_c, c_h, c_l, c_c, std::ptr::null()) else {
+                return -1;
+            };
+            c
         } else {
             Vec::new()
         };
         let htf = if n_htf > 0 {
-            build_candles_from_ptrs(n_htf, std::ptr::null(), h_c, h_h, h_l, h_c, std::ptr::null())
+            let Some(c) = build_candles_from_ptrs(n_htf, std::ptr::null(), h_c, h_h, h_l, h_c, std::ptr::null()) else {
+                return -1;
+            };
+            c
         } else {
             Vec::new()
         };
@@ -318,7 +364,9 @@ pub unsafe extern "C" fn dbs_run_backtest(
         if params.is_null() || spec.is_null() {
             return std::ptr::null_mut();
         }
-        let candles = build_candles_from_ptrs(n, ts, open, high, low, close, spread);
+        let Some(candles) = build_candles_from_ptrs(n, ts, open, high, low, close, spread) else {
+            return std::ptr::null_mut();
+        };
         let output = run_backtest_core(&candles, &*params, &*spec, initial_balance, lot_size);
         Box::into_raw(Box::new(CBacktestHandle { output }))
     }))
@@ -330,11 +378,14 @@ pub unsafe extern "C" fn dbs_backtest_get_summary(
     handle: *const CBacktestHandle,
     out_summary: *mut CBacktestSummary,
 ) -> i32 {
-    if handle.is_null() || out_summary.is_null() {
-        return -1;
-    }
-    *out_summary = (*handle).output.summary;
-    0
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() || out_summary.is_null() {
+            return -1;
+        }
+        *out_summary = (*handle).output.summary;
+        0
+    }))
+    .unwrap_or(-1)
 }
 
 #[no_mangle]
@@ -342,12 +393,19 @@ pub unsafe extern "C" fn dbs_backtest_trades_ptr(
     handle: *const CBacktestHandle,
     out_len: *mut usize,
 ) -> *const CBacktestTrade {
-    if handle.is_null() || out_len.is_null() {
-        return std::ptr::null();
-    }
-    let trades = &(*handle).output.trades;
-    *out_len = trades.len();
-    trades.as_ptr()
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() || out_len.is_null() {
+            return std::ptr::null();
+        }
+        let trades = &(*handle).output.trades;
+        *out_len = trades.len();
+        if trades.is_empty() {
+            std::ptr::null()
+        } else {
+            trades.as_ptr()
+        }
+    }))
+    .unwrap_or(std::ptr::null())
 }
 
 #[no_mangle]
@@ -355,19 +413,28 @@ pub unsafe extern "C" fn dbs_backtest_equity_ptr(
     handle: *const CBacktestHandle,
     out_len: *mut usize,
 ) -> *const CEquityPoint {
-    if handle.is_null() || out_len.is_null() {
-        return std::ptr::null();
-    }
-    let eq = &(*handle).output.equity_curve;
-    *out_len = eq.len();
-    eq.as_ptr()
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() || out_len.is_null() {
+            return std::ptr::null();
+        }
+        let eq = &(*handle).output.equity_curve;
+        *out_len = eq.len();
+        if eq.is_empty() {
+            std::ptr::null()
+        } else {
+            eq.as_ptr()
+        }
+    }))
+    .unwrap_or(std::ptr::null())
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn dbs_free_backtest(handle: *mut CBacktestHandle) {
-    if !handle.is_null() {
-        let _ = Box::from_raw(handle);
-    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !handle.is_null() {
+            let _ = Box::from_raw(handle);
+        }
+    }));
 }
 
 #[cfg(test)]
@@ -381,7 +448,7 @@ mod tests {
 
     fn synth_candles(count: usize) -> Vec<Candle> {
         let mut out = Vec::with_capacity(count);
-        let mut price = 3600.0;
+        let mut price: f64 = 3600.0;
         let base_ts = 1_766_916_000_i64; // 10:00 UTC (London)
         for i in 0..count {
             let phase = i % 16;
@@ -469,5 +536,76 @@ mod tests {
         let bt = run_backtest_core(&candles, &params, &spec, 10_000.0, 0.10);
         assert!(bt.summary.initial_balance == 10_000.0);
         assert!(bt.summary.max_drawdown_pct >= 0.0);
+    }
+
+    #[test]
+    fn test_ffi_boundary_safety_rst002_rst003() {
+        let candles = synth_candles(120);
+        let highs: Vec<f64> = candles.iter().map(|c| c.high).collect();
+        let lows: Vec<f64> = candles.iter().map(|c| c.low).collect();
+        let closes: Vec<f64> = candles.iter().map(|c| c.close).collect();
+
+        // RST-003: swings_cap smaller than total swings reports exact copied count (<= cap)
+        let mut out_st = CStructureOut {
+            trend: 0,
+            bos_direction: 0,
+            choch_direction: 0,
+            mss_direction: 0,
+            has_last_sh: 0,
+            last_sh: CSwingPoint { index: 0, price: 0.0, is_high: 0, confirmed_at: 0 },
+            has_last_sl: 0,
+            last_sl: CSwingPoint { index: 0, price: 0.0, is_high: 0, confirmed_at: 0 },
+            swings_count: 999,
+        };
+        let mut small_buf = [CSwingPoint { index: 0, price: 0.0, is_high: 0, confirmed_at: 0 }; 2];
+        let rc = unsafe {
+            dbs_analyze_structure(
+                candles.len(),
+                highs.as_ptr(),
+                lows.as_ptr(),
+                closes.as_ptr(),
+                2,
+                2,
+                &mut out_st,
+                small_buf.as_mut_ptr(),
+                small_buf.len(),
+            )
+        };
+        assert_eq!(rc, 0);
+        assert!(out_st.swings_count <= 2);
+
+        // RST-002: Reject NaN / Inf inputs across FFI safely
+        let bad = [1.0, f64::NAN, 3.0];
+        let mut ema_out = [0.0; 3];
+        assert_eq!(unsafe { dbs_compute_ema(3, bad.as_ptr(), 2, ema_out.as_mut_ptr()) }, -1);
+        assert!(unsafe { dbs_compute_rsi(3, bad.as_ptr(), 2) }.is_nan());
+        assert_eq!(
+            unsafe {
+                dbs_analyze_structure(
+                    3,
+                    bad.as_ptr(),
+                    bad.as_ptr(),
+                    bad.as_ptr(),
+                    1,
+                    1,
+                    &mut out_st,
+                    small_buf.as_mut_ptr(),
+                    2,
+                )
+            },
+            -1
+        );
+
+        // RST-002: Reject n > MAX_CANDLES without OOM
+        assert_eq!(
+            unsafe { dbs_compute_ema(MAX_CANDLES + 1, bad.as_ptr(), 2, ema_out.as_mut_ptr()) },
+            -1
+        );
+
+        // RST-003: Null pointers & empty backtest vectors return null (never dangling)
+        let mut len_out: usize = 99;
+        assert!(unsafe { dbs_backtest_trades_ptr(std::ptr::null(), &mut len_out) }.is_null());
+        assert!(unsafe { dbs_backtest_equity_ptr(std::ptr::null(), &mut len_out) }.is_null());
+        unsafe { dbs_free_backtest(std::ptr::null_mut()) };
     }
 }

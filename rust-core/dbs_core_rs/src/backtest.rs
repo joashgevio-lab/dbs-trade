@@ -92,13 +92,43 @@ pub fn run_backtest_core(
     initial_balance: f64,
     lot_size: f64,
 ) -> BacktestOutput {
-    let mut balance = initial_balance;
-    let mut peak_balance = initial_balance;
+    let mut balance = if initial_balance.is_finite() && initial_balance > 0.0 {
+        initial_balance
+    } else {
+        0.0
+    };
+    let mut peak_balance = balance;
     let mut max_dd_pct = 0.0_f64;
 
     let mut trades: Vec<CBacktestTrade> = Vec::new();
     let mut equity_curve: Vec<CEquityPoint> = Vec::new();
     let mut pending_expired: u32 = 0;
+
+    if balance <= 0.0
+        || !(lot_size.is_finite() && lot_size > 0.0)
+        || !(spec.point.is_finite() && spec.point > 0.0)
+        || !(spec.tick_size.is_finite() && spec.tick_size > 0.0)
+        || !(spec.tick_value.is_finite() && spec.tick_value > 0.0)
+    {
+        return BacktestOutput {
+            summary: CBacktestSummary {
+                initial_balance: round_py(balance, 2),
+                final_balance: round_py(balance, 2),
+                net_profit: 0.0,
+                total_trades: 0,
+                wins: 0,
+                losses: 0,
+                win_rate_pct: 0.0,
+                profit_factor: 0.0,
+                expectancy: 0.0,
+                average_r: 0.0,
+                max_drawdown_pct: 0.0,
+                pending_expired_count: 0,
+            },
+            trades,
+            equity_curve,
+        };
+    }
 
     let mut active_pending: Option<PendingState> = None;
     let mut active_position: Option<PositionState> = None;
@@ -234,7 +264,15 @@ pub fn run_backtest_core(
             Some(bar.spread),
             params,
         );
-        if setup.valid == 0 || setup.has_prices == 0 {
+        if setup.valid == 0
+            || setup.has_prices == 0
+            || !(setup.entry_price.is_finite()
+                && setup.entry_price > 0.0
+                && setup.stop_loss_price.is_finite()
+                && setup.stop_loss_price > 0.0
+                && setup.take_profit_price.is_finite()
+                && setup.take_profit_price > 0.0)
+        {
             continue;
         }
 

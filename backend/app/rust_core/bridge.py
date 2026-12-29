@@ -10,6 +10,7 @@ Design guarantees:
 
 from __future__ import annotations
 
+import atexit
 import ctypes
 import hashlib
 import math
@@ -338,12 +339,17 @@ class RustCoreBridge:
                     lib = ctypes.CDLL(str(path))
                     loaded_from = str(path)
                 except OSError:
-                    # Handle noexec mounts (e.g. FUSE / shared storage) by staging into exec-enabled temp dir
-                    staged = Path(tempfile.gettempdir()) / f"dbs_core_rs_v{EXPECTED_ABI_VERSION}_{path.name}"
-                    shutil.copy2(path, staged)
-                    staged.chmod(0o755)
-                    lib = ctypes.CDLL(str(staged))
-                    loaded_from = str(staged)
+                    # RST-001: Private 0o700 temp staging + atomic replace + atexit cleanup (no predictable /tmp hijack)
+                    staged_dir = Path(tempfile.mkdtemp(prefix="dbs_core_"))
+                    staged_dir.chmod(0o700)
+                    tmp_target = staged_dir / f".{path.name}.{uuid.uuid4().hex[:8]}"
+                    final_target = staged_dir / path.name
+                    shutil.copy2(path, tmp_target)
+                    tmp_target.chmod(0o700)
+                    os.replace(tmp_target, final_target)
+                    atexit.register(shutil.rmtree, str(staged_dir), True)
+                    lib = ctypes.CDLL(str(final_target))
+                    loaded_from = str(final_target)
                 lib.dbs_core_abi_version.argtypes = []
                 lib.dbs_core_abi_version.restype = ctypes.c_uint32
                 abi = int(lib.dbs_core_abi_version())
@@ -435,8 +441,13 @@ class RustCoreBridge:
     def load_error(self) -> str | None:
         return self._load_error
 
+    def _require_lib(self) -> ctypes.CDLL:
+        if self._lib is None:
+            raise RuntimeError("Native Rust core library is not loaded")
+        return self._lib
+
     def compute_atr(self, candles: list[Candle], period: int = 14) -> float:
-        assert self._lib is not None
+        lib = self._require_lib()
         n = len(candles)
         if n < 2 or period <= 0:
             return 0.0
@@ -444,33 +455,33 @@ class RustCoreBridge:
         highs = arr_t(*(c.high for c in candles))
         lows = arr_t(*(c.low for c in candles))
         closes = arr_t(*(c.close for c in candles))
-        return float(self._lib.dbs_compute_atr(n, highs, lows, closes, period))
+        return float(lib.dbs_compute_atr(n, highs, lows, closes, period))
 
     def compute_ema(self, values: list[float], period: int) -> list[float]:
-        assert self._lib is not None
+        lib = self._require_lib()
         n = len(values)
         if n == 0 or period <= 0:
             return []
         arr_t = ctypes.c_double * n
         src = arr_t(*values)
         dst = arr_t()
-        rc = self._lib.dbs_compute_ema(n, src, period, dst)
+        rc = lib.dbs_compute_ema(n, src, period, dst)
         if rc != 0:
             return []
         return list(dst)
 
     def compute_rsi(self, closes: list[float], period: int = 14) -> float | None:
-        assert self._lib is not None
+        lib = self._require_lib()
         n = len(closes)
         if period <= 0 or n < period + 1:
             return None
         arr_t = ctypes.c_double * n
         src = arr_t(*closes)
-        val = float(self._lib.dbs_compute_rsi(n, src, period))
+        val = float(lib.dbs_compute_rsi(n, src, period))
         return None if math.isnan(val) else val
 
     def compute_adx(self, candles: list[Candle], period: int = 14) -> tuple[float, float, float] | None:
-        assert self._lib is not None
+        lib = self._require_lib()
         n = len(candles)
         if period <= 0 or n < period + 2:
             return None
@@ -481,7 +492,7 @@ class RustCoreBridge:
         adx = ctypes.c_double(0.0)
         pdi = ctypes.c_double(0.0)
         mdi = ctypes.c_double(0.0)
-        ok = self._lib.dbs_compute_adx(
+        ok = lib.dbs_compute_adx(
             n, highs, lows, closes, period, ctypes.byref(adx), ctypes.byref(pdi), ctypes.byref(mdi)
         )
         if not ok:
@@ -493,7 +504,7 @@ class RustCoreBridge:
     ) -> StructureState:
         from app.strategies.smc.structure import StructureState, SwingPoint
 
-        assert self._lib is not None
+        lib = self._require_lib()
         n = len(candles)
         max_swings = max(1, n * 2)
         swings_buf = (CSwingPoint * max_swings)()
@@ -504,14 +515,17 @@ class RustCoreBridge:
             highs = arr_t(*(c.high for c in candles))
             lows = arr_t(*(c.low for c in candles))
             closes = arr_t(*(c.close for c in candles))
-            self._lib.dbs_analyze_structure(
+            rc = lib.dbs_analyze_structure(
                 n, highs, lows, closes, left, right, ctypes.byref(out_st), swings_buf, max_swings
             )
         else:
-            self._lib.dbs_analyze_structure(
+            rc = lib.dbs_analyze_structure(
                 0, None, None, None, left, right, ctypes.byref(out_st), swings_buf, max_swings
             )
+        if rc != 0:
+            raise RuntimeError(f"Rust dbs_analyze_structure failed with rc={rc}")
 
+        safe_count = min(int(out_st.swings_count), max_swings)
         swings = [
             SwingPoint(
                 index=int(swings_buf[i].index),
@@ -519,7 +533,7 @@ class RustCoreBridge:
                 kind="HIGH" if swings_buf[i].is_high else "LOW",
                 confirmed_at_index=int(swings_buf[i].confirmed_at),
             )
-            for i in range(int(out_st.swings_count))
+            for i in range(safe_count)
         ]
         last_sh = (
             SwingPoint(
@@ -563,7 +577,7 @@ class RustCoreBridge:
     ) -> CandidateSetup:
         from app.strategies.builder.engine import CandidateSetup
 
-        assert self._lib is not None
+        lib = self._require_lib()
         setup_id = f"stp_{uuid.uuid4().hex[:16]}"
         n_e = len(entry_candles)
         if n_e < 15:
@@ -600,26 +614,28 @@ class RustCoreBridge:
         e_sp = e_dbl(*(c.spread_points for c in entry_candles))
 
         n_c = len(conf_candles)
+        c_h: Any = None
+        c_l: Any = None
+        c_c: Any = None
         if n_c > 0:
             c_dbl = ctypes.c_double * n_c
             c_h = c_dbl(*(c.high for c in conf_candles))
             c_l = c_dbl(*(c.low for c in conf_candles))
             c_c = c_dbl(*(c.close for c in conf_candles))
-        else:
-            c_h = c_l = c_c = None
 
         n_h = len(htf_candles)
+        h_h: Any = None
+        h_l: Any = None
+        h_c: Any = None
         if n_h > 0:
             h_dbl = ctypes.c_double * n_h
             h_h = h_dbl(*(c.high for c in htf_candles))
             h_l = h_dbl(*(c.low for c in htf_candles))
             h_c = h_dbl(*(c.close for c in htf_candles))
-        else:
-            h_h = h_l = h_c = None
 
         params = _encode_mode_params(mode_config)
         out = CStrategyEval()
-        rc = self._lib.dbs_evaluate_strategy(
+        rc = lib.dbs_evaluate_strategy(
             n_e, e_ts, e_o, e_h, e_l, e_c, e_sp,
             n_c, c_h, c_l, c_c,
             n_h, h_h, h_l, h_c,
@@ -704,8 +720,14 @@ class RustCoreBridge:
     ) -> BacktestResult:
         from app.strategies.backtest.engine import BacktestResult, BacktestTrade
 
-        assert self._lib is not None
+        lib = self._require_lib()
         n = len(candles)
+        ts_arr: Any = None
+        o_arr: Any = None
+        h_arr: Any = None
+        l_arr: Any = None
+        c_arr: Any = None
+        sp_arr: Any = None
         if n > 0:
             i64_t = ctypes.c_int64 * n
             dbl_t = ctypes.c_double * n
@@ -715,8 +737,6 @@ class RustCoreBridge:
             l_arr = dbl_t(*(c.low for c in candles))
             c_arr = dbl_t(*(c.close for c in candles))
             sp_arr = dbl_t(*(c.spread_points for c in candles))
-        else:
-            ts_arr = o_arr = h_arr = l_arr = c_arr = sp_arr = None
 
         c_params = _encode_mode_params(mode_config)
         c_spec = CBrokerSpec(
@@ -729,7 +749,7 @@ class RustCoreBridge:
             execution_delay_bars=int(broker_spec.execution_delay_bars),
         )
 
-        handle = self._lib.dbs_run_backtest(
+        handle = lib.dbs_run_backtest(
             n, ts_arr, o_arr, h_arr, l_arr, c_arr, sp_arr,
             ctypes.byref(c_params), ctypes.byref(c_spec),
             float(initial_balance), float(lot_size),
@@ -739,48 +759,52 @@ class RustCoreBridge:
 
         try:
             summary = CBacktestSummary()
-            self._lib.dbs_backtest_get_summary(handle, ctypes.byref(summary))
+            rc_sum = lib.dbs_backtest_get_summary(handle, ctypes.byref(summary))
+            if rc_sum != 0:
+                raise RuntimeError(f"Rust dbs_backtest_get_summary failed with rc={rc_sum}")
 
             trades_len = ctypes.c_size_t(0)
-            trades_ptr = self._lib.dbs_backtest_trades_ptr(handle, ctypes.byref(trades_len))
+            trades_ptr = lib.dbs_backtest_trades_ptr(handle, ctypes.byref(trades_len))
             trades: list[BacktestTrade] = []
-            for idx in range(int(trades_len.value)):
-                tr = trades_ptr[idx]
-                direction = "BUY" if tr.direction == 1 else "SELL"
-                order_type = "BUY_LIMIT" if direction == "BUY" else "SELL_LIMIT"
-                entry_dt = candles[int(tr.entry_bar_index)].time_utc
-                exit_dt = candles[int(tr.exit_bar_index)].time_utc
-                trades.append(
-                    BacktestTrade(
-                        setup_id=f"rst_{uuid.uuid4().hex[:14]}",
-                        mode=mode_config.mode,
-                        direction=direction,
-                        order_type=order_type,
-                        lot_size=lot_size,
-                        entry_time=entry_dt.isoformat(),
-                        exit_time=exit_dt.isoformat(),
-                        entry_price=float(tr.entry_price),
-                        exit_price=float(tr.exit_price),
-                        stop_loss=float(tr.stop_loss),
-                        take_profit=float(tr.take_profit),
-                        gross_pnl=float(tr.gross_pnl),
-                        commission=float(tr.commission),
-                        swap=float(tr.swap),
-                        net_pnl=float(tr.net_pnl),
-                        r_multiple=float(tr.r_multiple),
-                        exit_reason=_EXIT_DECODE.get(int(tr.exit_reason), "END_OF_DATA"),
+            if trades_ptr and int(trades_len.value) > 0:
+                for idx in range(int(trades_len.value)):
+                    tr = trades_ptr[idx]
+                    direction = "BUY" if tr.direction == 1 else "SELL"
+                    order_type = "BUY_LIMIT" if direction == "BUY" else "SELL_LIMIT"
+                    entry_dt = candles[int(tr.entry_bar_index)].time_utc
+                    exit_dt = candles[int(tr.exit_bar_index)].time_utc
+                    trades.append(
+                        BacktestTrade(
+                            setup_id=f"rst_{uuid.uuid4().hex[:14]}",
+                            mode=mode_config.mode,
+                            direction=direction,
+                            order_type=order_type,
+                            lot_size=lot_size,
+                            entry_time=entry_dt.isoformat(),
+                            exit_time=exit_dt.isoformat(),
+                            entry_price=float(tr.entry_price),
+                            exit_price=float(tr.exit_price),
+                            stop_loss=float(tr.stop_loss),
+                            take_profit=float(tr.take_profit),
+                            gross_pnl=float(tr.gross_pnl),
+                            commission=float(tr.commission),
+                            swap=float(tr.swap),
+                            net_pnl=float(tr.net_pnl),
+                            r_multiple=float(tr.r_multiple),
+                            exit_reason=_EXIT_DECODE.get(int(tr.exit_reason), "END_OF_DATA"),
+                        )
                     )
-                )
 
             eq_len = ctypes.c_size_t(0)
-            eq_ptr = self._lib.dbs_backtest_equity_ptr(handle, ctypes.byref(eq_len))
+            eq_ptr = lib.dbs_backtest_equity_ptr(handle, ctypes.byref(eq_len))
             equity_curve: list[dict[str, Any]] = []
-            for idx in range(int(eq_len.value)):
-                pt = eq_ptr[idx]
-                dt_iso = datetime.fromtimestamp(int(pt.ts_sec), tz=UTC).isoformat()
-                equity_curve.append({"time_utc": dt_iso, "balance": float(pt.balance)})
+            if eq_ptr and int(eq_len.value) > 0:
+                for idx in range(int(eq_len.value)):
+                    pt = eq_ptr[idx]
+                    dt_iso = datetime.fromtimestamp(int(pt.ts_sec), tz=UTC).isoformat()
+                    equity_curve.append({"time_utc": dt_iso, "balance": float(pt.balance)})
         finally:
-            self._lib.dbs_free_backtest(handle)
+            lib.dbs_free_backtest(handle)
 
         return BacktestResult(
             mode=mode_config.mode,

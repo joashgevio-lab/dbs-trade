@@ -10,26 +10,49 @@ permissions:
   contents: read
 
 jobs:
-  backend:
-    name: Backend Lint, Typecheck & Pytest
+  rust-core:
+    name: Rust Core Tests & Clippy
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: backend
+        working-directory: rust-core/dbs_core_rs
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Cargo test (FFI & quant parity unit tests)
+        run: cargo test --verbose
+      - name: Cargo clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Build release shared library
+        run: cargo build --release
+
+  backend:
+    name: Backend Lint, Typecheck & Pytest
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build native Rust Core shared library for parity tests
+        working-directory: rust-core/dbs_core_rs
+        run: cargo build --release
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - name: Install backend & dev dependencies
+        working-directory: backend
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
       - name: Ruff lint
+        working-directory: backend
         run: ruff check app tests
       - name: Mypy static typecheck
+        working-directory: backend
         run: mypy app --ignore-missing-imports
       - name: Run full pytest suite (Phases 1-13)
+        working-directory: backend
         env:
           DBS_ENV: test
         run: pytest -q
