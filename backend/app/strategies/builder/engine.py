@@ -9,6 +9,7 @@ from datetime import timedelta
 from typing import Any
 
 from app.market_data.validator import Candle, filter_closed_candles
+from app.rust_core.bridge import rust_core
 from app.strategies.cisd.delivery import detect_cisd
 from app.strategies.fvg.imbalance import detect_latest_fvg
 from app.strategies.ict.liquidity import (
@@ -101,6 +102,16 @@ def evaluate_strategy_setup(
     entry_candles = filter_closed_candles(entry_candles_raw, allow_intrabar_risky=allow_intrabar_risky)
     conf_candles = filter_closed_candles(confirmation_candles_raw or [], allow_intrabar_risky=allow_intrabar_risky)
     htf_candles = filter_closed_candles(higher_tf_candles_raw or [], allow_intrabar_risky=allow_intrabar_risky)
+
+    if rust_core.is_available:
+        return rust_core.evaluate_strategy_setup(
+            symbol=symbol,
+            mode_config=mode_config,
+            entry_candles=entry_candles,
+            conf_candles=conf_candles,
+            htf_candles=htf_candles,
+            current_spread_points=current_spread_points,
+        )
 
     setup_id = f"stp_{uuid.uuid4().hex[:16]}"
     reasons: list[str] = []

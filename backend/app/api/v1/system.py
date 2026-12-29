@@ -19,6 +19,7 @@ from app.core.security import decode_access_token
 from app.database.session import AsyncSessionLocal, get_db
 from app.models.entities import AuditLog, Notification, SessionRecord, User
 from app.monitoring.ws_hub import ws_hub
+from app.rust_core.bridge import rust_core
 
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["System & Monitoring"])
@@ -53,6 +54,8 @@ async def system_health(db: AsyncSession = Depends(get_db)) -> JSONResponse:
             "websocket_connections": ws_hub.active_connections_count,
             "single_active_trade_cycle_enforced": True,
             "market_order_enabled": False,
+            "compute_engine": rust_core.engine_label,
+            "rust_core_abi": rust_core.abi_version,
         },
     }
     return JSONResponse(

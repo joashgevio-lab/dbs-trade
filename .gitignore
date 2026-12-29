@@ -34,3 +34,10 @@ web-app/dist/
 web-app/.vite/
 backend/build/
 backend/*.egg-info/
+
+# Rust Core build artifacts (compiled per-platform at build/Docker time)
+rust-core/**/target/
+rust-core/**/Cargo.lock
+backend/app/rust_core/*.so
+backend/app/rust_core/*.dylib
+backend/app/rust_core/*.dll

@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from app.market_data.validator import Candle
+from app.rust_core.bridge import rust_core
 
 
 @dataclass(frozen=True)
@@ -64,6 +65,8 @@ def analyze_market_structure(
     left: int = 2,
     right: int = 2,
 ) -> StructureState:
+    if rust_core.is_available:
+        return rust_core.analyze_market_structure(candles, left=left, right=right)
     swings = detect_confirmed_swings(candles, left=left, right=right)
     highs = [s for s in swings if s.kind == "HIGH"]
     lows = [s for s in swings if s.kind == "LOW"]
