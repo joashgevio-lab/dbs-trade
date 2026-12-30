@@ -5,12 +5,12 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from sqlalchemy import and_, delete, func, not_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -24,7 +24,7 @@ from app.decision.pipeline import (
     run_decision_pipeline,
     run_full_ai_decision_pipeline,
 )
-from app.market_data.validator import Candle
+from app.market_data.validator import Candle, detect_broker_future_offset_seconds
 from app.models.entities import (
     AccountSnapshot,
     BrokerAccount,
@@ -501,6 +501,7 @@ async def _run_ea_pipeline_for_account(
             mode_cfg = default_mode_configs().get(mode_name, default_mode_configs()["INTRADAY"])
 
             async def _load_tf_bg(tf_name: str, limit: int = 80) -> list[Candle]:
+                now_bg = datetime.now(UTC)
                 q = await bg_db.execute(
                     select(MarketData)
                     .where(
@@ -508,6 +509,12 @@ async def _run_ea_pipeline_for_account(
                         func.upper(MarketData.symbol) == sym_upper,
                         MarketData.timeframe == tf_name,
                         MarketData.is_closed.is_(True),
+                        not_(
+                            and_(
+                                MarketData.candle_time_utc > now_bg + timedelta(seconds=120),
+                                MarketData.candle_time_utc <= now_bg + timedelta(hours=15),
+                            )
+                        ),
                     )
                     .order_by(MarketData.candle_time_utc.desc())
                     .limit(limit)
@@ -619,11 +626,39 @@ async def ea_market_data(
         ctx.account.active_symbol = clean_sym
     sym_upper = (clean_sym or ctx.account.active_symbol).upper()
 
+    now_utc = datetime.now(UTC)
+    future_min = now_utc + timedelta(seconds=120)
+    future_max = now_utc + timedelta(hours=15)
+
+    # Auto-clean any legacy broker-timezone future candles sitting in DB for this account
+    await db.execute(
+        delete(MarketData).where(
+            MarketData.broker_account_id == ctx.account.id,
+            MarketData.candle_time_utc > future_min,
+            MarketData.candle_time_utc <= future_max,
+        )
+    )
+
+    closed_items = [c for c in payload.candles if c.is_closed]
+    broker_offset_sec = detect_broker_future_offset_seconds(
+        [(c.timeframe, c.candle_time_utc) for c in closed_items],
+        now_utc=now_utc,
+    )
+    if broker_offset_sec > 0:
+        logger.info(
+            "Normalized legacy MT5 EA broker-timezone candle batch by -%ds for account=%s symbol=%s",
+            broker_offset_sec,
+            ctx.account.id,
+            sym_upper,
+        )
+
     inserted = 0
-    for c in payload.candles:
-        if not c.is_closed:
-            continue
+    for c in closed_items:
         ts = c.candle_time_utc if c.candle_time_utc.tzinfo else c.candle_time_utc.replace(tzinfo=UTC)
+        if broker_offset_sec > 0:
+            ts = ts - timedelta(seconds=broker_offset_sec)
+        if future_min < ts <= future_max:
+            continue
         exists = await db.execute(
             select(MarketData.id).where(
                 MarketData.broker_account_id == ctx.account.id,
@@ -709,6 +744,7 @@ async def ea_market_data(
                     else:
                         # Deterministic inline execution in automated tests
                         async def _load_tf(tf_name: str, limit: int = 80) -> list[Candle]:
+                            now_in = datetime.now(UTC)
                             q = await db.execute(
                                 select(MarketData)
                                 .where(
@@ -716,6 +752,12 @@ async def ea_market_data(
                                     func.upper(MarketData.symbol) == sym_upper,
                                     MarketData.timeframe == tf_name,
                                     MarketData.is_closed.is_(True),
+                                    not_(
+                                        and_(
+                                            MarketData.candle_time_utc > now_in + timedelta(seconds=120),
+                                            MarketData.candle_time_utc <= now_in + timedelta(hours=15),
+                                        )
+                                    ),
                                 )
                                 .order_by(MarketData.candle_time_utc.desc())
                                 .limit(limit)
@@ -826,6 +868,7 @@ async def get_live_market_candles(
     target_tf = timeframe.upper()
 
     async def _query_candles(sym_upper_val: str) -> list[MarketData]:
+        now_chart = datetime.now(UTC)
         c_res = await db.execute(
             select(MarketData)
             .where(
@@ -833,6 +876,12 @@ async def get_live_market_candles(
                 func.upper(MarketData.symbol) == sym_upper_val,
                 MarketData.timeframe == target_tf,
                 MarketData.is_closed.is_(True),
+                not_(
+                    and_(
+                        MarketData.candle_time_utc > now_chart + timedelta(seconds=120),
+                        MarketData.candle_time_utc <= now_chart + timedelta(hours=15),
+                    )
+                ),
             )
             .order_by(MarketData.candle_time_utc.desc())
             .limit(limit)

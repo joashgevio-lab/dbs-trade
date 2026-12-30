@@ -212,7 +212,7 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({ warmStart = false, o
           </p>
           <div className="flex items-center justify-center gap-2">
             <span className="rounded-full border border-[#D8B268]/40 bg-[#D8B268]/12 px-2.5 py-0.5 font-mono-num text-[10px] font-bold text-[#F0C985]">
-              v2.2.2
+              v2.2.4
             </span>
             <span className="text-[10px] uppercase tracking-[0.2em] text-[#92A4BC]">
               Control • Monitor • Execute • Analyze

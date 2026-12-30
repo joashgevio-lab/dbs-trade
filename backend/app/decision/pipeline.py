@@ -667,6 +667,7 @@ async def _run_full_ai_decision_pipeline_locked(
         correlation_id=corr_id,
         allow_market_execution=allow_mkt,
         min_confidence=effective_min_confidence,
+        custom_playbook=getattr(account, "ai_custom_playbook_json", None),
         adapter_override=adapter_override,
     )
 

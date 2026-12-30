@@ -455,6 +455,57 @@ class PendingReanalysisResponse(BaseModel):
         return self
 
 
+class FullAICustomPlaybook(BaseModel):
+    """User-configurable Full-AI / Dual-AI (AI 1) trading analysis playbook.
+
+    Strictly governs strategy style, session rules, SL/TP distance preference, and custom SOP notes.
+    Cannot weaken JSON schema validation, Risk Engine checks, or Single Active Trade Cycle Lock.
+    """
+
+    preset: str = Field(
+        default="INSTITUTIONAL_STRICT",
+        pattern="^(INSTITUTIONAL_STRICT|BALANCED_SMC|AGGRESSIVE_SCALPING|ASIA_RANGE_REVERSAL|CUSTOM)$",
+    )
+    enabled: bool = False
+    pure_custom_prompt: bool = False
+    require_htf_alignment: bool = True
+    allow_asia_session: bool = False
+    min_adx: float = Field(default=15.0, ge=0.0, le=60.0)
+    min_sl_tp_distance_usd: float = Field(default=0.0, ge=0.0, le=25.0)
+    target_min_rr: float = Field(default=0.0, ge=0.0, le=10.0)
+    apply_to_dual_ai: bool = True
+    custom_instructions: str = Field(default="", max_length=8000)
+
+    @model_validator(mode="before")
+    @classmethod
+    def sanitize_playbook_inputs(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        d = dict(data)
+        if isinstance(d.get("preset"), str):
+            d["preset"] = d["preset"].strip().upper()
+        if isinstance(d.get("custom_instructions"), str):
+            # Strip non-printable control chars except newline/tab
+            cleaned = "".join(
+                ch for ch in d["custom_instructions"] if ch in ("\n", "\t") or ord(ch) >= 32
+            ).strip()
+            d["custom_instructions"] = cleaned[:8000]
+        return d
+
+
+def default_full_ai_playbook_dict() -> dict[str, Any]:
+    return FullAICustomPlaybook().model_dump()
+
+
+def normalize_full_ai_playbook(raw: dict[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        return default_full_ai_playbook_dict()
+    try:
+        return FullAICustomPlaybook.model_validate(raw).model_dump()
+    except Exception:
+        return default_full_ai_playbook_dict()
+
+
 class FullAIModeConfigUpdate(BaseModel):
     account_id: str | None = None
     ai_enabled: bool = True
@@ -467,6 +518,7 @@ class FullAIModeConfigUpdate(BaseModel):
     pending_reanalysis_cooldown_sec: int = Field(default=120, ge=30, le=3600)
     max_market_slippage_points: float = Field(default=25.0, gt=0.0, le=1000.0)
     min_confidence: float = Field(default=65.0, ge=0.0, le=100.0)
+    custom_playbook: FullAICustomPlaybook | None = None
 
 
 # ---------------------------------------------------------------------------

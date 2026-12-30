@@ -278,7 +278,7 @@ export const SettingsPage: React.FC<{
               <p>
                 Product:{' '}
                 <strong className="text-[#EEF3F9]">
-                  DBS TRADE Institutional Control Center PRO v2.2.2
+                  DBS TRADE Institutional Control Center PRO v2.2.4
                 </strong>
               </p>
               <p>
@@ -524,11 +524,11 @@ export const SettingsPage: React.FC<{
           <SurfaceCard padding="lg" className="space-y-4">
             <SectionHeader
               icon={<Sparkles className="h-4 w-4 text-[#F0C985]" />}
-              title="DBS TRADE v2.2.0 — Hybrid Native Rust Quant Core & Full Security Remediation"
-              subtitle="Rilis mayor institusional yang menggabungkan akselerasi engine Rust Native (~36x lebih cepat), remediasi audit keamanan menyeluruh (P0–P3), serta MT5 EA v2.0.5."
+              title="DBS TRADE v2.2.4 — Pure Custom Prompt (8K), Auto AI SL/TP & MT5 Timezone Fix"
+              subtitle="Mendukung Mode Pure Custom Prompt hingga 8.000 karakter tanpa bentrok aturan bawaan, SL/TP & R:R Auto AI (0 = dinamis), normalisasi otomatis jam broker MT5 anti MARKET_DATA_STALE, kurs IDR live, dan Rust Native (36x)."
               right={
                 <div className="flex flex-wrap items-center gap-2">
-                  <StatusPill tone="gold">APP v2.2.0</StatusPill>
+                  <StatusPill tone="gold">APP v2.2.4</StatusPill>
                   <StatusPill tone="teal">MT5 EA v2.0.5</StatusPill>
                   <StatusPill
                     tone={sysHealth?.components?.compute_engine === 'rust_native' ? 'positive' : 'neutral'}
@@ -545,7 +545,7 @@ export const SettingsPage: React.FC<{
               <div className="rounded-xl border border-[rgba(148,176,212,0.12)] bg-[#070D18] p-3">
                 <p className="text-[10.5px] uppercase tracking-wider text-[#64768E]">Backend Runtime</p>
                 <p className="mt-1 font-mono-num font-bold text-[#EEF3F9]">
-                  v{sysHealth?.version ?? '2.2.0'} ({sysHealth?.environment ?? 'production'})
+                  v{sysHealth?.version ?? '2.2.4'} ({sysHealth?.environment ?? 'production'})
                 </p>
               </div>
               <div className="rounded-xl border border-[rgba(148,176,212,0.12)] bg-[#070D18] p-3">
@@ -556,11 +556,11 @@ export const SettingsPage: React.FC<{
               </div>
               <div className="rounded-xl border border-[rgba(148,176,212,0.12)] bg-[#070D18] p-3">
                 <p className="text-[10.5px] uppercase tracking-wider text-[#64768E]">MT5 EA &amp; Android</p>
-                <p className="mt-1 font-mono-num font-bold text-[#16C784]">EA v2.0.5 • APK vCode 12</p>
+                <p className="mt-1 font-mono-num font-bold text-[#16C784]">EA v2.0.5 • APK vCode 16</p>
               </div>
               <div className="rounded-xl border border-[rgba(148,176,212,0.12)] bg-[#070D18] p-3">
                 <p className="text-[10.5px] uppercase tracking-wider text-[#64768E]">Database Schema</p>
-                <p className="mt-1 font-mono-num font-bold text-[#1ED3D4]">Alembic 0008 (9 New Indexes)</p>
+                <p className="mt-1 font-mono-num font-bold text-[#1ED3D4]">Alembic 0009 (Pure Custom 8K)</p>
               </div>
             </div>
           </SurfaceCard>

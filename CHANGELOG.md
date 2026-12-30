@@ -2,6 +2,43 @@
 
 Semua perubahan penting pada proyek **DBS TRADE** didokumentasikan secara inkremental di file ini.
 
+## [2.2.4] — 2026-12-30 (Pure Custom AI Prompt 8K, Auto AI SL/TP & MT5 Broker Timezone Fix)
+
+### Diperbaiki & Ditingkatkan
+- **Auto-Fix `MARKET_DATA_STALE` (Normalisasi Offset Jam Server Broker MT5 + Pembersihan Candle Masa Depan)**:
+  - Menambahkan `detect_broker_future_offset_seconds()` di `backend/app/market_data/validator.py` untuk mendeteksi otomatis candle dari EA lama yang memakai jam server broker (`UTC+2` / `UTC+3`) dan menormalisasinya ke UTC asli secara akurat (kelipatan 15 menit).
+  - Menambahkan pembersihan otomatis baris `market_data` ber-timestamp masa depan (`+2 menit` s/d `+15 jam`) saat sinkronisasi EA (`POST /api/v1/mt5/ea/market-data`) serta filter pembacaan pada seluruh pipeline AI & live chart (`GET /api/v1/market-data/candles`), sehingga sinyal `BUY_NOW` / `SELL_NOW` tidak lagi ditolak `MARKET_DATA_STALE` dan jam chart tampil akurat.
+- **Mode `Pure Custom Prompt` (Ganti Total Gaya Analisis Bawaan) & Kapasitas `8.000` Karakter**:
+  - Memperbesar batas `custom_instructions` dari `1.500` → **`8.000` karakter** agar prompt kustom penuh tidak terpotong.
+  - Menambahkan toggle **`Mode Pure Custom Prompt`** (otomatis ON saat klik preset **`Custom SOP`**): menghapus aturan kaku bawaan (*"Quality > frequency / institutional-grade edge"*, filter `HTF/ADX/Asia`) sehingga AI 100% mengikuti logika prompt pengguna sembari tetap mengunci JSON schema, anti-halusinasi harga, Independent Risk Engine, Single Active Trade Cycle Lock, dan isolasi **AI 2 Blind Validator**.
+- **SL/TP & Target R:R `0 = Auto AI`**:
+  - Mengizinkan nilai **`0`** pada **`Min Jarak SL/TP ($)`** dan **`Target Min R:R`** agar AI bebas menentukan jarak SL/TP dan R:R secara dinamis mengikuti struktur market & ATR (hanya patuh batas wajib `stops_level` + spread broker MT5).
+- Android Hybrid APK diperbarui ke **`v2.2.4` (`versionCode = 16`)**.
+
+---
+
+## [2.2.3] — 2026-12-30 (Custom AI Analysis Playbook, 5 Presets & Live Prompt Preview)
+
+### Ditambahkan
+- **Custom AI Analysis Playbook & 5 Preset Cepat di AI Center UI**:
+  - Menambahkan kolom aditif `broker_accounts.ai_custom_playbook_json` melalui migrasi Alembic idempoten **`0009_v223_custom_ai_playbook.py`**.
+  - Menambahkan skema tervalidasi `FullAICustomPlaybook` dengan 5 preset 1-klik (`INSTITUTIONAL_STRICT`, `BALANCED_SMC`, `AGGRESSIVE_SCALPING`, `ASIA_RANGE_REVERSAL`, `CUSTOM`), toggle **Wajib Searah HTF (H1/H4)**, **Izinkan Sesi Asia**, **Terapkan ke Dual-AI (AI 1 saja)**, parameter numerik (**Min Jarak SL/TP Gold (\$)**, **Min ADX M5/M15 (`0 = OFF`)**, **Target Min R:R**), serta kolom **Instruksi / SOP Trading Pribadi** (maks. 1.500 karakter dengan sanitasi karakter kontrol).
+  - **Live Prompt Preview (`GET` & `POST /api/v1/ai/full-mode/prompt-preview`)**: Tombol **Lihat Prompt Asli** menampilkan teks system prompt persis yang akan dikirim ke LLM (termasuk draft sebelum disimpan), lengkap dengan tombol salin.
+  - **Keamanan & Isolasi Tetap Terkunci**: Custom Playbook hanya mengatur gaya strategi analisis — tidak pernah bisa mem-bypass validasi JSON schema, Independent Risk Engine, Single Active Trade Cycle Lock, maupun memengaruhi **AI 2 Blind Validator** di mode Dual-AI Consensus.
+  - Android Hybrid APK diperbarui ke **`v2.2.3` (`versionCode = 15`)**.
+
+---
+
+## [2.2.2] — 2026-12-29 (Live USD → IDR FX Conversion for AI Center Costs)
+- Menambahkan konversi mata uang **USD → IDR live** (`backend/app/ai/fx_rate.py`, cache 6 jam + fallback `Rp 16.300`) khusus untuk biaya token & anggaran AI Center (saldo/profit trading MT5 tetap dalam USD), lengkap dengan override kurs manual di Settings.
+
+---
+
+## [2.2.1] — 2026-12-29 (Daily Token Limit ON/OFF & Budget Hard-Stop Controls)
+- Menambahkan toggle **Daily Token Limit (`ON/OFF`, `0 = Unlimited`)** dan **Budget Hard-Stop (`ON/OFF`)** di AI Center agar pengguna BYOK tidak terblokir `DAILY_TOKEN_LIMIT_REACHED` secara tidak sengaja.
+
+---
+
 ## [2.2.0] — 2026-12-29 (Hybrid Native Rust Quant Core, Full Security Audit Remediation & MT5 EA v2.0.5)
 
 ### Ditambahkan & Ditingkatkan (Major Performance + Full P0/P1/P2/P3 Remediation)

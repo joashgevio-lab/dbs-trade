@@ -1275,6 +1275,7 @@ async def _run_dual_ai_pipeline_locked(
         allow_market_execution=allow_mkt,
         signal_ttl_sec=signal_ttl_sec,
         min_confidence=min_confidence,
+        custom_playbook=getattr(account, "ai_custom_playbook_json", None),
     )
     ai2_blind_prompt = build_ai2_blind_prompt(account.active_symbol, primary_tf)
 
