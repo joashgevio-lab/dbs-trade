@@ -625,6 +625,36 @@ export interface PositionProtectionConfig {
   trailing_step_points: number;
 }
 
+export type FullAIPlaybookPreset =
+  | 'INSTITUTIONAL_STRICT'
+  | 'BALANCED_SMC'
+  | 'AGGRESSIVE_SCALPING'
+  | 'ASIA_RANGE_REVERSAL'
+  | 'CUSTOM';
+
+export interface FullAICustomPlaybook {
+  preset: FullAIPlaybookPreset;
+  enabled: boolean;
+  require_htf_alignment: boolean;
+  allow_asia_session: boolean;
+  min_adx: number;
+  min_sl_tp_distance_usd: number;
+  target_min_rr: number;
+  apply_to_dual_ai: boolean;
+  custom_instructions: string;
+}
+
+export interface FullAIPromptPreviewResponse {
+  account_id: string;
+  symbol: string;
+  primary_tf: string;
+  risk_mode: string;
+  market_execution_enabled: boolean;
+  min_confidence: number;
+  custom_playbook: FullAICustomPlaybook;
+  system_prompt: string;
+}
+
 export interface FullAIModeStatus {
   account_id: string;
   environment: string;
@@ -640,6 +670,7 @@ export interface FullAIModeStatus {
     pending_reanalysis_cooldown_sec: number;
     max_market_slippage_points: number;
     min_confidence?: number;
+    custom_playbook?: FullAICustomPlaybook;
   };
   safety_status: {
     risk_engine_active: boolean;
@@ -683,6 +714,7 @@ export interface FullAIModeConfigPayload {
   pending_reanalysis_cooldown_sec: number;
   max_market_slippage_points: number;
   min_confidence: number;
+  custom_playbook?: FullAICustomPlaybook;
 }
 
 export interface FullAIAnalyzeResult {

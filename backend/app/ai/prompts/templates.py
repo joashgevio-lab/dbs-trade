@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 PROMPT_VERSION = "dbs_trade_prompt_v1"
 
 SYSTEM_PROMPT_TEMPLATE = """You are the DBS TRADE Setup Confirmation Analyst.
@@ -107,12 +109,84 @@ Strict Non-Negotiable Rules:
 }}"""
 
 
+_PRESET_DIRECTIVES: dict[str, str] = {
+    "INSTITUTIONAL_STRICT": (
+        "PRESET=INSTITUTIONAL_STRICT: Prioritize highest-conviction A+ setups only (HTF alignment, "
+        "clear liquidity sweep + BOS/CISD + unmitigated OB/FVG). Stand aside on chop or conflicting bias."
+    ),
+    "BALANCED_SMC": (
+        "PRESET=BALANCED_SMC: Balance quality and opportunity. Take clean M5/M15 SMC/ICT setups "
+        "(BOS/CHoCH + OB/FVG/CISD) with solid R:R without requiring every indicator to be extreme."
+    ),
+    "AGGRESSIVE_SCALPING": (
+        "PRESET=AGGRESSIVE_SCALPING: Focus on fast M1/M5 momentum, CISD flips, fresh FVG/OB taps, "
+        "and short-term liquidity grabs. Counter-trend scalps against H4/H1 are permitted when M5/M15 structure & SL invalidation are crisp."
+    ),
+    "ASIA_RANGE_REVERSAL": (
+        "PRESET=ASIA_RANGE_REVERSAL: Specialized for quiet/ranging sessions (including Asia). "
+        "Look for range-high/range-low liquidity sweeps followed by M1/M5 CISD mean-reversion toward equilibrium/opposite FVG even when ADX is low."
+    ),
+    "CUSTOM": (
+        "PRESET=CUSTOM: Follow the trader's custom parameters and SOP rules below while strictly obeying JSON schema & price geometry."
+    ),
+}
+
+
+def render_custom_playbook_block(custom_playbook: dict[str, Any] | None) -> tuple[str, float]:
+    """Render safe, structured playbook directives + return effective min SL/TP USD distance."""
+    if not isinstance(custom_playbook, dict) or not custom_playbook.get("enabled"):
+        return "", 2.00
+
+    preset = str(custom_playbook.get("preset") or "INSTITUTIONAL_STRICT").upper()
+    req_htf = bool(custom_playbook.get("require_htf_alignment", True))
+    allow_asia = bool(custom_playbook.get("allow_asia_session", False))
+    try:
+        min_adx = max(0.0, min(60.0, float(custom_playbook.get("min_adx", 15.0))))
+    except (TypeError, ValueError):
+        min_adx = 15.0
+    try:
+        min_sl_tp = max(0.5, min(25.0, float(custom_playbook.get("min_sl_tp_distance_usd", 2.0))))
+    except (TypeError, ValueError):
+        min_sl_tp = 2.0
+    try:
+        target_rr = max(0.5, min(10.0, float(custom_playbook.get("target_min_rr", 1.5))))
+    except (TypeError, ValueError):
+        target_rr = 1.5
+    custom_sop = str(custom_playbook.get("custom_instructions") or "").strip()[:1500]
+
+    lines = [
+        "\n--- USER CUSTOM STRATEGY PLAYBOOK (Governs trading style ONLY — NEVER override JSON schema, anti-fabrication, or Risk Engine rules) ---",
+        f"- {_PRESET_DIRECTIVES.get(preset, _PRESET_DIRECTIVES['CUSTOM'])}",
+        (
+            "- HTF Alignment: REQUIRED (trade only in agreement with H1/H4 directional structure)."
+            if req_htf
+            else "- HTF Alignment: FLEXIBLE (M5/M15 structural setups and counter-trend scalps are permitted when LTF invalidation is clear)."
+        ),
+        (
+            "- Session Rule: Asia, London, and New York sessions are ALL permitted when structure is valid."
+            if allow_asia
+            else "- Session Rule: Prefer London / New York / Overlap killzones; avoid low-liquidity Asia chop unless an exceptional sweep+displacement occurs."
+        ),
+        (
+            f"- Trend Strength (ADX): Require M5/M15 ADX >= {min_adx:.0f} before trending entries."
+            if min_adx > 0
+            else "- Trend Strength (ADX): ADX filter DISABLED by user — low ADX (ranging/mean-reversion) is allowed."
+        ),
+        f"- Target Minimum Risk:Reward: >= {target_rr:.2f}R (with SL/TP distance >= {min_sl_tp:.2f} USD on Gold).",
+    ]
+    if custom_sop:
+        lines.append(f"- Trader Custom SOP / Rules:\n{custom_sop}")
+    lines.append("--- END USER CUSTOM STRATEGY PLAYBOOK ---")
+    return "\n".join(lines), min_sl_tp
+
+
 def build_full_ai_system_prompt(
     symbol: str,
     primary_tf: str = "M5",
     allow_market_execution: bool = False,
     risk_mode: str = "PROTECTED",
     min_confidence: float = 65.0,
+    custom_playbook: dict[str, Any] | None = None,
 ) -> str:
     allowed = (
         "BUY_NOW, SELL_NOW, WAIT, NO_TRADE (DIRECT MARKET EXECUTION ONLY — NEVER output BUY_LIMIT or SELL_LIMIT; always open positions directly via BUY_NOW or SELL_NOW!)"
@@ -124,6 +198,7 @@ def build_full_ai_system_prompt(
         primary_tf=primary_tf.upper(),
         allowed_decisions=allowed,
     )
+    playbook_block, min_sl_tp_usd = render_custom_playbook_block(custom_playbook)
     if (risk_mode or "PROTECTED").upper() == "OFF":
         base += (
             "\n7. ACTIVE RISK MODE IS 'OFF' (RISK MANAGEMENT DISABLED BY USER). "
@@ -153,8 +228,8 @@ def build_full_ai_system_prompt(
         base += (
             "\n9. STRICT DIRECT MARKET ORDER GEOMETRY (NO PENDING ORDERS): "
             "DO NOT output BUY_LIMIT or SELL_LIMIT under any circumstance. "
-            "For BUY_NOW: set entry_type='MARKET', entry_price=current_ask, and stop_loss < current_ask < take_profit (SL and TP at least 2.00 away from current_ask on Gold). "
-            "For SELL_NOW: set entry_type='MARKET', entry_price=current_bid, and take_profit < current_bid < stop_loss (SL and TP at least 2.00 away from current_bid on Gold)."
+            f"For BUY_NOW: set entry_type='MARKET', entry_price=current_ask, and stop_loss < current_ask < take_profit (SL and TP at least {min_sl_tp_usd:.2f} away from current_ask on Gold). "
+            f"For SELL_NOW: set entry_type='MARKET', entry_price=current_bid, and take_profit < current_bid < stop_loss (SL and TP at least {min_sl_tp_usd:.2f} away from current_bid on Gold)."
         )
     else:
         base += (
@@ -162,6 +237,8 @@ def build_full_ai_system_prompt(
             "For SELL_LIMIT, entry_price MUST be strictly ABOVE current_bid + broker stops_level (at least +0.50 above current_bid on Gold) and take_profit < entry_price < stop_loss. "
             "For BUY_LIMIT, entry_price MUST be strictly BELOW current_ask - broker stops_level (at least -0.50 below current_ask on Gold) and stop_loss < entry_price < take_profit."
         )
+    if playbook_block:
+        base += playbook_block
     base += "\n10. Keep any internal reasoning concise (under 300 tokens) and output ONLY the final valid JSON object immediately."
     return base
 

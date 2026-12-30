@@ -1110,3 +1110,127 @@ def test_v211_mql5_android_and_infra_static_audit() -> None:
     assert "-DefaultInboundAction Block" in fw_ps1
     assert "--requirepass" in compose_yml and "no-new-privileges:true" in compose_yml
     assert "pytest" in ci_yml and "npm audit" in ci_yml
+
+
+# ---------------------------------------------------------------------------
+# 9. DBS TRADE v2.2.3 — Custom AI Analysis Playbook, Prompt Preview & Dual-AI AI 2 Isolation
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_v223_custom_ai_playbook_persistence_preview_and_ai2_isolation(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    from app.ai.prompts.dual_ai_templates import build_ai1_analyst_prompt, build_ai2_blind_prompt
+
+    headers, acct_id, _, _ = await _register_user_and_account(client, "v223_playbook@dbstrade.com")
+
+    # 1. Default status returns normalized disabled playbook
+    r_st0 = await client.get(f"/api/v1/ai/full-mode/status?account_id={acct_id}", headers=headers)
+    assert r_st0.status_code == 200
+    pb0 = r_st0.json()["config"]["custom_playbook"]
+    assert pb0["enabled"] is False
+    assert pb0["preset"] == "INSTITUTIONAL_STRICT"
+    assert pb0["min_sl_tp_distance_usd"] == 2.0
+
+    # Default prompt preview does NOT contain custom playbook block
+    r_prev0 = await client.get(f"/api/v1/ai/full-mode/prompt-preview?account_id={acct_id}", headers=headers)
+    assert r_prev0.status_code == 200
+    assert "USER CUSTOM STRATEGY PLAYBOOK" not in r_prev0.json()["system_prompt"]
+
+    # 2. Save custom playbook with AGGRESSIVE_SCALPING + custom SOP + custom SL/TP distance
+    custom_sop = "Fokus scalping M5 setelah CISD + FVG; target cepat $5 dan SL ketat di swing terakhir."
+    r_put = await client.put(
+        "/api/v1/ai/full-mode/config",
+        headers=headers,
+        json={
+            "account_id": acct_id,
+            "ai_enabled": True,
+            "ai_operating_mode": "FULL_AI",
+            "full_ai_mode_enabled": True,
+            "market_execution_enabled": True,
+            "max_pending_modifications": 3,
+            "pending_reanalysis_cooldown_sec": 60,
+            "max_market_slippage_points": 50,
+            "min_confidence": 50,
+            "custom_playbook": {
+                "preset": "AGGRESSIVE_SCALPING",
+                "enabled": True,
+                "require_htf_alignment": False,
+                "allow_asia_session": True,
+                "min_adx": 0,
+                "min_sl_tp_distance_usd": 1.25,
+                "target_min_rr": 1.2,
+                "apply_to_dual_ai": True,
+                "custom_instructions": f"{custom_sop}\x00\x07",
+            },
+        },
+    )
+    assert r_put.status_code == 200
+    pb1 = r_put.json()["custom_playbook"]
+    assert pb1["enabled"] is True
+    assert pb1["preset"] == "AGGRESSIVE_SCALPING"
+    assert pb1["min_sl_tp_distance_usd"] == 1.25
+    assert pb1["custom_instructions"] == custom_sop  # control chars sanitized
+
+    # 3. Subsequent PUT omitting custom_playbook (e.g. toggling AI Master OFF) MUST preserve playbook!
+    r_toggle = await client.put(
+        "/api/v1/ai/full-mode/config",
+        headers=headers,
+        json={
+            "account_id": acct_id,
+            "ai_enabled": False,
+            "ai_operating_mode": "FULL_AI",
+            "full_ai_mode_enabled": True,
+            "market_execution_enabled": True,
+            "min_confidence": 50,
+        },
+    )
+    assert r_toggle.status_code == 200
+    assert r_toggle.json()["custom_playbook"]["enabled"] is True
+    assert r_toggle.json()["custom_playbook"]["custom_instructions"] == custom_sop
+
+    # 4. GET prompt-preview reflects dynamic min_sl_tp_distance_usd and custom SOP
+    r_prev1 = await client.get(f"/api/v1/ai/full-mode/prompt-preview?account_id={acct_id}", headers=headers)
+    assert r_prev1.status_code == 200
+    prompt_txt = r_prev1.json()["system_prompt"]
+    assert "USER CUSTOM STRATEGY PLAYBOOK" in prompt_txt
+    assert "PRESET=AGGRESSIVE_SCALPING" in prompt_txt
+    assert "at least 1.25 away from current_ask on Gold" in prompt_txt
+    assert custom_sop in prompt_txt
+    assert "ADX filter DISABLED" in prompt_txt
+
+    # 5. POST draft prompt-preview works without overwriting persisted playbook
+    r_draft = await client.post(
+        f"/api/v1/ai/full-mode/prompt-preview?account_id={acct_id}",
+        headers=headers,
+        json={
+            "preset": "ASIA_RANGE_REVERSAL",
+            "enabled": True,
+            "require_htf_alignment": False,
+            "allow_asia_session": True,
+            "min_adx": 0,
+            "min_sl_tp_distance_usd": 1.1,
+            "target_min_rr": 1.3,
+            "apply_to_dual_ai": False,
+            "custom_instructions": "DRAFT_ONLY_MARKER_123",
+        },
+    )
+    assert r_draft.status_code == 200
+    assert "DRAFT_ONLY_MARKER_123" in r_draft.json()["system_prompt"]
+    assert "PRESET=ASIA_RANGE_REVERSAL" in r_draft.json()["system_prompt"]
+    # Persisted value still intact
+    r_st_after = await client.get(f"/api/v1/ai/full-mode/status?account_id={acct_id}", headers=headers)
+    assert r_st_after.json()["config"]["custom_playbook"]["preset"] == "AGGRESSIVE_SCALPING"
+
+    # 6. Dual-AI AI 1 receives playbook when apply_to_dual_ai=True, skipped when False;
+    #    AI 2 Blind prompt NEVER includes user playbook (strict independence!)
+    ai1_on = build_ai1_analyst_prompt("XAUUSD", "M5", allow_market_execution=True, custom_playbook=pb1)
+    assert "USER CUSTOM STRATEGY PLAYBOOK" in ai1_on
+    assert custom_sop in ai1_on
+
+    pb_no_dual = dict(pb1, apply_to_dual_ai=False)
+    ai1_off = build_ai1_analyst_prompt("XAUUSD", "M5", allow_market_execution=True, custom_playbook=pb_no_dual)
+    assert "USER CUSTOM STRATEGY PLAYBOOK" not in ai1_off
+
+    ai2_blind = build_ai2_blind_prompt("XAUUSD", "M5")
+    assert "USER CUSTOM STRATEGY PLAYBOOK" not in ai2_blind
+    assert custom_sop not in ai2_blind

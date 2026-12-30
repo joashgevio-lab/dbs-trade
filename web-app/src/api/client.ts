@@ -14,8 +14,10 @@ import type {
   DualAIRunRecord,
   FullAIAnalysisRecord,
   FullAIAnalyzeResult,
+  FullAICustomPlaybook,
   FullAIModeConfigPayload,
   FullAIModeStatus,
+  FullAIPromptPreviewResponse,
   MarketCandlesResponse,
   MT5StatusResponse,
   NotificationItem,
@@ -359,7 +361,7 @@ export const dbsApi = {
         device_identifier: getOrCreateDeviceId(isAndroid),
         device_name: isAndroid ? 'DBS TRADE Android PRO' : 'DBS TRADE Web PRO',
         platform: isAndroid ? 'ANDROID' : 'WEB',
-        app_version: '2.2.2',
+        app_version: '2.2.3',
       }),
     });
   },
@@ -480,6 +482,13 @@ export const dbsApi = {
   aiUsage: () => request<AIUsageStats>('/ai/usage'),
   aiCost: () => request<AICostStats>('/ai/cost'),
   fullAiStatus: () => request<FullAIModeStatus>('/ai/full-mode/status'),
+  fullAiPromptPreview: (draft?: FullAICustomPlaybook) =>
+    draft
+      ? request<FullAIPromptPreviewResponse>('/ai/full-mode/prompt-preview', {
+          method: 'POST',
+          body: JSON.stringify(draft),
+        })
+      : request<FullAIPromptPreviewResponse>('/ai/full-mode/prompt-preview'),
   updateFullAiConfig: (payload: FullAIModeConfigPayload) =>
     request<Record<string, unknown>>('/ai/full-mode/config', {
       method: 'PUT',

@@ -26,9 +26,14 @@ import type {
   DualAIModeStatus,
   DualAIRunRecord,
   FullAIAnalysisRecord,
+  FullAICustomPlaybook,
   FullAIModeStatus,
   PendingEvaluationRecord,
 } from '../types/api';
+import {
+  CustomAiPlaybookCard,
+  DEFAULT_CUSTOM_PLAYBOOK,
+} from '../components/ai/CustomAiPlaybookCard';
 import { DualAiComparisonTab } from '../components/ai/DualAiComparisonTab';
 import { DualAiControlPanel, type DualAiFormState } from '../components/ai/DualAiControlPanel';
 import { formatUsdAsIdr, resolveEffectiveUsdToIdrRate } from '../utils/aiCurrency';
@@ -143,6 +148,7 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
   const [cooldownSec, setCooldownSec] = useState('120');
   const [maxSlippage, setMaxSlippage] = useState('25');
   const [minConfidence, setMinConfidence] = useState('65');
+  const [customPlaybook, setCustomPlaybook] = useState<FullAICustomPlaybook>(DEFAULT_CUSTOM_PLAYBOOK);
   const [analyzing, setAnalyzing] = useState(false);
 
   const loadAll = async () => {
@@ -183,6 +189,12 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
         setCooldownSec(String(fai.config.pending_reanalysis_cooldown_sec));
         setMaxSlippage(String(fai.config.max_market_slippage_points));
         setMinConfidence(String(fai.config.min_confidence ?? 65));
+        if (fai.config.custom_playbook) {
+          setCustomPlaybook({
+            ...DEFAULT_CUSTOM_PLAYBOOK,
+            ...fai.config.custom_playbook,
+          });
+        }
       }
       if (dualSt) {
         const execMode = (
@@ -229,6 +241,7 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
   const handleSaveFullAiConfig = async (overrides?: {
     ai_enabled?: boolean;
     ai_operating_mode?: AIOperatingMode;
+    custom_playbook?: FullAICustomPlaybook;
   }) => {
     if (busy) return;
     setBusy(true);
@@ -252,21 +265,31 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
         pending_reanalysis_cooldown_sec: Math.max(30, Math.min(3600, Number(cooldownSec) || 120)),
         max_market_slippage_points: Math.max(1, Math.min(1000, Number(maxSlippage) || 25)),
         min_confidence: safeMinConf,
+        ...(overrides?.custom_playbook ? { custom_playbook: overrides.custom_playbook } : {}),
       });
       setAiEnabled(nextEnabled);
       setAiMode(nextMode);
       setSavedAiMode(nextMode);
       setLiveMktPhrase('');
-      const modeDesc = !nextEnabled
-        ? 'AI Center DINONAKTIFKAN (PAUSED — 0 token, API key tetap tersimpan).'
-        : nextMode === 'DUAL_AI'
-          ? 'Dual-AI Consensus aktif.'
-          : nextMode === 'HYBRID'
-            ? `Mode Hybrid AI (Opsi A) aktif — Min Conf ${safeMinConf}%, Market Exec ${marketExecEnabled ? 'ON' : 'OFF'}.`
-            : nextMode === 'FULL_AI'
-              ? `Full AI Mode aktif — Min Conf ${safeMinConf}%, Market Exec ${marketExecEnabled ? 'ON' : 'OFF'}.`
-              : 'Mode Standard AI (Scanner + AI Konfirmasi) aktif.';
-      onNotify(modeDesc);
+      if (overrides?.custom_playbook) {
+        setCustomPlaybook(overrides.custom_playbook);
+        onNotify(
+          overrides.custom_playbook.enabled
+            ? `Custom AI Playbook disimpan (${overrides.custom_playbook.preset.replace(/_/g, ' ')} • Min SL/TP $${overrides.custom_playbook.min_sl_tp_distance_usd.toFixed(2)} • Min R:R ${overrides.custom_playbook.target_min_rr.toFixed(1)}R).`
+            : 'Custom AI Playbook dinonaktifkan — AI kembali ke Prompt Institusional Default.'
+        );
+      } else {
+        const modeDesc = !nextEnabled
+          ? 'AI Center DINONAKTIFKAN (PAUSED — 0 token, API key tetap tersimpan).'
+          : nextMode === 'DUAL_AI'
+            ? 'Dual-AI Consensus aktif.'
+            : nextMode === 'HYBRID'
+              ? `Mode Hybrid AI (Opsi A) aktif — Min Conf ${safeMinConf}%, Market Exec ${marketExecEnabled ? 'ON' : 'OFF'}.`
+              : nextMode === 'FULL_AI'
+                ? `Full AI Mode aktif — Min Conf ${safeMinConf}%, Market Exec ${marketExecEnabled ? 'ON' : 'OFF'}.`
+                : 'Mode Standard AI (Scanner + AI Konfirmasi) aktif.';
+        onNotify(modeDesc);
+      }
       await loadAll();
       onGlobalRefresh();
     } catch (err) {
@@ -1053,6 +1076,18 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
                 </>
               )}
             </SurfaceCard>
+          )}
+
+          {fullAiStatus && (
+            <CustomAiPlaybookCard
+              playbook={customPlaybook}
+              symbol={fullAiStatus.symbol}
+              aiMode={aiMode}
+              busy={busy}
+              onChange={setCustomPlaybook}
+              onSave={(next) => void handleSaveFullAiConfig({ custom_playbook: next })}
+              onNotify={onNotify}
+            />
           )}
         </div>
       )}

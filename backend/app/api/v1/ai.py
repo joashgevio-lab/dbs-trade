@@ -10,6 +10,7 @@ from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.adapters.providers import build_adapter
+from app.ai.prompts.templates import build_full_ai_system_prompt
 from app.ai.schemas import (
     AIActiveConfigOut,
     AIActiveConfigUpdate,
@@ -21,7 +22,9 @@ from app.ai.schemas import (
     AITestConnectionRequest,
     AITestConnectionResponse,
     DualAIConfigUpdate,
+    FullAICustomPlaybook,
     FullAIModeConfigUpdate,
+    normalize_full_ai_playbook,
 )
 from app.audit.service import record_audit
 from app.auth.dependencies import get_current_user, get_owned_account
@@ -732,6 +735,7 @@ async def get_full_ai_mode_status(
             "pending_reanalysis_cooldown_sec": acct.pending_reanalysis_cooldown_sec,
             "max_market_slippage_points": acct.max_market_slippage_points,
             "min_confidence": acct.full_ai_min_confidence,
+            "custom_playbook": normalize_full_ai_playbook(getattr(acct, "ai_custom_playbook_json", None)),
         },
         "safety_status": {
             "risk_engine_active": bool(risk_cfg and risk_cfg.configured_by_user and risk_cfg.risk_mode != "OFF"),
@@ -862,6 +866,9 @@ async def update_full_ai_mode_config(
     acct.pending_reanalysis_cooldown_sec = payload.pending_reanalysis_cooldown_sec
     acct.max_market_slippage_points = payload.max_market_slippage_points
     acct.full_ai_min_confidence = payload.min_confidence
+    if payload.custom_playbook is not None:
+        acct.ai_custom_playbook_json = payload.custom_playbook.model_dump()
+    eff_playbook = normalize_full_ai_playbook(getattr(acct, "ai_custom_playbook_json", None))
 
     await record_audit(
         db,
@@ -882,6 +889,8 @@ async def update_full_ai_mode_config(
             "pending_reanalysis_cooldown_sec": acct.pending_reanalysis_cooldown_sec,
             "max_market_slippage_points": acct.max_market_slippage_points,
             "min_confidence": acct.full_ai_min_confidence,
+            "custom_playbook_enabled": eff_playbook["enabled"],
+            "custom_playbook_preset": eff_playbook["preset"],
         },
     )
     await db.commit()
@@ -896,6 +905,91 @@ async def update_full_ai_mode_config(
         "pending_reanalysis_cooldown_sec": acct.pending_reanalysis_cooldown_sec,
         "max_market_slippage_points": acct.max_market_slippage_points,
         "min_confidence": acct.full_ai_min_confidence,
+        "custom_playbook": eff_playbook,
+    }
+
+
+def _resolve_preview_tf(active_mode: str | None) -> str:
+    mode_cfg = default_mode_configs().get(str(active_mode or "INTRADAY").upper(), default_mode_configs()["INTRADAY"])
+    return str(getattr(mode_cfg, "entry_tf", "M5") or "M5").upper()
+
+
+@router.get("/full-mode/prompt-preview")
+async def get_full_ai_prompt_preview(
+    account_id: str | None = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Return the exact live rendered Full-AI system prompt for the user's saved account settings."""
+    acct = await get_owned_account(db, user_id=current_user.id, account_id=account_id)
+    risk_res = await db.execute(select(RiskSetting).where(RiskSetting.broker_account_id == acct.id))
+    risk_cfg = risk_res.scalar_one_or_none()
+    risk_mode = str(risk_cfg.risk_mode if risk_cfg and risk_cfg.risk_mode else "PROTECTED").upper()
+    primary_tf = _resolve_preview_tf(acct.active_mode)
+    allow_mkt = bool(
+        acct.market_execution_enabled
+        and (acct.environment.upper() != "LIVE" or acct.live_market_execution_confirmed_at is not None)
+    )
+    eff_playbook = normalize_full_ai_playbook(getattr(acct, "ai_custom_playbook_json", None))
+    rendered = build_full_ai_system_prompt(
+        acct.active_symbol,
+        primary_tf,
+        allow_market_execution=allow_mkt,
+        risk_mode=risk_mode,
+        min_confidence=float(acct.full_ai_min_confidence),
+        custom_playbook=eff_playbook,
+    )
+    return {
+        "account_id": acct.id,
+        "symbol": acct.active_symbol,
+        "primary_tf": primary_tf,
+        "risk_mode": risk_mode,
+        "market_execution_enabled": allow_mkt,
+        "min_confidence": float(acct.full_ai_min_confidence),
+        "custom_playbook": eff_playbook,
+        "system_prompt": rendered,
+    }
+
+
+@router.post("/full-mode/prompt-preview")
+async def preview_draft_full_ai_prompt(
+    payload: FullAICustomPlaybook | None = None,
+    account_id: str | None = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Preview the rendered Full-AI system prompt using an unsaved custom playbook draft."""
+    acct = await get_owned_account(db, user_id=current_user.id, account_id=account_id)
+    risk_res = await db.execute(select(RiskSetting).where(RiskSetting.broker_account_id == acct.id))
+    risk_cfg = risk_res.scalar_one_or_none()
+    risk_mode = str(risk_cfg.risk_mode if risk_cfg and risk_cfg.risk_mode else "PROTECTED").upper()
+    primary_tf = _resolve_preview_tf(acct.active_mode)
+    allow_mkt = bool(
+        acct.market_execution_enabled
+        and (acct.environment.upper() != "LIVE" or acct.live_market_execution_confirmed_at is not None)
+    )
+    eff_playbook = (
+        payload.model_dump()
+        if payload is not None
+        else normalize_full_ai_playbook(getattr(acct, "ai_custom_playbook_json", None))
+    )
+    rendered = build_full_ai_system_prompt(
+        acct.active_symbol,
+        primary_tf,
+        allow_market_execution=allow_mkt,
+        risk_mode=risk_mode,
+        min_confidence=float(acct.full_ai_min_confidence),
+        custom_playbook=eff_playbook,
+    )
+    return {
+        "account_id": acct.id,
+        "symbol": acct.active_symbol,
+        "primary_tf": primary_tf,
+        "risk_mode": risk_mode,
+        "market_execution_enabled": allow_mkt,
+        "min_confidence": float(acct.full_ai_min_confidence),
+        "custom_playbook": eff_playbook,
+        "system_prompt": rendered,
     }
 
 

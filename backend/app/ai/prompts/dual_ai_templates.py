@@ -11,6 +11,10 @@ Guarantees:
 
 from __future__ import annotations
 
+from typing import Any
+
+from app.ai.prompts.templates import render_custom_playbook_block
+
 DUAL_AI_PROMPT_VERSION = "dual_ai_v2.1.0"
 
 
@@ -21,6 +25,7 @@ def build_ai1_analyst_prompt(
     allow_market_execution: bool,
     signal_ttl_sec: int = 300,
     min_confidence: float = 65.0,
+    custom_playbook: dict[str, Any] | None = None,
 ) -> str:
     exec_rule = (
         "Direct Market Execution is ENABLED: prefer BUY_NOW or SELL_NOW at the current Ask (for BUY) or Bid (for SELL) "
@@ -28,6 +33,11 @@ def build_ai1_analyst_prompt(
         if allow_market_execution
         else "Direct Market Execution is DISABLED: use ONLY BUY_LIMIT, SELL_LIMIT, or NONE (with direction=NO_TRADE). NEVER output BUY_NOW or SELL_NOW."
     )
+    playbook_suffix = ""
+    if isinstance(custom_playbook, dict) and custom_playbook.get("enabled") and custom_playbook.get("apply_to_dual_ai", True):
+        pb_block, _ = render_custom_playbook_block(custom_playbook)
+        if pb_block:
+            playbook_suffix = pb_block + "\n"
     return (
         f"You are AI 1 — Primary Institutional Market Analyst for DBS TRADE v2.1.0 analyzing {symbol.upper()} "
         f"(primary entry timeframe {primary_tf.upper()}, with higher-timeframe structure context M1-H4).\n"
@@ -41,6 +51,7 @@ def build_ai1_analyst_prompt(
         f"{exec_rule}\n"
         f"Target minimum confidence for actionable trades is {min_confidence:.0f}%. "
         f"Default signal_ttl_seconds is {signal_ttl_sec}.\n"
+        f"{playbook_suffix}"
         "Output ONLY a single valid JSON object (no markdown fences, no commentary outside JSON) with this EXACT schema:\n"
         "{\n"
         f'  "symbol": "{symbol.upper()}",\n'
