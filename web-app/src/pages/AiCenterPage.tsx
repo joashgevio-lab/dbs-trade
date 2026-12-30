@@ -272,10 +272,14 @@ export const AiCenterPage: React.FC<AiCenterPageProps> = ({ onGlobalRefresh, onN
       setSavedAiMode(nextMode);
       setLiveMktPhrase('');
       if (overrides?.custom_playbook) {
-        setCustomPlaybook(overrides.custom_playbook);
+        const pb = overrides.custom_playbook;
+        setCustomPlaybook(pb);
+        const slTpTxt = pb.min_sl_tp_distance_usd > 0 ? `$${pb.min_sl_tp_distance_usd.toFixed(2)}` : 'Auto AI';
+        const rrTxt = pb.target_min_rr > 0 ? `${pb.target_min_rr.toFixed(1)}R` : 'Auto AI';
+        const modeLbl = pb.pure_custom_prompt ? 'PURE CUSTOM PROMPT' : pb.preset.replace(/_/g, ' ');
         onNotify(
-          overrides.custom_playbook.enabled
-            ? `Custom AI Playbook disimpan (${overrides.custom_playbook.preset.replace(/_/g, ' ')} • Min SL/TP $${overrides.custom_playbook.min_sl_tp_distance_usd.toFixed(2)} • Min R:R ${overrides.custom_playbook.target_min_rr.toFixed(1)}R).`
+          pb.enabled
+            ? `Custom AI Playbook disimpan (${modeLbl} • SL/TP: ${slTpTxt} • R:R: ${rrTxt}).`
             : 'Custom AI Playbook dinonaktifkan — AI kembali ke Prompt Institusional Default.'
         );
       } else {

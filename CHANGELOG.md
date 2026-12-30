@@ -2,6 +2,21 @@
 
 Semua perubahan penting pada proyek **DBS TRADE** didokumentasikan secara inkremental di file ini.
 
+## [2.2.4] — 2026-12-30 (Pure Custom AI Prompt 8K, Auto AI SL/TP & MT5 Broker Timezone Fix)
+
+### Diperbaiki & Ditingkatkan
+- **Auto-Fix `MARKET_DATA_STALE` (Normalisasi Offset Jam Server Broker MT5 + Pembersihan Candle Masa Depan)**:
+  - Menambahkan `detect_broker_future_offset_seconds()` di `backend/app/market_data/validator.py` untuk mendeteksi otomatis candle dari EA lama yang memakai jam server broker (`UTC+2` / `UTC+3`) dan menormalisasinya ke UTC asli secara akurat (kelipatan 15 menit).
+  - Menambahkan pembersihan otomatis baris `market_data` ber-timestamp masa depan (`+2 menit` s/d `+15 jam`) saat sinkronisasi EA (`POST /api/v1/mt5/ea/market-data`) serta filter pembacaan pada seluruh pipeline AI & live chart (`GET /api/v1/market-data/candles`), sehingga sinyal `BUY_NOW` / `SELL_NOW` tidak lagi ditolak `MARKET_DATA_STALE` dan jam chart tampil akurat.
+- **Mode `Pure Custom Prompt` (Ganti Total Gaya Analisis Bawaan) & Kapasitas `8.000` Karakter**:
+  - Memperbesar batas `custom_instructions` dari `1.500` → **`8.000` karakter** agar prompt kustom penuh tidak terpotong.
+  - Menambahkan toggle **`Mode Pure Custom Prompt`** (otomatis ON saat klik preset **`Custom SOP`**): menghapus aturan kaku bawaan (*"Quality > frequency / institutional-grade edge"*, filter `HTF/ADX/Asia`) sehingga AI 100% mengikuti logika prompt pengguna sembari tetap mengunci JSON schema, anti-halusinasi harga, Independent Risk Engine, Single Active Trade Cycle Lock, dan isolasi **AI 2 Blind Validator**.
+- **SL/TP & Target R:R `0 = Auto AI`**:
+  - Mengizinkan nilai **`0`** pada **`Min Jarak SL/TP ($)`** dan **`Target Min R:R`** agar AI bebas menentukan jarak SL/TP dan R:R secara dinamis mengikuti struktur market & ATR (hanya patuh batas wajib `stops_level` + spread broker MT5).
+- Android Hybrid APK diperbarui ke **`v2.2.4` (`versionCode = 16`)**.
+
+---
+
 ## [2.2.3] — 2026-12-30 (Custom AI Analysis Playbook, 5 Presets & Live Prompt Preview)
 
 ### Ditambahkan

@@ -361,7 +361,7 @@ export const dbsApi = {
         device_identifier: getOrCreateDeviceId(isAndroid),
         device_name: isAndroid ? 'DBS TRADE Android PRO' : 'DBS TRADE Web PRO',
         platform: isAndroid ? 'ANDROID' : 'WEB',
-        app_version: '2.2.3',
+        app_version: '2.2.4',
       }),
     });
   },

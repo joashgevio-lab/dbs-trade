@@ -1128,8 +1128,10 @@ async def test_v223_custom_ai_playbook_persistence_preview_and_ai2_isolation(
     assert r_st0.status_code == 200
     pb0 = r_st0.json()["config"]["custom_playbook"]
     assert pb0["enabled"] is False
+    assert pb0["pure_custom_prompt"] is False
     assert pb0["preset"] == "INSTITUTIONAL_STRICT"
-    assert pb0["min_sl_tp_distance_usd"] == 2.0
+    assert pb0["min_sl_tp_distance_usd"] == 0.0
+    assert pb0["target_min_rr"] == 0.0
 
     # Default prompt preview does NOT contain custom playbook block
     r_prev0 = await client.get(f"/api/v1/ai/full-mode/prompt-preview?account_id={acct_id}", headers=headers)
@@ -1234,3 +1236,155 @@ async def test_v223_custom_ai_playbook_persistence_preview_and_ai2_isolation(
     ai2_blind = build_ai2_blind_prompt("XAUUSD", "M5")
     assert "USER CUSTOM STRATEGY PLAYBOOK" not in ai2_blind
     assert custom_sop not in ai2_blind
+
+
+# ---------------------------------------------------------------------------
+# 10. DBS TRADE v2.2.4 — Pure Custom Prompt (8K), Auto AI SL/TP & MT5 Broker UTC Auto-Fix
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_v224_pure_custom_prompt_auto_sltp_and_broker_utc_normalization(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    from app.ai.prompts.dual_ai_templates import build_ai1_analyst_prompt, build_ai2_blind_prompt
+    from app.market_data.validator import detect_broker_future_offset_seconds
+    from app.models.entities import MarketData
+
+    # A. Unit checks for broker server timezone offset detection (UTC+2 / UTC+3 / valid UTC)
+    ref_now = datetime(2026, 12, 30, 4, 4, 0, tzinfo=UTC)
+    assert detect_broker_future_offset_seconds([("M5", datetime(2026, 12, 30, 5, 55, 0, tzinfo=UTC))], now_utc=ref_now) == 7200
+    assert detect_broker_future_offset_seconds([("M5", datetime(2026, 12, 30, 6, 55, 0, tzinfo=UTC))], now_utc=ref_now) == 10800
+    assert detect_broker_future_offset_seconds([("M5", datetime(2026, 12, 30, 3, 55, 0, tzinfo=UTC))], now_utc=ref_now) == 0
+    # Extreme non-timezone anomaly (+10 days) returns 0 (never silently shifted)
+    assert detect_broker_future_offset_seconds([("M5", ref_now + timedelta(days=10))], now_utc=ref_now) == 0
+
+    headers, acct_id, cid, sec = await _register_user_and_account(client, "v224_pure_utc@dbstrade.com")
+
+    # B. Legacy EA pushes UTC+2 future-shifted M5 candles + pre-existing poisoned future candle in DB
+    live_now = datetime.now(UTC).replace(second=0, microsecond=0)
+    poisoned_ts = live_now + timedelta(hours=2)
+    db_session.add(
+        MarketData(
+            broker_account_id=acct_id,
+            symbol="XAUUSD",
+            timeframe="M5",
+            candle_time_utc=poisoned_ts,
+            open=3550.0,
+            high=3552.0,
+            low=3549.0,
+            close=3551.0,
+            tick_volume=100,
+            spread_points=25.0,
+            is_closed=True,
+            data_source="MT5_EA",
+        )
+    )
+    await db_session.commit()
+
+    # Before ingestion, chart query MUST filter out the poisoned +2h future candle
+    r_chart0 = await client.get(
+        f"/api/v1/market-data/candles?symbol=XAUUSD&timeframe=M5&account_id={acct_id}",
+        headers=headers,
+    )
+    assert r_chart0.status_code == 200
+    assert len(r_chart0.json()["candles"]) == 0
+
+    # Now legacy EA pushes M5 closed candles shifted +2h ahead of real UTC
+    true_bar1 = live_now - timedelta(minutes=10)
+    true_bar2 = live_now - timedelta(minutes=5)
+    legacy_payload = json.dumps(
+        {
+            "symbol": "XAUUSD",
+            "candles": [
+                {
+                    "timeframe": "M5",
+                    "candle_time_utc": (true_bar1 + timedelta(hours=2)).isoformat().replace("+00:00", "Z"),
+                    "open": 3548.0,
+                    "high": 3550.0,
+                    "low": 3547.0,
+                    "close": 3549.5,
+                    "tick_volume": 120,
+                    "spread_points": 25.0,
+                    "is_closed": True,
+                },
+                {
+                    "timeframe": "M5",
+                    "candle_time_utc": (true_bar2 + timedelta(hours=2)).isoformat().replace("+00:00", "Z"),
+                    "open": 3549.5,
+                    "high": 3551.2,
+                    "low": 3548.8,
+                    "close": 3550.1,
+                    "tick_volume": 140,
+                    "spread_points": 25.0,
+                    "is_closed": True,
+                },
+            ],
+        }
+    ).encode()
+    r_ing = await client.post(
+        "/api/v1/mt5/ea/market-data",
+        headers=_ea_headers(cid, sec, "POST", "/api/v1/mt5/ea/market-data", legacy_payload),
+        content=legacy_payload,
+    )
+    assert r_ing.status_code == 200
+    assert r_ing.json()["inserted_closed_candles"] == 2
+
+    # Chart returns the 2 normalized true-UTC candles (not stale, not future-skewed!)
+    r_chart1 = await client.get(
+        f"/api/v1/market-data/candles?symbol=XAUUSD&timeframe=M5&account_id={acct_id}",
+        headers=headers,
+    )
+    assert r_chart1.status_code == 200
+    bars_out = r_chart1.json()["candles"]
+    assert len(bars_out) == 2
+    latest_ts = datetime.fromisoformat(bars_out[-1]["time_utc"].replace("Z", "+00:00"))
+    assert is_market_data_stale(latest_ts, max_age_seconds=900, now_utc=datetime.now(UTC)) is False
+
+    # C. Pure Custom Prompt up to 8000 chars + Auto AI SL/TP (0) + Auto R:R (0)
+    long_prompt = ("PURE_CUSTOM_SOP_V224: Trade aggressive M5 CISD + liquidity sweeps. " * 60).strip()
+    assert len(long_prompt) > 3000  # Exceeds old 1500-char limit!
+    r_put = await client.put(
+        "/api/v1/ai/full-mode/config",
+        headers=headers,
+        json={
+            "account_id": acct_id,
+            "ai_enabled": True,
+            "ai_operating_mode": "FULL_AI",
+            "full_ai_mode_enabled": True,
+            "market_execution_enabled": True,
+            "min_confidence": 44,
+            "custom_playbook": {
+                "preset": "CUSTOM",
+                "enabled": True,
+                "pure_custom_prompt": True,
+                "require_htf_alignment": False,
+                "allow_asia_session": True,
+                "min_adx": 0,
+                "min_sl_tp_distance_usd": 0.0,
+                "target_min_rr": 0.0,
+                "apply_to_dual_ai": True,
+                "custom_instructions": long_prompt,
+            },
+        },
+    )
+    assert r_put.status_code == 200
+    pb_saved = r_put.json()["custom_playbook"]
+    assert pb_saved["pure_custom_prompt"] is True
+    assert pb_saved["min_sl_tp_distance_usd"] == 0.0
+    assert pb_saved["target_min_rr"] == 0.0
+    assert len(pb_saved["custom_instructions"]) == len(long_prompt)
+
+    r_prev = await client.get(f"/api/v1/ai/full-mode/prompt-preview?account_id={acct_id}", headers=headers)
+    assert r_prev.status_code == 200
+    p_txt = r_prev.json()["system_prompt"]
+    assert "PRIMARY TRADING LOGIC (USER PURE CUSTOM PROMPT" in p_txt
+    assert long_prompt in p_txt
+    assert "Quality > frequency" not in p_txt  # Rigid Rule #5 completely removed!
+    assert "determined dynamically by AI from market structure & ATR" in p_txt
+    assert "at least 2.00 away" not in p_txt
+
+    # Dual-AI AI 1 honors pure_custom_prompt while AI 2 Blind stays 100% isolated
+    ai1_pure = build_ai1_analyst_prompt("XAUUSD", "M5", allow_market_execution=True, custom_playbook=pb_saved)
+    assert "PRIMARY TRADING LOGIC (USER PURE CUSTOM PROMPT" in ai1_pure
+    assert "Find high-probability setups ONLY" not in ai1_pure
+    ai2_blind = build_ai2_blind_prompt("XAUUSD", "M5")
+    assert "PURE_CUSTOM_SOP_V224" not in ai2_blind

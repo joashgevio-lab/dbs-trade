@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import and_, delete, func, not_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.adapters.providers import build_adapter
@@ -605,6 +605,13 @@ async def _load_account_tf_candles(
     limit: int = 80,
 ) -> list[Candle]:
     target_upper = symbol.strip().upper()
+    now_q = datetime.now(UTC)
+    no_future_skew = not_(
+        and_(
+            MarketData.candle_time_utc > now_q + timedelta(seconds=120),
+            MarketData.candle_time_utc <= now_q + timedelta(hours=15),
+        )
+    )
     res = await db.execute(
         select(MarketData)
         .where(
@@ -612,6 +619,7 @@ async def _load_account_tf_candles(
             func.upper(MarketData.symbol) == target_upper,
             MarketData.timeframe == timeframe,
             MarketData.is_closed.is_(True),
+            no_future_skew,
         )
         .order_by(MarketData.candle_time_utc.desc())
         .limit(limit)
@@ -626,6 +634,7 @@ async def _load_account_tf_candles(
                 MarketData.broker_account_id == account_id,
                 MarketData.timeframe == timeframe,
                 MarketData.is_closed.is_(True),
+                no_future_skew,
             )
             .order_by(MarketData.candle_time_utc.desc())
             .limit(10)
@@ -645,6 +654,7 @@ async def _load_account_tf_candles(
                     func.upper(MarketData.symbol) == alt_sym,
                     MarketData.timeframe == timeframe,
                     MarketData.is_closed.is_(True),
+                    no_future_skew,
                 )
                 .order_by(MarketData.candle_time_utc.desc())
                 .limit(limit)

@@ -635,6 +635,7 @@ export type FullAIPlaybookPreset =
 export interface FullAICustomPlaybook {
   preset: FullAIPlaybookPreset;
   enabled: boolean;
+  pure_custom_prompt: boolean;
   require_htf_alignment: boolean;
   allow_asia_session: boolean;
   min_adx: number;

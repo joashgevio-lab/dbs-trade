@@ -8,6 +8,7 @@ import {
   Save,
   ShieldCheck,
   SlidersHorizontal,
+  Sparkles,
   X,
 } from 'lucide-react';
 import { dbsApi } from '../../api/client';
@@ -30,21 +31,24 @@ import {
 export const DEFAULT_CUSTOM_PLAYBOOK: FullAICustomPlaybook = {
   preset: 'INSTITUTIONAL_STRICT',
   enabled: false,
+  pure_custom_prompt: false,
   require_htf_alignment: true,
   allow_asia_session: false,
   min_adx: 15,
-  min_sl_tp_distance_usd: 2.0,
-  target_min_rr: 1.5,
+  min_sl_tp_distance_usd: 0,
+  target_min_rr: 0,
   apply_to_dual_ai: true,
   custom_instructions: '',
 };
+
+const MAX_CUSTOM_INSTRUCTIONS = 8000;
 
 interface PresetDef {
   id: FullAIPlaybookPreset;
   title: string;
   badge: string;
   desc: string;
-  values?: Partial<FullAICustomPlaybook>;
+  values: Partial<FullAICustomPlaybook>;
 }
 
 const PLAYBOOK_PRESETS: PresetDef[] = [
@@ -54,6 +58,7 @@ const PLAYBOOK_PRESETS: PresetDef[] = [
     badge: 'A+ Ketat',
     desc: 'Hanya entry A+ searah H1/H4, sweep + BOS/CISD jelas, hindari chop sesi Asia.',
     values: {
+      pure_custom_prompt: false,
       require_htf_alignment: true,
       allow_asia_session: false,
       min_adx: 18,
@@ -65,46 +70,57 @@ const PLAYBOOK_PRESETS: PresetDef[] = [
     id: 'BALANCED_SMC',
     title: 'Balanced SMC',
     badge: 'Seimbang',
-    desc: 'Seimbang antara kualitas struktur M5/M15 (OB/FVG/CISD) dan frekuensi peluang harian.',
+    desc: 'Seimbang antara kualitas struktur M5/M15 (OB/FVG/CISD) dan peluang harian.',
     values: {
+      pure_custom_prompt: false,
       require_htf_alignment: true,
       allow_asia_session: false,
       min_adx: 12,
-      min_sl_tp_distance_usd: 1.5,
+      min_sl_tp_distance_usd: 0,
       target_min_rr: 1.5,
     },
   },
   {
     id: 'AGGRESSIVE_SCALPING',
     title: 'Aggressive Scalping',
-    badge: 'Cepat M1/M5',
-    desc: 'Fokus momentum & CISD cepat M1/M5; boleh counter-trend & Asia asal SL/TP valid.',
+    badge: 'Auto SL/TP',
+    desc: 'Fokus momentum & CISD cepat M1/M5; boleh counter-trend & Asia, SL/TP Auto AI.',
     values: {
+      pure_custom_prompt: false,
       require_htf_alignment: false,
       allow_asia_session: true,
       min_adx: 0,
-      min_sl_tp_distance_usd: 1.0,
-      target_min_rr: 1.2,
+      min_sl_tp_distance_usd: 0,
+      target_min_rr: 0,
     },
   },
   {
     id: 'ASIA_RANGE_REVERSAL',
     title: 'Asia Range',
     badge: 'Sideways',
-    desc: 'Khusus market datar / sesi Asia — berburu sweep high/low range + CISD balik arah (ADX bebas).',
+    desc: 'Khusus market datar / sesi Asia — sweep high/low range + CISD balik arah (ADX & SL/TP Auto).',
     values: {
+      pure_custom_prompt: false,
       require_htf_alignment: false,
       allow_asia_session: true,
       min_adx: 0,
-      min_sl_tp_distance_usd: 1.2,
-      target_min_rr: 1.3,
+      min_sl_tp_distance_usd: 0,
+      target_min_rr: 0,
     },
   },
   {
     id: 'CUSTOM',
     title: 'Custom SOP',
-    badge: 'Bebas',
-    desc: 'Gunakan kombinasi parameter pilihanmu dan aturan SOP trading pribadi di bawah.',
+    badge: 'Pure Prompt',
+    desc: 'Bebas penuh — 100% mengikuti teks Custom Prompt kamu (hingga 8.000 karakter) + SL/TP Auto AI.',
+    values: {
+      pure_custom_prompt: true,
+      require_htf_alignment: false,
+      allow_asia_session: true,
+      min_adx: 0,
+      min_sl_tp_distance_usd: 0,
+      target_min_rr: 0,
+    },
   },
 ];
 
@@ -151,7 +167,7 @@ export const CustomAiPlaybookCard: React.FC<CustomAiPlaybookCardProps> = ({
   const handleSelectPreset = (p: PresetDef) => {
     onChange({
       ...playbook,
-      ...(p.values ?? {}),
+      ...p.values,
       preset: p.id,
       enabled: true,
     });
@@ -187,7 +203,8 @@ export const CustomAiPlaybookCard: React.FC<CustomAiPlaybookCardProps> = ({
     onNotify('Draft Playbook dikembalikan ke Default Sistem. Klik Simpan Playbook AI untuk menerapkan.');
   };
 
-  const remainingChars = 1500 - playbook.custom_instructions.length;
+  const isPureMode = Boolean(playbook.pure_custom_prompt);
+  const remainingChars = MAX_CUSTOM_INSTRUCTIONS - playbook.custom_instructions.length;
 
   return (
     <>
@@ -195,11 +212,15 @@ export const CustomAiPlaybookCard: React.FC<CustomAiPlaybookCardProps> = ({
         <SectionHeader
           icon={<BookOpenCheck className="h-4 w-4" />}
           title={`Custom AI Playbook & Preset (${symbol})`}
-          subtitle="Ubah gaya analisis, syarat HTF/ADX/Sesi Asia, jarak SL/TP, dan SOP pribadi Full AI kapan saja tanpa edit kode."
+          subtitle="Ubah gaya analisis, mode Pure Custom Prompt (hingga 8.000 karakter), SL/TP Auto AI, dan preset strategi kapan saja."
           right={
             <div className="flex items-center gap-2.5 flex-wrap">
               <StatusPill tone={playbook.enabled ? 'gold' : 'neutral'}>
-                {playbook.enabled ? `AKTIF • ${playbook.preset.replace(/_/g, ' ')}` : 'DEFAULT SISTEM'}
+                {playbook.enabled
+                  ? isPureMode
+                    ? 'PURE CUSTOM PROMPT'
+                    : `AKTIF • ${playbook.preset.replace(/_/g, ' ')}`
+                  : 'DEFAULT SISTEM'}
               </StatusPill>
               <div className="flex items-center gap-2 rounded-full border border-[rgba(148,176,212,0.18)] bg-[#070D18] px-3 py-1">
                 <span className="text-[11px] font-semibold text-[#CBD6E4]">Playbook</span>
@@ -216,7 +237,7 @@ export const CustomAiPlaybookCard: React.FC<CustomAiPlaybookCardProps> = ({
         {!playbook.enabled && (
           <div className="rounded-xl border border-[rgba(148,176,212,0.16)] bg-[#070D18]/80 px-3.5 py-2.5 text-[11px] text-[#92A4BC] flex flex-wrap items-center justify-between gap-2">
             <span>
-              Saat ini AI memakai <strong className="text-[#EEF3F9]">Prompt Institusional Default v2</strong> (min SL/TP Gold $2.00). Aktifkan toggle atau klik salah satu preset di bawah untuk mengatur gaya analisis sendiri.
+              Saat ini AI memakai <strong className="text-[#EEF3F9]">Prompt Institusional Default v2</strong> (SL/TP Auto AI). Aktifkan toggle atau klik salah satu preset di bawah untuk mengatur gaya analisis sendiri.
             </span>
           </div>
         )}
@@ -272,40 +293,101 @@ export const CustomAiPlaybookCard: React.FC<CustomAiPlaybookCardProps> = ({
           </div>
         </div>
 
-        {/* Structured Rule Knobs */}
+        {/* Structured Rule Knobs + Pure Custom Prompt */}
         <div
           className={`grid grid-cols-1 lg:grid-cols-12 gap-4 rounded-xl border border-[rgba(148,176,212,0.14)] bg-[#070D18] p-4 transition-opacity ${
             playbook.enabled ? 'opacity-100' : 'opacity-65'
           }`}
         >
           {/* Left: Boolean Rule Toggles */}
-          <div className="lg:col-span-6 space-y-3">
-            <div className="flex items-center justify-between gap-3 rounded-lg border border-[rgba(148,176,212,0.12)] bg-[#0B1424] px-3 py-2.5">
+          <div className="lg:col-span-5 space-y-2.5">
+            {/* Pure Custom Prompt Override Switch */}
+            <div
+              className={`flex items-center justify-between gap-3 rounded-lg border px-3 py-2.5 ${
+                isPureMode
+                  ? 'border-[#D8B268]/50 bg-[#D8B268]/10'
+                  : 'border-[rgba(148,176,212,0.14)] bg-[#0B1424]'
+              }`}
+            >
               <div>
-                <p className="text-xs font-semibold text-[#EEF3F9]">Wajib Searah HTF (H1 / H4)</p>
-                <p className="text-[10.5px] text-[#92A4BC]">
-                  ON: hanya searah tren besar. OFF: izinkan scalping / counter-trend M5–M15.
+                <p className="text-xs font-bold text-[#F0C985] flex items-center gap-1.5">
+                  <Sparkles className="h-3.5 w-3.5" />
+                  Mode Pure Custom Prompt (Override Bawaan)
+                </p>
+                <p className="text-[10.5px] text-[#92A4BC] mt-0.5">
+                  ON: Hapus aturan kaku bawaan (Quality &gt; frequency / HTF / ADX / Asia) agar AI 100% menuruti teks SOP di kanan.
                 </p>
               </div>
               <InstitutionalSwitch
-                checked={playbook.require_htf_alignment}
-                tone="teal"
-                onChange={(checked) => onChange({ ...playbook, enabled: true, require_htf_alignment: checked })}
+                checked={isPureMode}
+                tone="gold"
+                onChange={(checked) =>
+                  onChange({
+                    ...playbook,
+                    enabled: true,
+                    pure_custom_prompt: checked,
+                    ...(checked ? { preset: 'CUSTOM' as FullAIPlaybookPreset } : {}),
+                  })
+                }
               />
             </div>
 
-            <div className="flex items-center justify-between gap-3 rounded-lg border border-[rgba(148,176,212,0.12)] bg-[#0B1424] px-3 py-2.5">
-              <div>
-                <p className="text-xs font-semibold text-[#EEF3F9]">Izinkan Entry Sesi Asia</p>
-                <p className="text-[10.5px] text-[#92A4BC]">
-                  ON: Asia, London &amp; NY diizinkan. OFF: utamakan killzone London &amp; NY.
-                </p>
+            <div
+              className={`space-y-2.5 transition-opacity ${
+                isPureMode ? 'opacity-50' : 'opacity-100'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-3 rounded-lg border border-[rgba(148,176,212,0.12)] bg-[#0B1424] px-3 py-2.5">
+                <div>
+                  <p className="text-xs font-semibold text-[#EEF3F9]">
+                    Wajib Searah HTF (H1 / H4)
+                    {isPureMode && (
+                      <span className="ml-1.5 text-[10px] font-normal text-[#92A4BC]">(Diatur di Prompt)</span>
+                    )}
+                  </p>
+                  <p className="text-[10.5px] text-[#92A4BC]">
+                    ON: hanya searah tren besar. OFF: izinkan scalping / counter-trend M5–M15.
+                  </p>
+                </div>
+                <InstitutionalSwitch
+                  checked={playbook.require_htf_alignment}
+                  tone="teal"
+                  onChange={(checked) =>
+                    onChange({
+                      ...playbook,
+                      enabled: true,
+                      pure_custom_prompt: false,
+                      require_htf_alignment: checked,
+                    })
+                  }
+                />
               </div>
-              <InstitutionalSwitch
-                checked={playbook.allow_asia_session}
-                tone="teal"
-                onChange={(checked) => onChange({ ...playbook, enabled: true, allow_asia_session: checked })}
-              />
+
+              <div className="flex items-center justify-between gap-3 rounded-lg border border-[rgba(148,176,212,0.12)] bg-[#0B1424] px-3 py-2.5">
+                <div>
+                  <p className="text-xs font-semibold text-[#EEF3F9]">
+                    Izinkan Entry Sesi Asia
+                    {isPureMode && (
+                      <span className="ml-1.5 text-[10px] font-normal text-[#92A4BC]">(Diatur di Prompt)</span>
+                    )}
+                  </p>
+                  <p className="text-[10.5px] text-[#92A4BC]">
+                    ON: Asia, London &amp; NY diizinkan. OFF: utamakan killzone London &amp; NY.
+                  </p>
+                </div>
+                <InstitutionalSwitch
+                  checked={playbook.allow_asia_session}
+                  tone="teal"
+                  onChange={(checked) =>
+                    onChange({
+                      ...playbook,
+                      enabled: true,
+                      pure_custom_prompt: false,
+                      allow_asia_session: checked,
+                    })
+                  }
+                />
+              </div>
             </div>
 
             <div className="flex items-center justify-between gap-3 rounded-lg border border-[rgba(148,176,212,0.12)] bg-[#0B1424] px-3 py-2.5">
@@ -328,16 +410,16 @@ export const CustomAiPlaybookCard: React.FC<CustomAiPlaybookCardProps> = ({
             </div>
           </div>
 
-          {/* Right: Numeric Thresholds */}
-          <div className="lg:col-span-6 space-y-3">
+          {/* Right: Numeric Thresholds + Full Custom SOP Textarea */}
+          <div className="lg:col-span-7 space-y-3">
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div>
-                <FieldLabel hint="$0.5 – $25">Min Jarak SL/TP ($)</FieldLabel>
+                <FieldLabel hint="0 = Auto AI">Min Jarak SL/TP ($)</FieldLabel>
                 <TextInput
                   type="number"
                   mono
                   step="0.1"
-                  min={0.5}
+                  min={0}
                   max={25}
                   value={minSlTpInput}
                   onChange={(e) => {
@@ -345,23 +427,27 @@ export const CustomAiPlaybookCard: React.FC<CustomAiPlaybookCardProps> = ({
                     setMinSlTpInput(raw);
                     if (raw.trim() !== '' && Number.isFinite(Number(raw))) {
                       const num = Number(raw);
-                      if (num >= 0.5 && num <= 25) {
+                      if (num >= 0 && num <= 25) {
                         onChange({ ...playbook, enabled: true, min_sl_tp_distance_usd: num });
                       }
                     }
                   }}
                   onBlur={() => {
-                    const safe = clampNum(minSlTpInput, 0.5, 25, 2.0);
+                    const safe = clampNum(minSlTpInput, 0, 25, 0);
                     setMinSlTpInput(String(safe));
                     if (safe !== playbook.min_sl_tp_distance_usd) {
                       onChange({ ...playbook, enabled: true, min_sl_tp_distance_usd: safe });
                     }
                   }}
                 />
-                <p className="mt-1 text-[10px] text-[#6E829E]">Jarak minimum SL/TP Gold</p>
+                <p className="mt-1 text-[10px] text-[#6E829E]">
+                  {playbook.min_sl_tp_distance_usd <= 0
+                    ? 'Auto — ditentukan AI (struktur & ATR)'
+                    : `Minimal $${playbook.min_sl_tp_distance_usd.toFixed(2)} dari entry`}
+                </p>
               </div>
 
-              <div>
+              <div className={isPureMode ? 'opacity-50' : ''}>
                 <FieldLabel hint="0 = OFF">Min ADX M5/M15</FieldLabel>
                 <TextInput
                   type="number"
@@ -381,7 +467,7 @@ export const CustomAiPlaybookCard: React.FC<CustomAiPlaybookCardProps> = ({
                     }
                   }}
                   onBlur={() => {
-                    const safe = clampNum(minAdxInput, 0, 60, 15);
+                    const safe = clampNum(minAdxInput, 0, 60, 0);
                     setMinAdxInput(String(safe));
                     if (safe !== playbook.min_adx) {
                       onChange({ ...playbook, enabled: true, min_adx: safe });
@@ -389,17 +475,21 @@ export const CustomAiPlaybookCard: React.FC<CustomAiPlaybookCardProps> = ({
                   }}
                 />
                 <p className="mt-1 text-[10px] text-[#6E829E]">
-                  {playbook.min_adx <= 0 ? 'Filter ADX OFF (bebas)' : `Wajib ADX ≥ ${playbook.min_adx}`}
+                  {isPureMode
+                    ? 'Diatur di Pure Prompt'
+                    : playbook.min_adx <= 0
+                      ? 'Filter ADX OFF (bebas)'
+                      : `Wajib ADX ≥ ${playbook.min_adx}`}
                 </p>
               </div>
 
               <div>
-                <FieldLabel hint="0.5R – 10R">Target Min R:R</FieldLabel>
+                <FieldLabel hint="0 = Auto AI">Target Min R:R</FieldLabel>
                 <TextInput
                   type="number"
                   mono
                   step="0.1"
-                  min={0.5}
+                  min={0}
                   max={10}
                   value={targetRrInput}
                   onChange={(e) => {
@@ -407,48 +497,56 @@ export const CustomAiPlaybookCard: React.FC<CustomAiPlaybookCardProps> = ({
                     setTargetRrInput(raw);
                     if (raw.trim() !== '' && Number.isFinite(Number(raw))) {
                       const num = Number(raw);
-                      if (num >= 0.5 && num <= 10) {
+                      if (num >= 0 && num <= 10) {
                         onChange({ ...playbook, enabled: true, target_min_rr: num });
                       }
                     }
                   }}
                   onBlur={() => {
-                    const safe = clampNum(targetRrInput, 0.5, 10, 1.5);
+                    const safe = clampNum(targetRrInput, 0, 10, 0);
                     setTargetRrInput(String(safe));
                     if (safe !== playbook.target_min_rr) {
                       onChange({ ...playbook, enabled: true, target_min_rr: safe });
                     }
                   }}
                 />
-                <p className="mt-1 text-[10px] text-[#6E829E]">Rasio Risk:Reward target</p>
+                <p className="mt-1 text-[10px] text-[#6E829E]">
+                  {playbook.target_min_rr <= 0
+                    ? 'Auto — ditentukan AI'
+                    : `Target minimal ${playbook.target_min_rr.toFixed(1)}R`}
+                </p>
               </div>
             </div>
 
-            {/* Custom SOP Textarea */}
+            {/* Custom SOP / Pure Prompt Textarea (8,000 chars) */}
             <div className="space-y-1.5">
               <div className="flex items-center justify-between gap-2">
-                <FieldLabel>Instruksi / SOP Trading Pribadi (Opsional)</FieldLabel>
+                <FieldLabel>
+                  {isPureMode
+                    ? 'Pure Custom System Prompt / Logika Analisis AI (Utuh s/d 8.000 Karakter)'
+                    : 'Instruksi / SOP Trading Pribadi (Opsional)'}
+                </FieldLabel>
                 <span
                   className={`font-mono-num text-[10px] ${
-                    remainingChars < 150 ? 'text-[#F0C985]' : 'text-[#6E829E]'
+                    remainingChars < 400 ? 'text-[#F0C985]' : 'text-[#6E829E]'
                   }`}
                 >
-                  {playbook.custom_instructions.length} / 1500
+                  {playbook.custom_instructions.length.toLocaleString()} / {MAX_CUSTOM_INSTRUCTIONS.toLocaleString()}
                 </span>
               </div>
               <textarea
-                rows={4}
-                maxLength={1500}
+                rows={7}
+                maxLength={MAX_CUSTOM_INSTRUCTIONS}
                 value={playbook.custom_instructions}
                 onChange={(e) =>
                   onChange({
                     ...playbook,
                     enabled: true,
-                    custom_instructions: e.target.value.slice(0, 1500),
+                    custom_instructions: e.target.value.slice(0, MAX_CUSTOM_INSTRUCTIONS),
                   })
                 }
-                placeholder="Contoh: Fokus entry setelah sweep liquidity M5 + CISD + FVG dekat harga. Target scalping $4–$8 dengan SL di belakang swing terdekat. Hindari entry saat spread > 35 pts."
-                className="w-full rounded-xl border border-[rgba(148,176,212,0.2)] bg-[#0B1424] px-3 py-2.5 text-xs text-[#EEF3F9] placeholder-[#6E829E] focus:border-[#D8B268] focus:outline-none resize-y leading-relaxed"
+                placeholder="Tempel seluruh logika / SOP analisis AI kamu di sini (hingga 8.000 karakter). Saat Mode Pure Custom Prompt ON, aturan gaya bawaan otomatis dinonaktifkan sehingga AI mengikuti instruksi ini secara utuh."
+                className="w-full rounded-xl border border-[rgba(148,176,212,0.2)] bg-[#0B1424] px-3 py-2.5 text-xs text-[#EEF3F9] placeholder-[#6E829E] focus:border-[#D8B268] focus:outline-none resize-y leading-relaxed font-mono-num"
               />
             </div>
           </div>
@@ -532,7 +630,11 @@ export const CustomAiPlaybookCard: React.FC<CustomAiPlaybookCardProps> = ({
               </StatusPill>
               <StatusPill tone="neutral">Min Conf: {previewData.min_confidence.toFixed(0)}%</StatusPill>
               <StatusPill tone={previewData.custom_playbook.enabled ? 'gold' : 'neutral'}>
-                Playbook: {previewData.custom_playbook.enabled ? previewData.custom_playbook.preset : 'DEFAULT'}
+                {previewData.custom_playbook.enabled
+                  ? previewData.custom_playbook.pure_custom_prompt
+                    ? 'PURE CUSTOM'
+                    : previewData.custom_playbook.preset
+                  : 'DEFAULT'}
               </StatusPill>
               <span className="ml-auto text-[10px] text-[#6E829E]">
                 {previewData.system_prompt.length.toLocaleString()} karakter

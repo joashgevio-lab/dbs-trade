@@ -467,13 +467,14 @@ class FullAICustomPlaybook(BaseModel):
         pattern="^(INSTITUTIONAL_STRICT|BALANCED_SMC|AGGRESSIVE_SCALPING|ASIA_RANGE_REVERSAL|CUSTOM)$",
     )
     enabled: bool = False
+    pure_custom_prompt: bool = False
     require_htf_alignment: bool = True
     allow_asia_session: bool = False
     min_adx: float = Field(default=15.0, ge=0.0, le=60.0)
-    min_sl_tp_distance_usd: float = Field(default=2.0, ge=0.5, le=25.0)
-    target_min_rr: float = Field(default=1.5, ge=0.5, le=10.0)
+    min_sl_tp_distance_usd: float = Field(default=0.0, ge=0.0, le=25.0)
+    target_min_rr: float = Field(default=0.0, ge=0.0, le=10.0)
     apply_to_dual_ai: bool = True
-    custom_instructions: str = Field(default="", max_length=1500)
+    custom_instructions: str = Field(default="", max_length=8000)
 
     @model_validator(mode="before")
     @classmethod
@@ -488,7 +489,7 @@ class FullAICustomPlaybook(BaseModel):
             cleaned = "".join(
                 ch for ch in d["custom_instructions"] if ch in ("\n", "\t") or ord(ch) >= 32
             ).strip()
-            d["custom_instructions"] = cleaned[:1500]
+            d["custom_instructions"] = cleaned[:8000]
         return d
 
 
