@@ -186,6 +186,197 @@ class OpenAICompatibleBaseAdapter(AIProviderAdapter):
             _ = redact_string(str(exc))
         return list(self.documented_fallback_models), "DOCUMENTED_STATIC"
 
+    async def _evaluate_streaming_chat(
+        self,
+        *,
+        model_id: str,
+        system_prompt: str,
+        user_payload_json: str,
+        max_output_tokens: int,
+        timeout_seconds: int,
+    ) -> NormalizedAICallResult:
+        """Execute chat completion via SSE (`stream=true`) — required by GLM-5.3-flash gateways like Helipod."""
+        base_body: dict[str, Any] = {
+            "model": model_id,
+            "temperature": 0.0,
+            "max_tokens": max_output_tokens,
+            "stream": True,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_payload_json},
+            ],
+        }
+        candidates: list[dict[str, Any]] = [
+            {**base_body, "stream_options": {"include_usage": True}, "reasoning_effort": "none", "thinking": {"type": "disabled"}},
+            {**base_body, "stream_options": {"include_usage": True}, "reasoning_effort": "none"},
+            {**base_body},
+        ]
+
+        t0 = time.monotonic()
+        try:
+            async with httpx.AsyncClient(timeout=timeout_seconds, follow_redirects=False) as client:
+                status_code = 0
+                content_parts: list[str] = []
+                reasoning_parts: list[str] = []
+                finish_reason: str | None = None
+                p_tok = 0
+                c_tok = 0
+                t_tok = 0
+
+                for idx, cand in enumerate(candidates):
+                    async with client.stream(
+                        "POST",
+                        f"{self.base_url}/chat/completions",
+                        headers=self._headers(),
+                        json=cand,
+                    ) as resp:
+                        status_code = resp.status_code
+                        if status_code in (400, 422) and idx < len(candidates) - 1:
+                            await resp.aread()
+                            continue
+                        if status_code == 429:
+                            await resp.aread()
+                            return NormalizedAICallResult(
+                                ok=False,
+                                provider_slug=self.provider_slug,
+                                model_id=model_id,
+                                latency_ms=int((time.monotonic() - t0) * 1000),
+                                error_code="RATE_LIMITED",
+                                error_message="Provider rate limited request",
+                            )
+                        if status_code in (401, 403):
+                            await resp.aread()
+                            return NormalizedAICallResult(
+                                ok=False,
+                                provider_slug=self.provider_slug,
+                                model_id=model_id,
+                                latency_ms=int((time.monotonic() - t0) * 1000),
+                                error_code="INVALID_KEY",
+                                error_message="API key unauthorized",
+                            )
+                        if status_code >= 400:
+                            await resp.aread()
+                            return NormalizedAICallResult(
+                                ok=False,
+                                provider_slug=self.provider_slug,
+                                model_id=model_id,
+                                latency_ms=int((time.monotonic() - t0) * 1000),
+                                error_code=f"HTTP_{status_code}",
+                                error_message=f"Provider HTTP error {status_code}",
+                            )
+
+                        ctype = (resp.headers.get("content-type") or "").lower()
+                        if "application/json" in ctype:
+                            raw_bytes = await resp.aread()
+                            payload = json.loads(raw_bytes.decode("utf-8", errors="ignore"))
+                            choices = payload.get("choices") or []
+                            first_choice = choices[0] if choices else {}
+                            first_msg = first_choice.get("message") or {}
+                            if first_msg.get("content"):
+                                content_parts.append(str(first_msg["content"]))
+                            if first_msg.get("reasoning_content"):
+                                reasoning_parts.append(str(first_msg["reasoning_content"]))
+                            finish_reason = first_choice.get("finish_reason")
+                            usage = payload.get("usage") or {}
+                            p_tok = int(usage.get("prompt_tokens") or 0)
+                            c_tok = int(usage.get("completion_tokens") or 0)
+                            t_tok = int(usage.get("total_tokens") or (p_tok + c_tok))
+                            break
+
+                        async for raw_line in resp.aiter_lines():
+                            line = raw_line.strip()
+                            if not line or line.startswith(":"):
+                                continue
+                            if line.startswith("data:"):
+                                data_str = line[5:].strip()
+                            else:
+                                data_str = line
+                            if data_str == "[DONE]":
+                                break
+                            try:
+                                chunk = json.loads(data_str)
+                            except json.JSONDecodeError:
+                                continue
+                            if not isinstance(chunk, dict):
+                                continue
+                            usage = chunk.get("usage")
+                            if isinstance(usage, dict):
+                                p_tok = int(usage.get("prompt_tokens") or p_tok)
+                                c_tok = int(usage.get("completion_tokens") or c_tok)
+                                t_tok = int(usage.get("total_tokens") or (p_tok + c_tok) or t_tok)
+                            choices = chunk.get("choices") or []
+                            if choices and isinstance(choices[0], dict):
+                                ch0 = choices[0]
+                                if ch0.get("finish_reason"):
+                                    finish_reason = str(ch0["finish_reason"])
+                                delta = ch0.get("delta") or ch0.get("message") or {}
+                                if isinstance(delta, dict):
+                                    c_piece = delta.get("content")
+                                    if isinstance(c_piece, str) and c_piece:
+                                        content_parts.append(c_piece)
+                                    r_piece = delta.get("reasoning_content") or delta.get("reasoning")
+                                    if isinstance(r_piece, str) and r_piece:
+                                        reasoning_parts.append(r_piece)
+                        break
+
+            latency = int((time.monotonic() - t0) * 1000)
+            raw_text = "".join(content_parts)
+            reasoning_fallback = "".join(reasoning_parts)
+            if t_tok == 0:
+                p_tok = max(1, int((len(system_prompt) + len(user_payload_json)) / 3.8))
+                c_tok = max(1, int((len(raw_text) + len(reasoning_fallback)) / 3.8)) if (raw_text or reasoning_fallback) else 0
+                t_tok = p_tok + c_tok
+            parsed = _extract_json_object(raw_text)
+            if parsed is None and reasoning_fallback:
+                parsed = _extract_json_object(reasoning_fallback)
+            if parsed is None:
+                err_msg = (
+                    "Provider hit max_tokens before finishing JSON output"
+                    if finish_reason == "length"
+                    else "Provider stream response was not valid JSON"
+                )
+                return NormalizedAICallResult(
+                    ok=False,
+                    provider_slug=self.provider_slug,
+                    model_id=model_id,
+                    raw_text=raw_text or reasoning_fallback,
+                    prompt_tokens=p_tok,
+                    completion_tokens=c_tok,
+                    total_tokens=t_tok,
+                    latency_ms=latency,
+                    error_code="MALFORMED_JSON",
+                    error_message=err_msg,
+                )
+            return NormalizedAICallResult(
+                ok=True,
+                provider_slug=self.provider_slug,
+                model_id=model_id,
+                raw_text=raw_text or reasoning_fallback,
+                parsed_json=parsed,
+                prompt_tokens=p_tok,
+                completion_tokens=c_tok,
+                total_tokens=t_tok,
+                latency_ms=latency,
+            )
+        except httpx.TimeoutException:
+            return NormalizedAICallResult(
+                ok=False,
+                provider_slug=self.provider_slug,
+                model_id=model_id,
+                latency_ms=int((time.monotonic() - t0) * 1000),
+                error_code="TIMEOUT",
+                error_message="AI provider request timed out",
+            )
+        except Exception as exc:
+            return NormalizedAICallResult(
+                ok=False,
+                provider_slug=self.provider_slug,
+                model_id=model_id,
+                latency_ms=int((time.monotonic() - t0) * 1000),
+                error_code="PROVIDER_ERROR",
+                error_message=redact_string(str(exc)),
+            )
+
     async def evaluate_setup(
         self,
         *,
@@ -203,6 +394,15 @@ class OpenAICompatibleBaseAdapter(AIProviderAdapter):
                 error_code="CONFIG_ERROR",
                 error_message="Provider base URL missing",
             )
+        low_mid = model_id.lower()
+        if self.provider_slug in ("openai", "deepseek", "openrouter", "custom") and "glm" in low_mid:
+            return await self._evaluate_streaming_chat(
+                model_id=model_id,
+                system_prompt=system_prompt,
+                user_payload_json=user_payload_json,
+                max_output_tokens=max_output_tokens,
+                timeout_seconds=timeout_seconds,
+            )
         body: dict[str, Any] = {
             "model": model_id,
             "temperature": 0.0,
@@ -214,15 +414,12 @@ class OpenAICompatibleBaseAdapter(AIProviderAdapter):
         }
         if self.provider_slug in ("openai", "deepseek", "openrouter", "custom"):
             body["response_format"] = {"type": "json_object"}
-            # Disable long hidden chain-of-thought on known reasoning/flash model families (AI-010 + GLM/Qwen support)
-            low_mid = model_id.lower()
+            # Disable long hidden chain-of-thought on known reasoning/flash model families (AI-010 + Qwen support)
             if any(
                 k in low_mid
                 for k in ("deepseek", "glm", "qwen", "qwq", "kimi", "minimax", "r1", "o1", "o3", "o4", "reason", "thinking")
             ):
                 body["reasoning_effort"] = "none"
-            if "glm" in low_mid:
-                body["thinking"] = {"type": "disabled"}
 
         t0 = time.monotonic()
         try:

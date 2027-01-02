@@ -1398,13 +1398,24 @@ async def test_glm_5_3_flash_non_thinking_payload_and_fallback(monkeypatch: pyte
 
     sent_bodies: list[dict] = []
 
-    class _FakeResp:
-        def __init__(self, status_code: int, body: dict):
+    class _FakeStreamResp:
+        def __init__(self, status_code: int, lines: list[str], content_type: str = "text/event-stream"):
             self.status_code = status_code
-            self._body = body
+            self._lines = lines
+            self.headers = {"content-type": content_type}
 
-        def json(self) -> dict:
-            return self._body
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def aread(self) -> bytes:
+            return b""
+
+        async def aiter_lines(self):
+            for ln in self._lines:
+                yield ln
 
     class _FakeAsyncClient:
         def __init__(self, *args, **kwargs):
@@ -1416,22 +1427,19 @@ async def test_glm_5_3_flash_non_thinking_payload_and_fallback(monkeypatch: pyte
         async def __aexit__(self, *args):
             return False
 
-        async def post(self, url: str, headers: dict, json: dict):  # noqa: A002
+        def stream(self, method: str, url: str, headers: dict, json: dict):  # noqa: A002
             sent_bodies.append(dict(json))
-            # Simulate gateway rejecting Zhipu `thinking` param on first try, accepting `reasoning_effort="none"` on fallback
+            # Simulate gateway rejecting Zhipu `thinking` param on first try, accepting SSE stream on fallback
             if "thinking" in json:
-                return _FakeResp(400, {"error": "unknown field: thinking"})
-            return _FakeResp(
+                return _FakeStreamResp(400, [])
+            return _FakeStreamResp(
                 200,
-                {
-                    "choices": [
-                        {
-                            "message": {"content": '{"verdict":"APPROVE","confidence":80}'},
-                            "finish_reason": "stop",
-                        }
-                    ],
-                    "usage": {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120},
-                },
+                [
+                    'data: {"choices":[{"delta":{"content":"{\\"verdict\\":\\"APPROVE\\","}}]}',
+                    'data: {"choices":[{"delta":{"content":"\\"confidence\\":80}"},"finish_reason":"stop"}]}',
+                    'data: {"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120}}',
+                    "data: [DONE]",
+                ],
             )
 
     monkeypatch.setattr(httpx, "AsyncClient", _FakeAsyncClient)
@@ -1445,9 +1453,12 @@ async def test_glm_5_3_flash_non_thinking_payload_and_fallback(monkeypatch: pyte
     )
     assert res.ok is True
     assert res.parsed_json == {"verdict": "APPROVE", "confidence": 80}
+    assert res.total_tokens == 120
     assert len(sent_bodies) == 2
+    assert sent_bodies[0]["stream"] is True
     assert sent_bodies[0]["reasoning_effort"] == "none"
     assert sent_bodies[0]["thinking"] == {"type": "disabled"}
+    assert "response_format" not in sent_bodies[0]
+    assert sent_bodies[1]["stream"] is True
     assert "thinking" not in sent_bodies[1]
     assert sent_bodies[1]["reasoning_effort"] == "none"
-    assert sent_bodies[1]["response_format"] == {"type": "json_object"}
