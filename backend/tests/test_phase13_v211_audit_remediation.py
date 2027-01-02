@@ -1388,3 +1388,66 @@ async def test_v224_pure_custom_prompt_auto_sltp_and_broker_utc_normalization(
     assert "Find high-probability setups ONLY" not in ai1_pure
     ai2_blind = build_ai2_blind_prompt("XAUUSD", "M5")
     assert "PURE_CUSTOM_SOP_V224" not in ai2_blind
+
+
+@pytest.mark.asyncio
+async def test_glm_5_3_flash_non_thinking_payload_and_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    import httpx
+
+    from app.ai.adapters.providers import build_adapter
+
+    sent_bodies: list[dict] = []
+
+    class _FakeResp:
+        def __init__(self, status_code: int, body: dict):
+            self.status_code = status_code
+            self._body = body
+
+        def json(self) -> dict:
+            return self._body
+
+    class _FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url: str, headers: dict, json: dict):  # noqa: A002
+            sent_bodies.append(dict(json))
+            # Simulate gateway rejecting Zhipu `thinking` param on first try, accepting `reasoning_effort="none"` on fallback
+            if "thinking" in json:
+                return _FakeResp(400, {"error": "unknown field: thinking"})
+            return _FakeResp(
+                200,
+                {
+                    "choices": [
+                        {
+                            "message": {"content": '{"verdict":"APPROVE","confidence":80}'},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120},
+                },
+            )
+
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeAsyncClient)
+    adapter = build_adapter("custom", api_key="test-key-123456", base_url="https://ai.helipod.io/v1")
+    res = await adapter.evaluate_setup(
+        model_id="glm-5.3-flash",
+        system_prompt="Return JSON",
+        user_payload_json='{"symbol":"XAUUSD.vxc"}',
+        max_output_tokens=512,
+        timeout_seconds=30,
+    )
+    assert res.ok is True
+    assert res.parsed_json == {"verdict": "APPROVE", "confidence": 80}
+    assert len(sent_bodies) == 2
+    assert sent_bodies[0]["reasoning_effort"] == "none"
+    assert sent_bodies[0]["thinking"] == {"type": "disabled"}
+    assert "thinking" not in sent_bodies[1]
+    assert sent_bodies[1]["reasoning_effort"] == "none"
+    assert sent_bodies[1]["response_format"] == {"type": "json_object"}

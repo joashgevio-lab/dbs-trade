@@ -214,10 +214,15 @@ class OpenAICompatibleBaseAdapter(AIProviderAdapter):
         }
         if self.provider_slug in ("openai", "deepseek", "openrouter", "custom"):
             body["response_format"] = {"type": "json_object"}
-            # Only send reasoning_effort="none" for known reasoning/flash model families (AI-010)
+            # Disable long hidden chain-of-thought on known reasoning/flash model families (AI-010 + GLM/Qwen support)
             low_mid = model_id.lower()
-            if any(k in low_mid for k in ("deepseek", "r1", "o1", "o3", "o4", "reason", "thinking")):
+            if any(
+                k in low_mid
+                for k in ("deepseek", "glm", "qwen", "qwq", "kimi", "minimax", "r1", "o1", "o3", "o4", "reason", "thinking")
+            ):
                 body["reasoning_effort"] = "none"
+            if "glm" in low_mid:
+                body["thinking"] = {"type": "disabled"}
 
         t0 = time.monotonic()
         try:
@@ -227,9 +232,17 @@ class OpenAICompatibleBaseAdapter(AIProviderAdapter):
                     headers=self._headers(),
                     json=body,
                 )
-                # Step 1 fallback: strip ONLY reasoning_effort while preserving response_format JSON mode (AI-010)
+                # Step 1a fallback: strip GLM-specific `thinking` field first if gateway rejects it
+                if resp.status_code in (400, 422) and "thinking" in body:
+                    body_no_think = {k: v for k, v in body.items() if k != "thinking"}
+                    resp = await client.post(
+                        f"{self.base_url}/chat/completions",
+                        headers=self._headers(),
+                        json=body_no_think,
+                    )
+                # Step 1b fallback: strip `reasoning_effort` while preserving response_format JSON mode (AI-010)
                 if resp.status_code in (400, 422) and "reasoning_effort" in body:
-                    body_no_re = {k: v for k, v in body.items() if k != "reasoning_effort"}
+                    body_no_re = {k: v for k, v in body.items() if k not in ("thinking", "reasoning_effort")}
                     resp = await client.post(
                         f"{self.base_url}/chat/completions",
                         headers=self._headers(),
@@ -238,7 +251,7 @@ class OpenAICompatibleBaseAdapter(AIProviderAdapter):
                 # Step 2 fallback: strip response_format only if gateway still rejects it
                 if resp.status_code in (400, 422) and "response_format" in body:
                     fallback_body = {
-                        k: v for k, v in body.items() if k not in ("reasoning_effort", "response_format")
+                        k: v for k, v in body.items() if k not in ("thinking", "reasoning_effort", "response_format")
                     }
                     resp = await client.post(
                         f"{self.base_url}/chat/completions",
@@ -279,6 +292,7 @@ class OpenAICompatibleBaseAdapter(AIProviderAdapter):
             first_choice = choices[0] if choices else {}
             first_msg = first_choice.get("message") or {}
             raw_text = first_msg.get("content") or ""
+            reasoning_fallback = first_msg.get("reasoning_content") or ""
             finish_reason = first_choice.get("finish_reason")
             usage = payload.get("usage") or {}
             p_tok = int(usage.get("prompt_tokens") or 0)
@@ -289,6 +303,8 @@ class OpenAICompatibleBaseAdapter(AIProviderAdapter):
                 c_tok = max(1, int(len(raw_text) / 3.8)) if raw_text else 0
                 t_tok = p_tok + c_tok
             parsed = _extract_json_object(raw_text)
+            if parsed is None and reasoning_fallback:
+                parsed = _extract_json_object(reasoning_fallback)
             if parsed is None:
                 err_msg = (
                     "Provider hit max_tokens before finishing JSON output"
